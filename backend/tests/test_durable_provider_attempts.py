@@ -152,6 +152,30 @@ class DurableProviderAttemptTest(unittest.TestCase):
 
 
 class IntegratedProviderAttemptTest(unittest.IsolatedAsyncioTestCase):
+    async def test_actual_mcp_call_admission_observation_and_cancellation(self):
+        from backend import genie
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        with tempfile.TemporaryDirectory() as tmp:
+            path=str(Path(tmp)/'db');sqlite3.connect(path).close()
+            execution=workflow_context.Workflow.start(1,estimated_token_limit=500,reserved_output_tokens=10)
+            execution.journal_path=path;execution.journal_session='session'
+            execution.admit_provider_request({'message':'synthetic'},1024)
+            execution.begin_attempt('groq','model')
+            execution.attempt_transition('DISPATCH_POSSIBLE','RESPONSE_RECEIVED')
+            execution.record_usage({'in':5,'out':6},'in','out')
+            mcp=SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(isError=False,structuredContent={'status':'OK','data':{}})))
+            marker=workflow_context.CURRENT.set(execution)
+            try:
+                self.assertEqual((await genie.call(mcp,'view_cart',{}))['status'],'OK')
+                journal.cancel(path,execution.workflow_id,1)
+                with self.assertRaises(orchestration.Exhausted):await genie.call(mcp,'add_to_cart',{'dish_id':'sample'})
+                self.assertEqual(mcp.call_tool.await_count,1)
+                execution.finish_journal()
+            finally:workflow_context.CURRENT.reset(marker)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute('SELECT tool,state,result_status FROM provider_tool_admissions_v1').fetchall(),[('view_cart','OBSERVED','OK')])
+
     async def test_cancel_endpoint_does_not_wait_on_active_chat_lock(self):
         from backend import genie
         from fastapi import HTTPException
