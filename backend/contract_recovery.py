@@ -39,6 +39,10 @@ def assert_clear(db, uid, allowed_hash=None, allowed_cart_operation=None):
     from backend import cart_lifecycle
     if cart_lifecycle.pending(db,uid,allowed_cart_operation):
         raise Pending('A previous cart operation requires recovery.')
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cart_edit_dispatch_v1'").fetchone():
+        from backend import cart_edit_journal
+        if cart_edit_journal.pending(db,uid,allowed_cart_operation):
+            raise Pending('A previous cart operation requires recovery.')
     status, row = status_in_transaction(db, uid)
     if row and allowed_hash is not None and row[0] == allowed_hash and status == 'REJECTED':
         raise Pending('This reviewed change was rejected and cannot be replayed.')

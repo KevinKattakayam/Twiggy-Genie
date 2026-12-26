@@ -96,6 +96,8 @@ def prepare(path,uid,operation_id,workflow_id,dish_id,quantity,version,*,expecte
             raise Conflict('Workflow recovery generation changed.')
         if not db.execute('SELECT 1 FROM users WHERE id=?',(uid,)).fetchone():raise Conflict('Account unavailable.')
         if pending(db,uid,operation_id):raise Conflict('Another cart operation requires recovery.')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cart_edit_dispatch_v1'").fetchone() and db.execute('SELECT 1 FROM cart_edit_dispatch_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone():
+            raise Conflict('Operation identity conflicts with an earlier request.')
         committed=db.execute('SELECT request_hash FROM cart_operations_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone()
         if committed:
             if committed[0]!=digest:raise Conflict('Operation identity conflicts with an earlier request.')

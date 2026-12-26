@@ -190,6 +190,16 @@ def verify(db_path, session, proposal, *, now=None):
             if request_state.model_dump() != ctx['request_state']:
                 return {'status':'STALE','reason':'request_changed','candidates':[]}
         composition = request_intelligence.compose(user, conf, request_state) if request_state else None
+        # Preferences are opt-in soft ranking signals only. Eligibility below
+        # continues to use authoritative account, order and catalog facts.
+        preferences=None
+        if proposal.ranking=='catalog_order' and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='customer_preferences_v1'").fetchone():
+            from backend import customer_preferences
+            try:
+                candidate_preferences=customer_preferences.read_in_transaction(db,session['uid'])
+                if candidate_preferences['enabled']:preferences=candidate_preferences
+            except (customer_preferences.PreferenceConflict,ValueError,TypeError):
+                preferences=None
         output=[]
         for candidate in proposal.candidate_ids:
             if composition and composition['status'] == 'REJECTED':
@@ -239,7 +249,7 @@ def verify(db_path, session, proposal, *, now=None):
             if selected.get('spice_level') is None: unknown.append('spice_level')
             if snap['eta_minutes'] is None: unknown.append('eta')
             output.append({'candidate_id':candidate,'status':'CONDITIONAL' if req is not None and ctx['read_only'] else 'VERIFIED','restaurant_id':restaurant['id'],
-                'restaurant_name':restaurant['name'],'name':dish['name'],'kind':selected['kind'],
+                'restaurant_name':restaurant['name'],'restaurant_cuisine':restaurant.get('cuisine'),'name':dish['name'],'kind':selected['kind'],
                 'jain_friendly':selected['jain_friendly'],'allergens':selected['allergens'],
                 'quantity':proposal.quantity,'unit_price_paise':selected['unit_price_paise'],
                 'food_subtotal_paise':selected['unit_price_paise']*proposal.quantity,
@@ -256,7 +266,21 @@ def verify(db_path, session, proposal, *, now=None):
                     'scope':'candidate_and_prospective_cart'} if req is not None else None),
                 'unknown_facts':unknown,'catalog_source':snap['source'],
                 'ranking_reason':'catalog result order','approval_required_for_order':True})
-    if proposal.ranking=='lowest_subtotal':
+    if proposal.ranking=='catalog_order' and preferences and any((preferences['cuisines'],preferences['preferred_spice'] is not None,preferences['preferred_budget_paise'] is not None)):
+        cuisines={c.casefold() for c in preferences['cuisines']}
+        def preference_score(row):
+            cuisine=row.get('restaurant_cuisine')
+            cuisine_penalty=0 if not cuisines or isinstance(cuisine,str) and cuisine.casefold() in cuisines else 1
+            spice=row.get('spice_level');target=preferences['preferred_spice']
+            spice_unknown=target is not None and type(spice) is not int
+            spice_distance=abs(spice-target) if target is not None and type(spice) is int else 0
+            price=row.get('food_subtotal_paise');budget=preferences['preferred_budget_paise']
+            budget_penalty=0 if budget is None or type(price) is int and price<=budget else 1
+            return ({'VERIFIED':0,'CONDITIONAL':1}.get(row['status'],2),cuisine_penalty,budget_penalty,spice_unknown,spice_distance)
+        output.sort(key=preference_score)
+        for row in output:
+            if row['status'] in ('VERIFIED','CONDITIONAL'):row['ranking_reason']='optional saved preferences after eligibility checks'
+    elif proposal.ranking=='lowest_subtotal':
         output.sort(key=lambda x:({'VERIFIED':0,'CONDITIONAL':1}.get(x['status'],2), x.get('food_subtotal_paise',0),x['candidate_id']))
         for row in output:
             if row['status'] in ('VERIFIED','CONDITIONAL'): row['ranking_reason']='lower known food subtotal, then candidate ID'

@@ -141,6 +141,11 @@ function providerLabel(provider) {
       check.disabled = true;
       try {
         const marker = localStorage.getItem(cartMarker());
+        let saved; try { saved=JSON.parse(marker || '{}'); } catch (_) { saved={}; }
+        if (saved.identified) {
+          const outcome=await post('cart/operations/'+encodeURIComponent(saved.id)+'/reconcile');
+          if (!['COMMITTED','NOT_COMMITTED'].includes(outcome.status)) { announce('The edit outcome is still unconfirmed. Check again later.'); return; }
+        }
         const result = await post('cart/settle', {cart_scope:currentCartScope});
         if (result.status !== 'OK' || !result.cart) { announce(result.message || 'The check is incomplete. Try again.'); return; }
         if (localStorage.getItem(cartMarker()) !== marker) { showCartRecovery(); announce('Another edit is pending. Check the cart again.'); return; }
@@ -437,13 +442,14 @@ function providerLabel(provider) {
     let marker;
     try {
       if (localStorage.getItem(cartMarker())) { showCartRecovery(); return; }
-      marker = JSON.stringify({id:crypto.randomUUID(), action:operation === 'add' ? 'add' : quantity === 0 || operation === 'remove' ? 'remove' : 'quantity'});
+      marker = JSON.stringify({id:crypto.randomUUID(), workflow:crypto.randomUUID(), identified:operation !== 'add', action:operation === 'add' ? 'add' : quantity === 0 || operation === 'remove' ? 'remove' : 'quantity'});
       localStorage.setItem(cartMarker(), marker);
     } catch (error) { announce('Browser storage is unavailable. Cart edits are disabled.'); return; }
     cartControlsBlocked(true); $('preview').hidden=true; approval=null;
     try {
       const payload={dish_id,quantity,operation,expected_cart_version:cart.cart_version,cart_scope:currentCartScope};
       if (recommendationContext) payload.recommendation_context=recommendationContext;
+      if (operation !== 'add') { const saved=JSON.parse(marker); payload.operation_id=saved.id; payload.workflow_id=saved.workflow; }
       const data=await post('cart',payload);
       if (!data.result || !data.cart) throw Error('Unconfirmed cart response');
       // A rejected edit does not advance the version. Fence it before
@@ -457,7 +463,7 @@ function providerLabel(provider) {
       localStorage.removeItem(cartMarker());
       cartControlsBlocked(false); renderCart(data.cart);
       if (focusLabel) [...$('cart').querySelectorAll('button:not(:disabled)')].find(button => button.getAttribute('aria-label') === focusLabel)?.focus({preventScroll:true});
-      announce(data.result.message);
+      announce(data.result.message || 'Cart updated.');
     } catch (error) { showCartRecovery(); announce('Cart edit outcome unknown. Check the current cart before continuing.'); }
   }
   function showBudgetReview(result, form = null) {
@@ -1876,6 +1882,61 @@ function providerLabel(provider) {
       }
     } catch (error) { announce(error.message); }
   };
+  $('context-form').addEventListener('submit', async event => {
+    event.preventDefault(); const form=event.currentTarget, weather=form.elements.weather.checked;
+    const lat=form.elements.latitude.value, lon=form.elements.longitude.value;
+    if (weather && (lat === '' || lon === '')) { $('context-result').textContent='Enter both coordinates to request weather.'; return; }
+    try {
+      const context=await post('context',{timezone_name:form.elements.timezone.value,weather_consent:weather,
+        latitude:weather ? Number(lat) : null, longitude:weather ? Number(lon) : null});
+      let detail=`Local time: ${context.local_time}. Meal period: ${context.meal_period.replace('_',' ')}.`;
+      if (weather) detail += context.weather.status === 'FRESH' ? ` Weather: ${context.weather.temperature_c}°C, provider ${context.weather.source}, reported ${context.weather.valid_at}.` : ` Weather: ${context.weather.status.toLowerCase().replaceAll('_',' ')}.`;
+      $('context-result').textContent=detail;
+    } catch (error) { $('context-result').textContent='Context is unavailable. You can continue ordering.'; }
+  });
+  let preferenceRevision = null, preferenceScope = null;
+  const preferenceForm = $('preference-form');
+  async function loadPreferences() {
+    preferenceRevision = null; preferenceScope = null;
+    const scope = currentCartScope;
+    const response = await fetch('/api/genie/preferences', {cache:'no-store'});
+    if (!response.ok) throw Error('Sign in to manage saved preferences.');
+    const value = await response.json();
+    if (!scope || scope !== currentCartScope) throw Error('Your session changed. Load preferences again.');
+    preferenceScope = scope; preferenceRevision = value.revision;
+    preferenceForm.elements.enabled.checked = value.enabled;
+    preferenceForm.elements.cuisines.value = value.cuisines.join(', ');
+    preferenceForm.elements.spice.value = value.preferred_spice ?? '';
+    preferenceForm.elements.budget.value = value.preferred_budget_paise == null ? '' : (value.preferred_budget_paise / 100).toFixed(2);
+    $('preference-status').textContent = 'Preferences loaded.';
+  }
+  $('preference-load').addEventListener('click', async () => {
+    try { await loadPreferences(); } catch (error) { $('preference-status').textContent = error.message; }
+  });
+  preferenceForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (preferenceRevision === null || preferenceScope !== currentCartScope) { $('preference-status').textContent = 'Load your preferences first.'; return; }
+    const spice = preferenceForm.elements.spice.value, budget = preferenceForm.elements.budget.value;
+    try {
+      await post('preferences', {expected_revision:preferenceRevision, enabled:preferenceForm.elements.enabled.checked,
+        cuisines:preferenceForm.elements.cuisines.value.split(',').map(x=>x.trim()).filter(Boolean),
+        preferred_spice:spice === '' ? null : Number(spice), preferred_budget_paise:budget === '' ? null : Math.round(Number(budget)*100)});
+      await loadPreferences(); $('preference-status').textContent = 'Preferences saved.';
+    } catch (error) { preferenceRevision=null; $('preference-status').textContent = 'Could not save. Load your current preferences and try again.'; }
+  });
+  $('preference-delete').addEventListener('click', async () => {
+    if (preferenceRevision === null || preferenceRevision === 0 || preferenceScope !== currentCartScope) { $('preference-status').textContent = 'Load saved preferences first.'; return; }
+    try { await post('preferences/delete',{expected_revision:preferenceRevision}); await loadPreferences(); $('preference-status').textContent='Preferences deleted.'; }
+    catch (error) { preferenceRevision=null; $('preference-status').textContent='Could not delete. Load your current preferences and try again.'; }
+  });
+  const voice = window.createTwiggyVoice({
+    elements:{start:$('voice-start'),stop:$('voice-stop'),play:$('voice-play'),stopPlayback:$('voice-stop-playback'),
+      language:$('voice-language'),message:$('message'),status:$('voice-status'),partial:$('voice-partial'),composer:$('composer')},
+    Recognition:window.SpeechRecognition || window.webkitSpeechRecognition,
+    synthesis:window.speechSynthesis,Utterance:window.SpeechSynthesisUtterance,secureContext:window.isSecureContext,
+    lastReply:()=>[...$('messages').querySelectorAll('.bubble.genie')].reverse().find(item=>item.textContent.trim())?.textContent || ''
+  });
+  window.addEventListener('pagehide',()=>voice.dispose());
   fetch('/api/genie/state', {headers:{'X-Twiggy-Session-Probe':'1'}, cache:'no-store'}).then(r => {
     if (r.status === 410) {
       announce('Your session ended. Sign in again or check the outcome of an earlier placement.');

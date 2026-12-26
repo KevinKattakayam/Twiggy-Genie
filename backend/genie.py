@@ -1037,6 +1037,57 @@ async def usual_order(twiggy_session: str | None = Cookie(default=None)):
                            'last_ordered_at': datetime.fromtimestamp(value['last_ordered_at'], timezone.utc).isoformat()}}
 
 
+class ContextRequest(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True,allow_inf_nan=False)
+    timezone_name: str = Field(min_length=1,max_length=80)
+    weather_consent: bool = False
+    latitude: float | None = Field(default=None,ge=-90,le=90)
+    longitude: float | None = Field(default=None,ge=-180,le=180)
+
+
+@router.post('/context')
+async def customer_context(body: ContextRequest,request: Request,x_twiggy_request: str | None=Header(default=None),
+                           twiggy_session: str | None=Cookie(default=None)):
+    from backend import contextual_intelligence
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);ensure_active(session)
+    provider=contextual_intelligence.OpenMeteoWeather() if os.environ.get('TWIGGY_WEATHER_OPEN_METEO_ENABLED')=='1' else None
+    try:
+        return await contextual_intelligence.describe_context(timezone_name=body.timezone_name,
+            weather_consent=body.weather_consent,latitude=body.latitude,longitude=body.longitude,weather_provider=provider)
+    except ValueError:raise HTTPException(422,'Choose a valid time zone.') from None
+
+
+@router.get('/preferences')
+async def get_preferences(twiggy_session: str | None = Cookie(default=None)):
+    from backend import customer_preferences
+    session=session_for(twiggy_session);ensure_active(session)
+    if 'expires_at' not in session:raise HTTPException(403,'Preference memory requires an account.')
+    try:return customer_preferences.read(DB,session['uid'])
+    except Exception:raise HTTPException(503,'Preferences are unavailable.') from None
+
+
+@router.post('/preferences')
+async def save_preferences(body: dict,request: Request,x_twiggy_request: str | None=Header(default=None),
+                           twiggy_session: str | None=Cookie(default=None)):
+    from backend import customer_preferences
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);ensure_active(session)
+    if 'expires_at' not in session:raise HTTPException(403,'Preference memory requires an account.')
+    try:return customer_preferences.save(DB,session['uid'],body)
+    except (ValidationError,customer_preferences.PreferenceConflict):raise HTTPException(409,'Preferences changed or are invalid.') from None
+    except Exception:raise HTTPException(503,'Preferences could not be saved.') from None
+
+
+@router.post('/preferences/delete')
+async def delete_preferences(body: ResumeRequest,request: Request,x_twiggy_request: str | None=Header(default=None),
+                             twiggy_session: str | None=Cookie(default=None)):
+    from backend import customer_preferences
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);ensure_active(session)
+    if 'expires_at' not in session:raise HTTPException(403,'Preference memory requires an account.')
+    try:return customer_preferences.delete(DB,session['uid'],body.expected_revision)
+    except customer_preferences.PreferenceConflict:raise HTTPException(409,'Preferences changed or are unavailable.') from None
+    except Exception:raise HTTPException(503,'Preferences could not be deleted.') from None
+
+
 @router.post('/profile')
 async def edit_profile(body: accounts.Profile, request: Request, x_twiggy_request: str | None = Header(default=None),
                        twiggy_session: str | None = Cookie(default=None)):
@@ -1365,6 +1416,21 @@ async def edit_cart(body: CartEdit, request: Request, x_twiggy_request: str | No
             s['pending_budget']['invalidated'] = True
         clear_pending(s)
         if body.operation not in {'add','set','remove'}: raise HTTPException(422, 'Invalid cart operation')
+        if body.operation in ('set','remove') and (body.operation_id is not None or body.workflow_id is not None):
+            from backend import cart_edit_journal
+            try:
+                if body.operation_id is None or body.workflow_id is None or body.expected_cart_version is None:
+                    raise cart_edit_journal.Conflict('An operation identity and cart revision are required.')
+                state=cart_edit_journal.prepare(DB,s['uid'],body.operation_id,body.workflow_id,body.dish_id,body.quantity,body.operation,body.expected_cart_version)
+                if state not in ('COMMITTED','COMMITTED_PENDING_ACK'):
+                    cart_edit_journal.dispatch(DB,s['uid'],body.operation_id)
+                outcome=cart_edit_journal.apply(DB,s['uid'],body.operation_id,body.workflow_id,body.dish_id,body.quantity,body.operation,body.expected_cart_version)
+                resolved=cart_edit_journal.reconcile(DB,s['uid'],body.operation_id)
+                if resolved['status']!='COMMITTED':raise RuntimeError('Cart outcome requires recovery.')
+                with closing(connect(DB)) as db: restaurants=commerce.catalog(db)
+                return {'result':{'status':'OK','data':public_data(outcome)},'cart':public_data(commerce.view(DB,s['uid'],restaurants))}
+            except cart_edit_journal.Conflict as error:raise HTTPException(409,str(error)) from None
+            except Exception:raise HTTPException(503,'Cart update unavailable. Check its outcome before retrying.') from None
         if body.operation_id is not None or body.workflow_id is not None:
             from backend import cart_lifecycle
             try:
@@ -1396,7 +1462,13 @@ async def pending_cart_operations(request: Request,
     async with s['lock']:
         ensure_active(s)
         from backend import cart_lifecycle
-        try:return cart_lifecycle.list_pending(DB,s['uid'])
+        try:
+            result=cart_lifecycle.list_pending(DB,s['uid'])
+            with closing(connect(DB,mode='ro')) as db:
+                rows=db.execute("SELECT operation_id,state FROM cart_edit_dispatch_v1 WHERE user_id=? AND state IN ('PREPARED','DISPATCH_PENDING','COMMITTED_PENDING_ACK') ORDER BY created_at,operation_id LIMIT 101",(s['uid'],)).fetchall()
+            result['operations'].extend({'operation_id':row[0],'state':row[1]} for row in rows[:100])
+            result['has_more']=result['has_more'] or len(rows)>100
+            return result
         except Exception:raise HTTPException(503,'Cart operation recovery is unavailable. Try again.') from None
 
 
@@ -1407,8 +1479,13 @@ async def cart_operation_status(operation_id: str, request: Request,
     guard(request,x_twiggy_request);s=session_for(twiggy_session)
     async with s['lock']:
         ensure_active(s)
-        try:return commerce.cart_operation_status(DB,s['uid'],operation_id)
-        except commerce.Rejected:raise HTTPException(422,'Invalid operation identity.') from None
+        try:
+            result=commerce.cart_operation_status(DB,s['uid'],operation_id)
+            if result.get('status')=='UNKNOWN':
+                from backend import cart_edit_journal
+                result=cart_edit_journal.inspect(DB,s['uid'],operation_id)
+            return result
+        except (commerce.Rejected, ValueError):raise HTTPException(422,'Invalid operation identity.') from None
 
 
 @router.post('/cart/operations/{operation_id}/reconcile')
@@ -1421,6 +1498,9 @@ async def reconcile_cart_operation(operation_id: str, request: Request,
         from backend import cart_lifecycle
         try:
             result=cart_lifecycle.reconcile(DB,s['uid'],operation_id)
+            if result.get('status')=='UNKNOWN':
+                from backend import cart_edit_journal
+                result=cart_edit_journal.reconcile(DB,s['uid'],operation_id)
             diagnostics.emit({'event':'cart_operation_recovery','status':result.get('status') if result.get('status') in ('COMMITTED','NOT_COMMITTED','UNKNOWN') else 'UNKNOWN'})
             return result
         except cart_lifecycle.Conflict:raise HTTPException(422,'Invalid operation identity.') from None
