@@ -8,7 +8,7 @@ from backend import catalog_revision, collaborative_groups as groups, commerce, 
 from backend.dev_api import connect
 
 
-def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000):
+def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repair=False):
     if (not isinstance(slots,list) or not slots or len(slots)>20 or type(max_combinations) is not int
             or not 1<=max_combinations<=1000):raise groups.GroupConflict('Invalid group allocation request.')
     for slot in slots:
@@ -25,17 +25,21 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000):
             raise groups.GroupConflict('Every current member needs exactly one allocation slot.')
         if len(slots)>4 or sum(s['quantity'] for s in slots)>20:
             return {'status':'UNSUPPORTED','reason':'existing_solver_capacity','authorization':'NOT_GRANTED','group_revision':group[1]}
-        original={};original_assignment=[];original_quantities=[];all_have_one=True
+        original={};original_assignment=[];original_quantities=[];all_have_one=True;previous={}
         users_by_member={m[1]:m[0] for m in members}
         for slot in slots:
             selected=db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,users_by_member[slot['member_id']])).fetchall()
             if len(selected)>1:return {'status':'UNSUPPORTED','reason':'multiple_selections_per_member','authorization':'NOT_GRANTED','group_revision':group[1]}
             if selected:
                 dish,quantity,locked=selected[0];original[dish]=original.get(dish,0)+quantity
+                previous[slot['member_id']]={'dish_id':dish,'quantity':quantity,'locked':bool(locked)}
                 original_assignment.append(dish);original_quantities.append(quantity)
                 if locked and (dish not in slot['candidates'] or slot['quantity']!=quantity):
                     return {'status':'NO_VERIFIED_ALLOCATION','reason':'locked_selection','authorization':'NOT_GRANTED','group_revision':group[1]}
-            else:all_have_one=False
+            else:
+                all_have_one=False;original_assignment.append(None);original_quantities.append(slot['quantity'])
+        if _repair and not previous:
+            return {'status':'NO_PRIOR_SELECTIONS','authorization':'NOT_GRANTED','group_revision':group[1]}
         # The host's restrictions apply to their own slot via the independent
         # verifier, not to other participants. The aggregate is only the shared
         # budget and same-restaurant rule enforced by the existing solver.
@@ -48,11 +52,18 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000):
             return group_allocation_verifier.verify_in_transaction(db,uid,group_id,expected_revision,slots,choice,catalog=restaurants)
         result=planning.plan_basket(user,conf,restaurants,[s['candidates'] for s in slots],
             max_combinations=max_combinations,quantities=[s['quantity'] for s in slots],slot_validator=verify_choice,
-            original=original if all_have_one else None,original_assignment=original_assignment if all_have_one else None,
-            original_quantities=original_quantities if all_have_one else None,return_alternatives=all_have_one)
+            original=original if all_have_one or _repair else None,original_assignment=original_assignment if all_have_one or _repair else None,
+            original_quantities=original_quantities if all_have_one or _repair else None,return_alternatives=all_have_one or _repair)
         output={'status':result['status'],'bindings':group_allocation_verifier.current_bindings(db,uid,group_id,expected_revision),
                 'group_revision':group[1],'catalog_revision':catalog_revision.current(db),
                 'solver_contract':result['solver_contract'],'authorization':'NOT_GRANTED','checkout_available':False}
+        if _repair and result['status']!='FEASIBLE':
+            # Counts are observed solver rejection categories, not a proven
+            # minimal conflict or a reason to relax another person's policy.
+            output['repair_conflicts']={'observed_rejections':result.get('conflicts',{}),
+                'search_complete':bool(result.get('search_complete')),
+                'missing_evidence':bool(result.get('missing_evidence')),
+                'scope':'DECLARED_CANDIDATE_POOL_ONLY'}
         if result['status']=='FEASIBLE':
             # Independently rerun verification before returning the selected basket.
             check=verify_choice(result['slot_assignments'])
@@ -79,6 +90,43 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000):
                     choice=list(result['slot_assignments']);choice[index]=candidate
                     append_alternative(choice,['single_slot_verified_alternative'])
             output['alternatives']=alternatives[:20]
-            output['alternative_scope']='solver_objectives_and_single_slot_changes' if all_have_one else 'single_slot_changes_only'
+            output['alternative_scope']='solver_objectives_and_single_slot_changes' if all_have_one or _repair else 'single_slot_changes_only'
             output['alternatives_truncated']=len(alternatives)>20
+            if _repair:
+                from collections import Counter
+                from backend.policy import valid_price
+                indexed={d['id']:d for restaurant in restaurants for d in restaurant['dishes']}
+                occurrences=Counter(d['id'] for restaurant in restaurants for d in restaurant['dishes'])
+                before_total=0
+                for old in previous.values():
+                    dish=indexed.get(old['dish_id'])
+                    if occurrences.get(old['dish_id'])!=1 or not dish or not valid_price(dish):
+                        before_total=None;break
+                    before_total+=dish['price_paise']*old['quantity']
+                changes=[]
+                for slot,dish_id in zip(slots,result['slot_assignments']):
+                    before=previous.get(slot['member_id'])
+                    after={'dish_id':dish_id,'quantity':slot['quantity']}
+                    preserved=bool(before and before['dish_id']==dish_id and before['quantity']==slot['quantity'])
+                    changes.append({'member_id':slot['member_id'],'before':before,'after':after,
+                                    'outcome':'PRESERVED' if preserved else 'REPLACED' if before else 'NEW_SELECTION'})
+                output['repair_review']={'changes':changes,'current_listed_before_subtotal_paise':before_total,
+                    'proposed_subtotal_paise':check['subtotal_paise'],
+                    'current_listed_subtotal_delta_paise':None if before_total is None else check['subtotal_paise']-before_total,
+                    'price_basis':'CURRENT_LISTINGS_NOT_HISTORICAL',
+                    'minimum_change_proven':bool(result.get('minimum_change_proven')),
+                    'minimum_change_scope':'DECLARED_CANDIDATE_POOL_ONLY',
+                    'objective':'lexicographic changed assigned portions, aggregate quantity changes, listed similarity and subtotal',
+                    'authorization':'NOT_GRANTED',
+                    'limitation':'This calculation does not approve changes; removed-member history is not reconstructed.'}
         return output
+
+
+def repair(path,uid,group_id,expected_revision,slots,*,max_combinations=1000):
+    """Read-only repair review using the bounded solver and current-state verifier.
+
+    One explicit slot per current member; supports an unselected new member.
+    Captured bindings must be reverified before any later consequential action.
+    This function does not apply choices or grant participant/checkout approval.
+    """
+    return plan(path,uid,group_id,expected_revision,slots,max_combinations=max_combinations,_repair=True)

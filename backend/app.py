@@ -277,9 +277,16 @@ def track_order(ctx: Context, order_id: str | None = None, confirmation_id: str 
     return result_call(commerce.track, DB, user_for(ctx)['id'], order_id)
 
 @mcp.tool()
-def cancel_order(order_id: str, ctx: Context) -> Result:
+def cancel_order(order_id: str, ctx: Context, operation_id: str | None = None, workflow_id: str | None = None) -> Result:
     """Cancel the owner's simulated order while it is PLACED."""
-    return result_call(commerce.track, DB, user_for(ctx)['id'], order_id, None, True)
+    uid=user_for(ctx)['id']
+    if operation_id is not None or workflow_id is not None:
+        # IDs are references only: an existing server-prepared lease-bound
+        # admission is required; model-supplied values grant no authority.
+        from backend import order_cancel_journal
+        try:return Result(status='OK',message='Simulated order cancelled.',data=order_cancel_journal.apply(DB,uid,operation_id,workflow_id,order_id))
+        except (order_cancel_journal.Conflict,commerce.Rejected):return Result(status='REJECTED',message='Cancellation unavailable or requires recovery.')
+    return result_call(commerce.track, DB, uid, order_id, None, True)
 
 mcp_app = mcp.streamable_http_app()
 

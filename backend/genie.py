@@ -1225,11 +1225,93 @@ async def group_allocation_plan(group_id: str,body: GroupAllocationRequest,reque
     return group_call(group_allocation.plan,group_owner(twiggy_session),group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],max_combinations=body.max_combinations)
 
 
+@router.post('/groups/{group_id}/repair')
+async def group_repair_plan(group_id: str,body: GroupAllocationRequest,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_allocation
+    guard(request,x_twiggy_request)
+    return group_call(group_allocation.repair,group_owner(twiggy_session),group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],max_combinations=body.max_combinations)
+
+
 @router.post('/groups/{group_id}/allocation/verify')
 async def group_allocation_verify(group_id: str,body: GroupAllocationVerification,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_allocation_verifier
     guard(request,x_twiggy_request)
     return group_call(group_allocation_verifier.verify,group_owner(twiggy_session),group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],body.assignment,expected_bindings=body.expected_bindings)
+
+
+class GroupCheckoutApproval(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    stage: Literal['order','high_value']
+    acknowledgement: int | None = Field(default=None,ge=0,le=1_000_000_000)
+
+
+@router.post('/groups/{group_id}/checkout')
+async def group_checkout_preview(group_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_checkout
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);uid=group_owner(twiggy_session)
+    return group_call(group_checkout.preview,uid,session['token'],twiggy_session,group_id,body.expected_revision)
+
+
+@router.post('/groups/{group_id}/checkout/{checkout_id}/approve')
+async def group_checkout_approve(group_id: str,checkout_id: str,body: GroupCheckoutApproval,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_checkout
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);uid=group_owner(twiggy_session)
+    return group_call(group_checkout.approve,uid,session['token'],twiggy_session,group_id,checkout_id,body.stage,body.acknowledgement)
+
+
+@router.get('/groups/{group_id}/checkout/{checkout_id}')
+async def group_checkout_status(group_id: str,checkout_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_checkout
+    return group_call(group_checkout.status,group_owner(twiggy_session),group_id,checkout_id)
+
+
+@router.get('/groups/{group_id}/orders')
+async def group_orders(group_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_checkout
+    return group_call(group_checkout.recent,group_owner(twiggy_session),group_id)
+
+
+@router.get('/groups/{group_id}/orders/{order_id}')
+async def group_order_track(group_id: str,order_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_checkout
+    return group_call(group_checkout.track,group_owner(twiggy_session),group_id,order_id)
+
+
+class GroupProposalCreate(GroupAllocationVerification):
+    pass
+
+
+@router.get('/groups/{group_id}/proposals')
+async def group_proposals_list(group_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_proposals
+    return group_call(group_proposals.list_active,group_owner(twiggy_session),group_id)
+
+
+@router.get('/groups/{group_id}/proposals/{proposal_id}')
+async def group_proposal_inspect(group_id: str,proposal_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_proposals
+    return group_call(group_proposals.inspect,group_owner(twiggy_session),group_id,proposal_id)
+
+
+@router.post('/groups/{group_id}/proposals')
+async def group_proposal_create(group_id: str,body: GroupProposalCreate,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_proposals
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);uid=group_owner(twiggy_session)
+    return group_call(group_proposals.create,uid,session['token'],group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],body.assignment,body.expected_bindings)
+
+
+@router.post('/groups/{group_id}/proposals/{proposal_id}/approve')
+async def group_proposal_approve(group_id: str,proposal_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_proposals
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);uid=group_owner(twiggy_session)
+    return group_call(group_proposals.approve,uid,session['token'],group_id,proposal_id)
+
+
+@router.post('/groups/{group_id}/proposals/{proposal_id}/apply')
+async def group_proposal_apply(group_id: str,proposal_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_proposals
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);uid=group_owner(twiggy_session)
+    return group_call(group_proposals.apply,uid,session['token'],group_id,proposal_id)
 
 
 class GroupRequirements(GroupRevision):
@@ -2433,9 +2515,46 @@ async def order(action: str, body: OrderAction, request: Request, x_twiggy_reque
     if action not in {'track','cancel'}: raise HTTPException(404, 'Unknown action')
     async with s['lock']:
         ensure_active(s)
+        if action=='track':
+            try:
+                async with client(s['token']) as mcp:return public_data(await call(mcp,'track_order',{'order_id':body.order_id}))
+            except Exception:raise HTTPException(503,'Order status unavailable.') from None
+        from backend import approval_workflow_fences,order_cancel_journal
+        operation=secrets.token_urlsafe(18)
         try:
-            async with client(s['token']) as mcp: return public_data(await call(mcp, action + '_order', {'order_id':body.order_id}))
-        except Exception: raise HTTPException(503, 'Order status unavailable.') from None
+            authority=approval_workflow_fences.start(DB,s['uid'],twiggy_session)
+            order_cancel_journal.prepare(DB,s['uid'],operation,authority[0],body.order_id,twiggy_session,s['token'],(authority[1],authority[2]))
+            order_cancel_journal.dispatch(DB,s['uid'],operation)
+        except Exception:
+            return {'status':'UNKNOWN','operation_id':operation,'message':'Cancellation preparation could not be confirmed. Check its outcome before retrying.'}
+        try:
+            async with client(s['token']) as mcp:
+                result=await call(mcp,'cancel_order',{'order_id':body.order_id,'operation_id':operation,'workflow_id':authority[0]})
+            if result.get('status')=='OK':return public_data(result)
+        except Exception:pass
+        return {'status':'UNKNOWN','operation_id':operation,'message':'Cancellation may still be in flight. Check its outcome before retrying.'}
+
+
+@router.get('/orders/cancellations')
+async def cancellation_operations(twiggy_session: str | None=Cookie(default=None)):
+    from backend import order_cancel_journal
+    s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s)
+        try:return order_cancel_journal.list_recent(DB,s['uid'])
+        except Exception:raise HTTPException(503,'Cancellation recovery unavailable.') from None
+
+
+@router.post('/orders/cancellations/{operation_id}/reconcile')
+async def cancellation_reconcile(operation_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import order_cancel_journal
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s)
+        try:return order_cancel_journal.reconcile(DB,s['uid'],operation_id)
+        except order_cancel_journal.Conflict:raise HTTPException(422,'Invalid operation identity.') from None
+        except Exception:raise HTTPException(503,'Cancellation recovery unavailable.') from None
+
 
 def search_quantity(message, query):
     """Recognize only explicit, adjacent portion counts for the searched text."""

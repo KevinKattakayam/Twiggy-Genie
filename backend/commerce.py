@@ -569,6 +569,11 @@ def track(db_path, uid, order_id, now=None, cancel=False):
             raise Rejected('Order not found.')
         current = order_status(row, now)
         if cancel:
+            # An admitted identified cancellation must be reconciled under the
+            # same database lock before a separate manual cancellation begins.
+            if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_cancellation_operations_v1'").fetchone()
+                    and db.execute("SELECT 1 FROM order_cancellation_operations_v1 WHERE user_id=? AND order_id=? AND state IN ('PREPARED','DISPATCH_PENDING')",(uid,order_id)).fetchone()):
+                raise Rejected('An earlier cancellation requires recovery.')
             if current['state'] != 'PLACED':
                 raise Rejected('Cancellation is available only while the simulated order is PLACED.')
             db.execute('UPDATE orders SET cancelled_at=? WHERE id=? AND user_id=? AND cancelled_at IS NULL', (now,order_id,uid))
