@@ -76,7 +76,9 @@ class HTTPMetrics:
                 status = message.get('status')
             await send(message)
         try:
-            await self.app(scope, receive, measured_send)
+            from backend import runtime_observability
+            with runtime_observability.http_span(scope.get('method'),_category(scope.get('path',''))):
+                await self.app(scope, receive, measured_send)
             completed = True
         finally:
             try:

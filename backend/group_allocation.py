@@ -96,7 +96,7 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repa
             max_combinations=max_combinations,quantities=[s['quantity'] for s in slots],slot_validator=verify_choice,
             original=original if all_have_one or _repair else None,original_assignment=original_assignment if all_have_one or _repair else None,
             original_quantities=original_quantities if all_have_one or _repair else None,return_alternatives=all_have_one or _repair,
-            hybrid=len(slots)>4,max_slots=20)
+            hybrid=len(slots)>4,max_slots=20,multiple_restaurants=groups.multiple_restaurants(db,group_id))
         output={'status':result['status'],'bindings':group_allocation_verifier.current_bindings(db,uid,group_id,expected_revision),
                 'group_revision':group[1],'catalog_revision':catalog_revision.current(db),
                 'solver_contract':result['solver_contract'],'authorization':'NOT_GRANTED','checkout_available':False}

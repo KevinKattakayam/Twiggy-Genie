@@ -113,7 +113,7 @@ def close(db_path, uid, request_id, expected_revision, *, now=None):
     return {'request_id':request_id, 'status':'closed'}
 
 
-def edit_draft(db_path, uid, request_id, batch, *, now=None, expected_fingerprint=None):
+def edit_draft(db_path, uid, request_id, batch, *, now=None, expected_fingerprint=None, reviewed_multilingual=None):
     """Atomically revise a temporary request without mutating cart or policies."""
     stamp=time.time() if now is None else now
     batch=request_intelligence.DraftRequirementBatch.model_validate(batch)
@@ -153,5 +153,11 @@ def edit_draft(db_path, uid, request_id, batch, *, now=None, expected_fingerprin
                    (revised.revision,revised.model_dump_json(),request_id,uid))
         from backend import request_checkpoint
         request_checkpoint.record(db,uid,request_id,revised.revision,revised.model_dump(),current['expires_at'],stamp,previous_revision=batch.expected_revision)
+        review_revision=None
+        if reviewed_multilingual is not None:
+            from backend import multilingual_checkpoint_v13
+            if not isinstance(reviewed_multilingual,tuple) or len(reviewed_multilingual)!=2:
+                raise commerce.Rejected('Reviewed interpretation unavailable.')
+            review_revision=multilingual_checkpoint_v13.record(db,uid,request_id,*reviewed_multilingual,stamp,current['expires_at'])
     return {'request_id':request_id,'revision':revised.revision,'expires_at':current['expires_at'],
-            'state':revised.model_dump(),'composition':composition}
+            'state':revised.model_dump(),'composition':composition,**({'saved_multilingual_review_revision':review_revision} if review_revision else {})}

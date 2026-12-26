@@ -141,7 +141,7 @@ class _HybridSearch:
         self.stop_reason='DECLARED_SPACE_EXHAUSTED'
 
 
-def plan_basket(user, constraints, restaurants, slots, *, max_combinations=1000, original=None, quantities=None, slot_validator=None, original_assignment=None, original_quantities=None, return_alternatives=False, return_pareto=False, max_frontier_options=20, hybrid=False, max_slots=4):
+def plan_basket(user, constraints, restaurants, slots, *, max_combinations=1000, original=None, quantities=None, slot_validator=None, original_assignment=None, original_quantities=None, return_alternatives=False, return_pareto=False, max_frontier_options=20, hybrid=False, max_slots=4, multiple_restaurants=False):
     """Find a same-restaurant basket for explicit lists of dish IDs.
 
     Every combination is checked by commerce.snapshot. The search stops at
@@ -157,7 +157,7 @@ def plan_basket(user, constraints, restaurants, slots, *, max_combinations=1000,
                    or any(not isinstance(dish_id, str) or not dish_id for dish_id in slot)
                    for slot in slots)):
         raise ValueError('Supply nonempty slots within the authorized capacity, each with at most 20 dish IDs.')
-    if type(hybrid) is not bool: raise ValueError('Invalid solver policy.')
+    if type(hybrid) is not bool or type(multiple_restaurants) is not bool or (multiple_restaurants and slot_validator is None): raise ValueError('Invalid solver policy.')
     slots = [sorted(set(slot)) for slot in slots]
     if quantities is None: quantities = [1] * len(slots)
     if (not isinstance(quantities,list) or len(quantities)!=len(slots)
@@ -224,7 +224,10 @@ def plan_basket(user, constraints, restaurants, slots, *, max_combinations=1000,
                        for reason in verdict.reasons + order_verdict.reasons):
                     unknown = True
         try:
-            snapshot = commerce.snapshot(user, constraints, items, restaurants)
+            if multiple_restaurants:
+                from backend import group_multi_snapshot
+                snapshot = group_multi_snapshot.snapshot(user,constraints,items,restaurants)
+            else:snapshot = commerce.snapshot(user, constraints, items, restaurants)
         except commerce.Rejected as error:
             message = str(error)
             if 'ETA is unavailable' in message:

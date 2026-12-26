@@ -80,11 +80,12 @@ def verify_in_transaction(db,uid,group_id,expected_revision,slots,assignment,*,c
             for field in ('budget_paise','per_item_budget_paise','min_spice_level','max_spice_level','max_eta_minutes'):
                 conf[field]=effective[field]
         if len(member_slots)!=len(member_pairs):continue
-        verified=allocation_verifier.verify(user,conf,restaurants,member_slots,member_assignment)
+        verified=allocation_verifier.verify(user,conf,restaurants,member_slots,member_assignment,
+                                            allow_multiple_restaurants=groups.multiple_restaurants(db,group_id))
         if verified['status']=='INVALID':return {'status':'INVALID','reasons':['participant_constraints']}
         if verified['status']!='VERIFIED' or verified['subtotal_paise'] is None:unknown=True
         else:total+=verified['subtotal_paise']
-    if len(restaurant_ids)>1:return {'status':'INVALID','reasons':['restaurant_intersection']}
+    if len(restaurant_ids)>1 and not groups.multiple_restaurants(db,group_id):return {'status':'INVALID','reasons':['restaurant_intersection']}
     if unknown:return {'status':'UNKNOWN','reasons':['catalog_or_constraint_unknown']}
     if group[2] is not None and total>group[2]:return {'status':'INVALID','reasons':['shared_budget']}
     return {'status':'VERIFIED','subtotal_paise':total,'catalog_revision':catalog_revision.current(db),'group_revision':group[1],

@@ -50,6 +50,21 @@ def _group(db,uid,group_id,expected=None,host=False):
     return row
 
 
+def multiple_restaurants(db,group_id):
+    row=db.execute('SELECT allow_multiple FROM group_restaurant_policy_v1 WHERE group_id=?',(group_id,)).fetchone()
+    return bool(row and row[0])
+
+
+def set_restaurant_policy(path,uid,group_id,expected_revision,allow_multiple,*,bearer_digest=None):
+    """Explicit host choice; changing it invalidates existing reviews."""
+    if type(allow_multiple) is not bool:raise GroupConflict('Invalid restaurant policy.')
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);row=_group(db,uid,group_id,expected_revision,host=True)
+        db.execute('INSERT INTO group_restaurant_policy_v1 VALUES(?,?) ON CONFLICT(group_id) DO UPDATE SET allow_multiple=excluded.allow_multiple',(group_id,int(allow_multiple)))
+        db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
+        return {'revision':row[1]+1,'allow_multiple_restaurants':allow_multiple,'checkout_authorization':'NOT_GRANTED'}
+
+
 def create(path,uid,shared_budget_paise=None,*,bearer_digest=None):
     budget=_budget(shared_budget_paise)
     with closing(connect(path,mode='rw')) as db,db:
@@ -198,6 +213,9 @@ def _snapshot(db,uid,items,budget,restaurants,group_id):
         conf['request_allergens']=composed['allergens']
         for field in ('budget_paise','per_item_budget_paise','min_spice_level','max_spice_level','max_eta_minutes'):
             conf[field]=composed[field]
+    if multiple_restaurants(db,group_id):
+        from backend import group_multi_snapshot
+        return group_multi_snapshot.snapshot(user,conf,items,restaurants)
     return commerce.snapshot(user,conf,items,restaurants,require_items=False)
 
 
@@ -242,6 +260,7 @@ def inspect(path,uid,group_id,*,bearer_digest=None):
                             'subtotal_paise':subtotal,'status':status})
         within_budget=valid and (row[2] is None or total<=row[2])
         return {'group_id':group_id,'revision':row[1],'role':row[4],'member_id':row[5],
+                'allow_multiple_restaurants':multiple_restaurants(db,group_id),
                 'own_requirements':_requirements(db,uid,group_id),
                 'selection_revision':row[6],'personal_budget_paise':row[7], 'shared_budget_paise':row[2],
                 'members':members,'subtotal_paise':total if valid else None,

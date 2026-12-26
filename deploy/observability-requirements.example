@@ -1,0 +1,4 @@
+# Optional local trace exporter. Install separately from the core runtime.
+# Wheel SHA-256 values below are for the universal wheels fetched from PyPI.
+opentelemetry-sdk==1.46.2 --hash=sha256:97eb8db96090b74ef5532ffff5fa3af44ab2ff1bdf5406dca74940b499860af6
+opentelemetry-semantic-conventions==0.67b2 --hash=sha256:aae493a3c8c5947a905bc4ed4983b2a38d149f312e5cf43098bb697abcb3d8c5

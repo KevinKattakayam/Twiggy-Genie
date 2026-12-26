@@ -69,6 +69,7 @@ def capture(db,uid,group_id,revision,slots,assignment,*,event,operation_ref,appr
     from backend import group_proposals
     payload={'version':1,'event':event,'group_id':group_id,'operation_ref':operation_ref,
              'group_revision':revision,'bindings':binding,'shared_budget_paise':group[2],
+             'allow_multiple_restaurants':groups.multiple_restaurants(db,group_id),
              'account_fingerprint':group_proposals._fingerprint(db,group_id),
              'participants':participants,'catalog':catalog,'subtotal_paise':check['subtotal_paise'],
              'approval_references':approvals or [],'solver_status':'NOT_CAPTURED',
@@ -84,6 +85,8 @@ def _verify(payload):
         if payload['version']!=1 or payload['event'] not in ('PROPOSAL_APPLIED','ORDER_PLACED','CHECKOUT_PREPARED'):
             return 'UNSUPPORTED'
         members=payload['participants'];catalog=payload['catalog']
+        multiple=payload.get('allow_multiple_restaurants',False)
+        if type(multiple) is not bool:return 'INVALID'
         if not isinstance(members,list) or not 1<=len(members)<=20:return 'INVALID'
         if len({m['member_id'] for m in members})!=len(members):return 'INVALID'
         if any(type(m['user_id']) is not int for m in members) or len({m['user_id'] for m in members})!=len(members):return 'INVALID'
@@ -99,10 +102,10 @@ def _verify(payload):
             if sorted((x['dish_id'],x['quantity']) for x in m['locked'])!=sorted((x['dish_id'],x['quantity']) for x in m['before'] if x['locked']):return 'INVALID'
             if any(chosen.get(lock['dish_id'])!=lock['quantity'] for lock in m['locked']):return 'INVALID'
             if m['expected_quantity'] is not None and sum(chosen.values())!=m['expected_quantity']:return 'INVALID'
-            result=allocation_verifier.verify(m['policy'],m['constraints'],catalog,slots,choices)
+            result=allocation_verifier.verify(m['policy'],m['constraints'],catalog,slots,choices,allow_multiple_restaurants=multiple)
             if result['status']!='VERIFIED' or type(result['subtotal_paise']) is not int:return 'INVALID'
             total+=result['subtotal_paise']
-        if len(restaurant_ids)!=1 or total!=payload['subtotal_paise']:return 'INVALID'
+        if (not multiple and len(restaurant_ids)!=1) or not restaurant_ids or total!=payload['subtotal_paise']:return 'INVALID'
         if payload['shared_budget_paise'] is not None and total>payload['shared_budget_paise']:return 'INVALID'
         approvals=payload['approval_references']
         if not isinstance(approvals,list):return 'INVALID'
@@ -211,6 +214,10 @@ def _operation_link(db,payload,receipt_id):
         for _,quantity,dish in _captured_assignment(payload):quantities[dish]+=quantity
         items=snapshot['items']
         if len(items)!=len(quantities) or {item['dish_id']:item['quantity'] for item in items}!=dict(quantities):return False
+        if payload.get('allow_multiple_restaurants',False):
+            if (snapshot.get('restaurant_policy')!='MULTIPLE_SIMULATED' or
+                snapshot.get('restaurant_partitions')!=group_checkout._partition_specs(items,slots,assignment)):return False
+        elif snapshot.get('restaurant_partitions') is not None:return False
         prices={d['id']:d['price_paise'] for r in payload['catalog'] for d in r['dishes']}
         if any(item['unit_price_paise']!=prices.get(item['dish_id']) for item in items):return False
         return snapshot['total_paise']==snapshot['subtotal_paise']==payload['subtotal_paise']

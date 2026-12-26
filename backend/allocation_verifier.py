@@ -4,7 +4,7 @@ from backend.policy import catalog_facts, evaluate, valid_price
 from backend.eta import dish_eta
 
 
-def verify(user, constraints, restaurants, slots, assignment):
+def verify(user, constraints, restaurants, slots, assignment, *, allow_multiple_restaurants=False):
     if len(slots)!=len(assignment) or not slots:
         return {'status':'INVALID','reasons':['incomplete_allocation']}
     indexed={d['id']:(r,d) for r in restaurants for d in r['dishes']}
@@ -18,7 +18,7 @@ def verify(user, constraints, restaurants, slots, assignment):
         restaurant,dish=found
         if restaurant.get('open') is not True or dish.get('available') is not True or restaurant['city'].casefold()!=user['city'].casefold():
             reasons.append('availability')
-        if restaurant_id is not None and restaurant_id!=restaurant['id']: reasons.append('restaurant_intersection')
+        if not allow_multiple_restaurants and restaurant_id is not None and restaurant_id!=restaurant['id']: reasons.append('restaurant_intersection')
         restaurant_id=restaurant['id']
         quantity=slot.get('quantity')
         if type(quantity) is not int or not 1<=quantity<=20: reasons.append('quantity'); continue

@@ -272,12 +272,14 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
     """Edit your cart, fence prior versioned edits, or apply an owned reviewed proposal."""
     if postgres_enabled():
         from backend import postgres_app_storage
-        if (operation!='add' or workflow_id is not None or proposal_id is not None or replace_dish_id is not None
+        if (operation not in ('add','set','remove') or workflow_id is not None or proposal_id is not None or replace_dish_id is not None
             or budget_paise is not None or request_allergens is not None or max_eta_minutes is not None
             or reset_constraints or per_item_budget_paise is not None or clear_per_item_budget or request_diet is not None
             or spice_required or clear_spice or min_spice_level is not None or max_spice_level is not None):
             return Result(status='NOT_IMPLEMENTED',message='This operation is unavailable on the selected storage backend.')
-        return result_call(postgres_app_storage.add,user_for(ctx)['id'],authority_for(ctx),dish_id,quantity,operation_id,expected_cart_version)
+        if operation=='add':
+            return result_call(postgres_app_storage.add,user_for(ctx)['id'],authority_for(ctx),dish_id,quantity,operation_id,expected_cart_version)
+        return result_call(postgres_app_storage.edit,user_for(ctx)['id'],authority_for(ctx),dish_id,quantity,operation,operation_id,expected_cart_version)
     if proposal_id is not None:
         if operation_id is not None or workflow_id is not None:
             return Result(status='REJECTED', message='Operation identity is unsupported for proposals.')
@@ -320,19 +322,27 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
 @mcp.tool()
 def preview_order(ctx: Context) -> Result:
     """Validate the live cart and issue an expiring, single-use confirmation."""
-    if postgres_enabled():return Result(status='NOT_IMPLEMENTED',message='Checkout is unavailable on the selected storage backend.')
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        return result_call(postgres_app_storage.preview,user_for(ctx)['id'],authority_for(ctx))
     return result_call(commerce.preview, DB, user_for(ctx)['id'], fixture(),bearer_digest=authority_for(ctx))
 
 @mcp.tool()
 def place_order(confirmation_id: str, ctx: Context, high_value_acknowledged_total_paise: int | None = None) -> Result:
     """Place a previewed simulated order; totals above 200000 paise require exact-total acknowledgement."""
-    if postgres_enabled():return Result(status='NOT_IMPLEMENTED',message='Checkout is unavailable on the selected storage backend.')
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        return result_call(postgres_app_storage.place,user_for(ctx)['id'],authority_for(ctx),confirmation_id,high_value_acknowledged_total_paise)
     return result_call(commerce.place, DB, user_for(ctx)['id'], fixture(), confirmation_id, high_value_acknowledged_total_paise,bearer_digest=authority_for(ctx))
 
 @mcp.tool()
 def track_order(ctx: Context, order_id: str | None = None, confirmation_id: str | None = None) -> Result:
     """Return the owner's persistent, simulated order timeline."""
-    if postgres_enabled():return Result(status='NOT_IMPLEMENTED',message='Orders are unavailable on the selected storage backend.')
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        try:found=postgres_app_storage.track(user_for(ctx)['id'],authority_for(ctx),order_id,confirmation_id)
+        except commerce.Rejected as error:return Result(status='REJECTED',message=str(error))
+        return Result(status='OK',message='Simulated development commerce.',data=found) if found else Result(status='NOT_FOUND',message='No order found yet; the outcome may still be unknown.')
     if confirmation_id and not order_id:
         try:found = commerce.find_order_by_confirmation(DB, user_for(ctx)['id'], confirmation_id,bearer_digest=authority_for(ctx))
         except commerce.Rejected:return Result(status='REJECTED',message='Authorization expired or revoked.')
@@ -344,7 +354,10 @@ def track_order(ctx: Context, order_id: str | None = None, confirmation_id: str 
 @mcp.tool()
 def cancel_order(order_id: str, ctx: Context, operation_id: str | None = None, workflow_id: str | None = None) -> Result:
     """Cancel the owner's simulated order while it is PLACED."""
-    if postgres_enabled():return Result(status='NOT_IMPLEMENTED',message='Orders are unavailable on the selected storage backend.')
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        if workflow_id is not None:return Result(status='NOT_IMPLEMENTED',message='Workflow-owned cancellation is unavailable on this backend.')
+        return result_call(postgres_app_storage.cancel,user_for(ctx)['id'],authority_for(ctx),order_id,operation_id)
     uid=user_for(ctx)['id'];authority=authority_for(ctx)
     if operation_id is not None or workflow_id is not None:
         # IDs are references only: an existing server-prepared lease-bound
@@ -376,8 +389,13 @@ class AuthenticateMCP:
 @asynccontextmanager
 async def lifespan(app):
     setup()
-    async with mcp.session_manager.run():
-        yield
+    from backend import otel_local_export
+    exporter=otel_local_export.configure()
+    try:
+        async with mcp.session_manager.run():
+            yield
+    finally:
+        if exporter is not None:exporter.shutdown()
 
 class PrivateAPIResponses:
     """Keep credentials and user responses out of browser and intermediary caches."""
@@ -445,7 +463,7 @@ def ready():
             dsn,epoch=postgres_app_storage._settings()
             with postgres_app_storage.connection(dsn) as db,postgres_app_storage.transaction(db):
                 postgres_app_storage._guard(db,epoch);postgres_app_storage._catalog(db)
-            return {'status':'ready','storage':'postgresql','capabilities':['accounts','authentication','discovery','menu','identified_cart_addition']}
+            return {'status':'ready','storage':'postgresql','capabilities':['accounts','authentication','discovery','menu','identified_cart_addition','identified_cart_edit','simulated_preview','simulated_order','simulated_cancellation']}
         except Exception:return JSONResponse({'status':'unavailable'},status_code=503)
     try:
         with closing(connect(DB, mode='ro', timeout=1)) as db:

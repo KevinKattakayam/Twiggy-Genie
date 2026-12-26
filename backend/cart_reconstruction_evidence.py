@@ -188,7 +188,7 @@ def export(path,uid,operation_id):
     cart_lifecycle.identity(operation_id)
     with closing(connect(path,mode='ro')) as db:
         db.execute('BEGIN');policy=destination._policy(db)
-        row=db.execute('SELECT payload,payload_sha256 FROM cart_reconstruction_evidence_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone()
+        row=db.execute('SELECT payload,payload_sha256,sequence FROM cart_reconstruction_evidence_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone()
         if not policy or not row:raise destination.EvidenceError('Committed cart evidence unavailable.')
         body=json.loads(row[0]);_verify_body(body)
         if sha256(row[0].encode()).hexdigest()!=row[1] or policy[5]!=_canonical(_binding(db)):raise destination.EvidenceError('Evidence or recovery binding changed.')
@@ -208,8 +208,91 @@ def export(path,uid,operation_id):
         if identifier in anchored and anchored[identifier]!=row[1]:
             raise destination.EvidenceError('Conflicting evidence anchor.')
         anchored[identifier]=row[1]
+        # The primary sequence is committed with the mutation.  Anchoring an
+        # exported sequence can reveal gaps *within* this observed stream, but
+        # cannot establish whether a later or uncaptured commit was lost.
+        streams=record.setdefault('cart_evidence_coverage_v1',{})
+        if not isinstance(streams,dict) or (len(streams)>=16 and policy[0] not in streams):
+            raise destination.EvidenceError('Recovery coverage is unavailable.')
+        if type(row[2]) is not int or not 1<=row[2]<=9223372036854775807:
+            raise destination.EvidenceError('Recovery evidence sequence is invalid.')
+        header={'version':1,'backup_sha256':body['before']['backup_sha256'],
+                'binding':binding,'destination_device':policy[3],'destination_inode':policy[4]}
+        stream=streams.get(policy[0])
+        if stream is None:
+            stream={**header,'entries':{}};streams[policy[0]]=stream
+        if not isinstance(stream,dict) or any(stream.get(k)!=v for k,v in header.items()):
+            raise destination.EvidenceError('Recovery coverage stream conflicts.')
+        entries=stream.get('entries')
+        if not isinstance(entries,dict) or (len(entries)>=1000 and str(row[2]) not in entries):
+            raise destination.EvidenceError('Recovery coverage capacity exhausted.')
+        entry={'evidence_id':identifier,'sha256':row[1]}
+        if str(row[2]) in entries and entries[str(row[2])]!=entry:
+            raise destination.EvidenceError('Recovery coverage sequence conflicts.')
+        entries[str(row[2])]=entry
         restore_lab._write(ref,record)
     return {'status':'EXPORTED','evidence_id':identifier}
+
+
+def inspect_coverage(reference,directory):
+    """Inspect bounded exported cart evidence without access to the primary.
+
+    An unsigned, owner-controlled reference can describe only observed exports.
+    Even a contiguous verified stream cannot prove that no later or uncaptured
+    mutation committed. The returned tail is therefore always UNKNOWN.
+    """
+    with restore_lab._lock(reference,False) as ref:
+        record=restore_lab._read(ref)
+        streams=record.get('cart_evidence_coverage_v1',{})
+        anchors=record.get('cart_evidence_v1',{})
+        if not isinstance(streams,dict) or len(streams)>16 or not isinstance(anchors,dict) or len(anchors)>1000:
+            raise restore_lab.RecoveryBlocked('Recovery coverage is malformed')
+        if not streams:
+            return {'status':'NO_INDEXED_EXPORTS','streams':0,'unindexed_anchors':len(anchors),
+                    'missing_sequences':0,'unavailable_evidence':0,'tail':'UNKNOWN',
+                    'scope':'EXPORTED_IDENTIFIED_CART_ONLY','authenticity':'UNSIGNED'}
+        verified_ids=set();missing=0;unavailable=0;observed=0
+        for stream_id,stream in streams.items():
+            if not isinstance(stream_id,str) or not re.fullmatch('[0-9a-f]{32}',stream_id) or not isinstance(stream,dict):
+                raise restore_lab.RecoveryBlocked('Recovery coverage is malformed')
+            entries=stream.get('entries');binding=stream.get('binding');backup=stream.get('backup_sha256')
+            device=stream.get('destination_device');inode=stream.get('destination_inode')
+            if (stream.get('version')!=1 or not isinstance(entries,dict) or len(entries)>1000 or
+                not isinstance(binding,dict) or not isinstance(backup,str) or not re.fullmatch('[0-9a-f]{64}',backup) or
+                type(device) is not int or type(inode) is not int or
+                (binding.get('deployment'),binding.get('database'))!=(record['deployment'],record['database']) or
+                type(binding.get('epoch')) is not int or binding['epoch']>record['epoch']):
+                raise restore_lab.RecoveryBlocked('Recovery coverage is malformed')
+            try:fd,_=destination._directory(directory,(device,inode))
+            except (OSError,destination.EvidenceError):raise restore_lab.RecoveryBlocked('Evidence destination unavailable') from None
+            sequences=[]
+            try:
+                for key,entry in entries.items():
+                    if (not isinstance(key,str) or not re.fullmatch('[1-9][0-9]{0,18}',key) or int(key)>9223372036854775807 or
+                        not isinstance(entry,dict) or set(entry)!={'evidence_id','sha256'}):
+                        raise restore_lab.RecoveryBlocked('Recovery coverage is malformed')
+                    seq=int(key);sequences.append(seq);identifier=entry['evidence_id'];digest=entry['sha256']
+                    if (not isinstance(identifier,str) or not re.fullmatch('[0-9a-f]{32}',identifier) or
+                        not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest) or
+                        identifier in verified_ids or anchors.get(identifier)!=digest):
+                        raise restore_lab.RecoveryBlocked('Recovery coverage conflicts')
+                    verified_ids.add(identifier);observed+=1
+                    try:
+                        envelope=json.loads(destination._read(fd,identifier+'.json'))
+                        if (set(envelope)!={'body','sha256','authenticity'} or envelope['authenticity']!='UNSIGNED' or
+                            envelope['sha256']!=digest or _digest(envelope['body'])!=digest):raise ValueError()
+                        body=envelope['body'];_verify_body(body)
+                        actual=sha256(('cart-evidence-v1:'+str(body['user_id'])+':'+body['operation_id']).encode()).hexdigest()[:32]
+                        if (actual!=identifier or body['before']['binding']!=binding or body['before']['backup_sha256']!=backup):raise ValueError()
+                    except (OSError,ValueError,TypeError,KeyError,destination.EvidenceError):
+                        unavailable+=1
+            finally:os.close(fd)
+            if sequences:missing+=max(sequences)-len(sequences)
+        unindexed=len(set(anchors)-verified_ids)
+        return {'status':'GAPS_DETECTED' if missing or unavailable or unindexed else 'OBSERVED_EXPORTS_VERIFIED',
+                'streams':len(streams),'observed_exports':observed,'missing_sequences':missing,
+                'unavailable_evidence':unavailable,'unindexed_anchors':unindexed,'tail':'UNKNOWN',
+                'scope':'EXPORTED_IDENTIFIED_CART_ONLY','authenticity':'UNSIGNED'}
 
 
 def reconstruct_fenced(database,reference,evidence_path,backup_path):
@@ -333,3 +416,16 @@ def run_once(path,worker,*,now=None,lease_seconds=30):
             db.execute('BEGIN IMMEDIATE')
             changed=db.execute("UPDATE cart_evidence_delivery_v1 SET state=?,worker=NULL,lease_until=NULL,next_attempt=? WHERE sequence=? AND state='CLAIMED' AND worker=? AND fence=? AND lease_until>?",('DEAD' if attempts>=8 else 'RETRY',checked+min(300,2**min(attempts,8)),sequence,worker,fence,checked)).rowcount
             return {'status':('DEAD' if attempts>=8 else 'RETRY') if changed else 'UNKNOWN'}
+
+
+def main():
+    """Inspect the locally available export index even when the primary is lost."""
+    import argparse
+    parser=argparse.ArgumentParser(description='Inspect observed cart evidence coverage; never reopens admission')
+    parser.add_argument('--coverage-reference',required=True,help='Absolute recovery reference path')
+    parser.add_argument('--coverage-directory',required=True,help='Configured private evidence directory')
+    args=parser.parse_args()
+    print(json.dumps(inspect_coverage(args.coverage_reference,args.coverage_directory),sort_keys=True))
+
+
+if __name__=='__main__':main()

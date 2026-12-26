@@ -1618,6 +1618,20 @@ function providerLabel(provider) {
         }
         row.append(resume,remove);root.append(row);
       }
+      const multilingual=await fetch('/api/genie/multilingual-checkpoints',{cache:'no-store'});
+      if(scope!==currentCartScope)return;
+      if(multilingual.ok){
+        const items=await multilingual.json();
+        for(const review of items.reviews){
+          const row=node('div');row.append(node('p','Saved reviewed interpretation · expires '+new Date(review.expires_at*1000).toLocaleString(),'fine'));
+          const reopen=node('button','Review saved interpretation','secondary');reopen.type='button';
+          reopen.onclick=async()=>{reopen.disabled=true;try{
+            await post('multilingual-checkpoints/'+encodeURIComponent(review.request_id)+'/resume',{expected_review_revision:review.review_revision});
+            if(scope!==currentCartScope)return;$('preview').hidden=true;$('proposal').hidden=true;approval=null;
+            await restoreRequestDraft(true,review.request_id);announce('Review the saved requirements and current choices again; no order approval was restored.');$('checkpoint-refresh').click();
+          }catch(error){announce(error.message);reopen.disabled=false;}};row.append(reopen);root.append(row);
+        }
+      }else root.append(node('p','Saved interpretations are unavailable.','fine'));
       const saved=await fetch('/api/genie/recommendation-checkpoints',{cache:'no-store'});
       if(scope!==currentCartScope)return;
       if(!saved.ok){root.append(node('p','Saved recommendation reviews are unavailable.','fine'));return;}
@@ -1964,6 +1978,14 @@ function providerLabel(provider) {
     groupState=state; groupScope=scope; $('group-id').value=state.group_id;
     const root=$('group-details'); root.replaceChildren();
     root.append(node('p',`Group ${state.role.toLowerCase()} · Basket ${state.budget_status.toLowerCase().replaceAll('_',' ')} · Checkout requires host review`));
+    root.append(node('p',state.allow_multiple_restaurants?'Multiple restaurants enabled for simulated group orders.':'This group currently uses one restaurant.','fine'));
+    if(state.role==='HOST'){
+      const policy=node('button',state.allow_multiple_restaurants?'Use one restaurant':'Allow multiple restaurants','secondary');policy.type='button';
+      policy.onclick=async()=>{if(!groupReady())return;try{
+        await post(`groups/${state.group_id}/restaurant-policy`,{expected_revision:groupState.revision,allow_multiple:!state.allow_multiple_restaurants});
+        await showGroup(state.group_id);$('group-status').textContent='Restaurant policy changed. Review selections and checkout again.';
+      }catch(_){$('group-status').textContent='Could not change restaurant policy. Refresh the group.';}};root.append(policy);
+    }
     for (const member of state.members) {
       const box=node('div'); box.append(node('p',(member.mine?'Your selections':'Participant')+' · '+member.status.toLowerCase().replaceAll('_',' ')));
       for (const item of member.items) box.append(node('p',`${item.dish_id} × ${item.quantity}${item.locked?' (locked)':''}`,'fine'));
@@ -2068,7 +2090,8 @@ function providerLabel(provider) {
         const preview=await post(`groups/${state.group_id}/checkout`,{expected_revision:groupState.revision});
         if(checkoutScope!==currentCartScope)return;
         const panel=node('div');panel.append(node('h3','Review simulated group order'));
-        for(const item of preview.snapshot.items)panel.append(node('p',`${item.name} × ${item.quantity}`,'fine'));
+        for(const item of preview.snapshot.items)panel.append(node('p',`${item.name} × ${item.quantity} · ${item.restaurant_name}`,'fine'));
+        if(preview.snapshot.restaurant_partitions)panel.append(node('p','Restaurant orders are persisted together in this simulator. No external merchant order is placed.','fine'));
         panel.append(node('p',`Food subtotal ${money(preview.snapshot.total_paise)}. No payment or delivery is performed.`));
         const approve=node('button','Approve simulated group order','secondary');approve.type='button';
         async function submitApproval(stage,acknowledgement=null){
@@ -2108,7 +2131,7 @@ function providerLabel(provider) {
     const response=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders`,{cache:'no-store'});if(!response.ok)throw Error('Group orders unavailable.');
     const data=await response.json();if(!data.orders.length)root.append(node('p','No committed group order is available.','fine'));
     for(const entry of data.orders){if(entry.status!=='COMMITTED'){root.append(node('p','An order needs reconciliation.','fine'));continue;}
-      const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const tracked=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();const localEvent={pending:'Local order history update pending.',recorded:'Local order history recorded.',intervention_required:'Local order history needs attention.',unknown:'Local order history unavailable.'}[info.local_lifecycle_event]||'Local order history unavailable.';root.append(node('p',`Simulated order: ${info.state}. ${localEvent} No payment or delivery.`));}catch(_){announce('Group order status unavailable.');}};root.append(button);}
+      const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const tracked=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();const localEvent={pending:'Local order history update pending.',recorded:'Local order history recorded.',intervention_required:'Local order history needs attention.',unknown:'Local order history unavailable.'}[info.local_lifecycle_event]||'Local order history unavailable.';root.append(node('p',`Simulated order: ${info.state}. ${localEvent} No payment or delivery.`));for(const part of (info.restaurant_orders||[]))root.append(node('p',`Restaurant ${part.restaurant_id}: ${part.state}, subtotal ${money(part.subtotal_paise)}. Simulated.`, 'fine'));}catch(_){announce('Group order status unavailable.');}};root.append(button);}
   }catch(error){announce(error.message||'Group order status unavailable.');}};
   $('group-receipts').onclick=async()=>{const root=$('group-order-results'),scope=currentCartScope,groupId=$('group-id').value.trim();root.replaceChildren();
     if(!scope || !groupId){announce('Sign in and enter a group reference.');return;}

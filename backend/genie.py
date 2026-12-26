@@ -204,7 +204,7 @@ async def multilingual_interpret(body: MultilingualInterpretation,request: Reque
             s['multilingual_review']={'id':review_id,'fingerprint':fingerprint,'created':time.monotonic(),
                                       'unresolved':draft['state']['unresolved']}
             if prior:
-                s['multilingual_review'].update({'request_id':body.request_id,'draft':draft})
+                s['multilingual_review'].update({'request_id':body.request_id,'draft':draft,'workflow_id':execution.workflow_id})
             return {'review_id':review_id,**draft,'expires_in_seconds':300}
         except Exception:
             raise HTTPException(503,'Could not interpret this request. You can type or refine it normally.') from None
@@ -229,7 +229,8 @@ async def multilingual_followup_review(body: MultilingualFollowupReview,request:
             state=request_intelligence.RequestState.model_validate(current['state'])
             batch=multilingual_continuation_v11.reviewed_batch(state,review['draft'],body.approved_indices)
             result=request_store.edit_draft(DB,s['uid'],review['request_id'],batch,
-                                            expected_fingerprint=review['fingerprint'])
+                                            expected_fingerprint=review['fingerprint'],
+                                            reviewed_multilingual=(review['workflow_id'],twiggy_session))
         except (ValueError,ValidationError,commerce.Rejected):
             raise HTTPException(409,'The request, account or cart changed. Review again.') from None
         s.pop('multilingual_review',None)
@@ -416,6 +417,38 @@ async def list_recommendation_checkpoints(twiggy_session: str | None = Cookie(de
         return {'reviews':recommendation_checkpoint.list_owner(DB,s['uid'],bearer=s['token'])}
     except commerce.Rejected:raise HTTPException(401,'Session unavailable.') from None
     except Exception:raise HTTPException(503,'Saved reviews are unavailable.') from None
+
+
+@router.get('/multilingual-checkpoints')
+async def list_multilingual_checkpoints(twiggy_session: str | None = Cookie(default=None)):
+    from backend import multilingual_checkpoint_v13
+    s=session_for(twiggy_session);ensure_active(s)
+    try:return {'reviews':multilingual_checkpoint_v13.list_owner(DB,s['uid'],bearer=s['token'])}
+    except commerce.Rejected:raise HTTPException(401,'Session unavailable.') from None
+    except Exception:raise HTTPException(503,'Saved interpretations are unavailable.') from None
+
+
+@router.post('/multilingual-checkpoints/{request_id}/resume')
+async def resume_multilingual_checkpoint(request_id: str,body: RecommendationReviewResume,request: Request,
+                                         x_twiggy_request: str | None=Header(default=None),
+                                         twiggy_session: str | None=Cookie(default=None)):
+    from backend import approval_workflow_fences,multilingual_checkpoint_v13
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s);require_resolved(s)
+        try:
+            saved=multilingual_checkpoint_v13.list_owner(DB,s['uid'],bearer=s['token'])
+            if not any(x['request_id']==request_id and x['review_revision']==body.expected_review_revision for x in saved):
+                raise commerce.Rejected('Saved interpretation unavailable.')
+            authority=approval_workflow_fences.start(DB,s['uid'],twiggy_session)
+            result=multilingual_checkpoint_v13.resume(DB,s['uid'],request_id,body.expected_review_revision,
+                bearer=s['token'],session=twiggy_session,authority=authority)
+            s.pop('recommendation_context',None);s['proposal_ids']=set()
+            if s.get('approval') in {'AWAITING_ORDER_APPROVAL','AWAITING_HIGH_VALUE_APPROVAL'}:clear_pending(s)
+            return result
+        except (commerce.Rejected,ValidationError,ValueError):
+            raise HTTPException(409,'Saved interpretation changed, expired or needs review.') from None
+        except Exception:raise HTTPException(503,'Saved interpretation is unavailable.') from None
 
 
 @router.post('/recommendation-checkpoints/{request_id}/resume')
@@ -1120,7 +1153,9 @@ async def call(session, name, args):
     started=time.monotonic_ns();outcome='interrupted'
     try:
         try:
-            result = await asyncio.wait_for(session.call_tool(name, args), timeout=timeout)
+            from backend import runtime_observability
+            with runtime_observability.tool_span(name):
+                result = await asyncio.wait_for(session.call_tool(name, args), timeout=timeout)
         except asyncio.TimeoutError:
             outcome='timeout';diagnostics.emit({'event':'mcp_transport_failure','tool':diagnostic_tool});raise
         except Exception:
@@ -1524,6 +1559,10 @@ class GroupBudget(GroupRevision):
     shared: bool = False
 
 
+class GroupRestaurantPolicy(GroupRevision):
+    allow_multiple: bool
+
+
 def group_owner(cookie):
     session=session_for(cookie);ensure_active(session)
     if 'expires_at' not in session:raise HTTPException(403,'Group planning requires an account.')
@@ -1560,6 +1599,13 @@ async def group_join(body: GroupJoin,request: Request,x_twiggy_request: str | No
 async def group_inspect(group_id: str,twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups
     return group_authorized_call(collaborative_groups.inspect,twiggy_session,group_id)
+
+
+@router.post('/groups/{group_id}/restaurant-policy')
+async def group_restaurant_policy(group_id: str,body: GroupRestaurantPolicy,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    guard(request,x_twiggy_request)
+    return group_authorized_call(collaborative_groups.set_restaurant_policy,twiggy_session,group_id,body.expected_revision,body.allow_multiple)
 
 
 @router.post('/groups/{group_id}/invitations')

@@ -93,7 +93,7 @@ class PostgreSQLApplicationTest(unittest.TestCase):
                             retry=await call('add_to_cart',args);self.assertTrue(retry['data']['operation']['replayed'])
                             conflict=await call('add_to_cart',{**args,'quantity':2});self.assertEqual(conflict['status'],'REJECTED')
                             stale=await call('add_to_cart',{**args,'operation_id':uuid4().hex});self.assertEqual(stale['status'],'REJECTED')
-                            self.assertEqual((await call('preview_order',{}))['status'],'NOT_IMPLEMENTED')
+                            self.assertEqual((await call('preview_order',{}))['status'],'OK')
                         if plain:self.assertEqual((await call('add_to_cart',{'dish_id':'d4'}))['status'],'OK')
                         return await call('view_cart',{})
         asyncio.run(journey(a,True))
@@ -114,6 +114,81 @@ class PostgreSQLApplicationTest(unittest.TestCase):
             self.assertEqual(client.post('/api/genie/login',json={'username':username,'password':password}).status_code,200)
             self.assertIn('twiggy_session',client.cookies)
             self.assertEqual(client.post('/api/genie/logout',json={}).status_code,200)
+
+    def test_direct_mcp_checkout_edit_and_recovery(self):
+        profile={'diet':'veg','allergens':['peanut'],'city':'Pune','budget':10000}
+        token=httpx.post(self.url+'/api/eval/token',json=profile).json()['token']
+        other=httpx.post(self.url+'/api/eval/token',json=profile).json()['token']
+        async def journey():
+            async with httpx.AsyncClient(headers={'Authorization':'Bearer '+token}) as client:
+                async with streamable_http_client(self.url+'/mcp',http_client=client) as (reader,writer,_):
+                    async with ClientSession(reader,writer) as session:
+                        await session.initialize()
+                        async def call(name,args):
+                            result=await session.call_tool(name,args);self.assertFalse(result.isError);return result.structuredContent
+                        add={'dish_id':'d4','quantity':1,'operation_id':uuid4().hex,'expected_cart_version':0}
+                        self.assertEqual((await call('add_to_cart',add))['status'],'OK')
+                        stale=(await call('preview_order',{}))['data']['confirmation_id']
+                        edit={'dish_id':'d4','operation':'set','quantity':2,'operation_id':uuid4().hex,'expected_cart_version':1}
+                        self.assertEqual((await call('add_to_cart',edit))['status'],'OK')
+                        self.assertTrue((await call('add_to_cart',edit))['data']['operation']['replayed'])
+                        self.assertEqual((await call('place_order',{'confirmation_id':stale}))['status'],'REJECTED')
+                        removal={'dish_id':'d4','operation':'remove','operation_id':uuid4().hex,'expected_cart_version':2}
+                        self.assertEqual((await call('add_to_cart',removal))['status'],'OK')
+                        self.assertTrue((await call('add_to_cart',removal))['data']['operation']['replayed'])
+                        self.assertEqual((await call('add_to_cart',{'dish_id':'d4','quantity':20,'operation_id':uuid4().hex,'expected_cart_version':3}))['status'],'OK')
+                        preview=(await call('preview_order',{}))['data'];confirmation=preview['confirmation_id']
+                        self.assertTrue(preview['high_value_acknowledgement_required'])
+                        self.assertEqual((await call('place_order',{'confirmation_id':confirmation}))['status'],'REJECTED')
+                        placed=await call('place_order',{'confirmation_id':confirmation,'high_value_acknowledged_total_paise':preview['preview']['total_paise']})
+                        self.assertEqual(placed['status'],'OK');order=placed['data']['order_id']
+                        self.assertTrue((await call('place_order',{'confirmation_id':confirmation}))['data']['retry'])
+                        self.assertEqual((await call('track_order',{'order_id':order}))['data']['state'],'PLACED')
+                        op=uuid4().hex
+                        self.assertEqual((await call('cancel_order',{'order_id':order,'operation_id':op}))['data']['state'],'CANCELLED')
+                        self.assertTrue((await call('cancel_order',{'order_id':order,'operation_id':op}))['data']['operation']['replayed'])
+                        return order
+        order=asyncio.run(journey())
+        async def check_other():
+            async with httpx.AsyncClient(headers={'Authorization':'Bearer '+other}) as client:
+                async with streamable_http_client(self.url+'/mcp',http_client=client) as (reader,writer,_):
+                    async with ClientSession(reader,writer) as session:
+                        await session.initialize()
+                        result=await session.call_tool('track_order',{'order_id':order})
+                        self.assertEqual(result.structuredContent['status'],'REJECTED')
+        asyncio.run(check_other())
+        self.stop();self.start()
+        from backend import postgres_app_storage as storage
+        from unittest.mock import patch
+        uid=httpx.get(self.url+'/api/profile',headers={'Authorization':'Bearer '+token}).json()['id']
+        with patch.dict(os.environ,{'TWIGGY_POSTGRES_DSN':os.environ['TWIGGY_TEST_POSTGRES_DSN'],'TWIGGY_POSTGRES_RECOVERY_EPOCH':'1'}):
+            self.assertEqual(storage.track(uid,sha256(token.encode()).hexdigest(),order_id=order)['state'],'CANCELLED')
+
+    def test_concurrent_checkout_and_expired_confirmation(self):
+        from backend import postgres_app_storage as storage
+        token=httpx.post(self.url+'/api/eval/token',json={'diet':'veg','allergens':[],'city':'Pune','budget':1000}).json()['token']
+        dsn=os.environ['TWIGGY_TEST_POSTGRES_DSN']
+        async def run():
+            async def call(name,args):
+                async with httpx.AsyncClient(headers={'Authorization':'Bearer '+token}) as client:
+                    async with streamable_http_client(self.url+'/mcp',http_client=client) as (reader,writer,_):
+                        async with ClientSession(reader,writer) as session:
+                            await session.initialize();result=await session.call_tool(name,args)
+                            self.assertFalse(result.isError);return result.structuredContent
+            self.assertEqual((await call('add_to_cart',{'dish_id':'d4'}))['status'],'OK')
+            expired=(await call('preview_order',{}))['data']['confirmation_id']
+            with storage.connection(dsn) as db,storage.transaction(db):
+                db.params('UPDATE twiggy_app_v1.confirmations SET expires_at=0 WHERE token_hash=$1',(sha256(expired.encode()).hexdigest(),))
+            self.assertEqual((await call('place_order',{'confirmation_id':expired}))['status'],'REJECTED')
+            confirmation=(await call('preview_order',{}))['data']['confirmation_id']
+            first,second=await asyncio.gather(call('place_order',{'confirmation_id':confirmation}),call('place_order',{'confirmation_id':confirmation}))
+            self.assertEqual((first['status'],second['status']),('OK','OK'))
+            self.assertEqual(first['data']['order_id'],second['data']['order_id'])
+            self.assertEqual({first['data']['retry'],second['data']['retry']},{False,True})
+            with storage.connection(dsn) as db,storage.transaction(db):
+                rows=db.params('SELECT count(*) FROM twiggy_app_v1.orders WHERE confirmation_hash=$1',(sha256(confirmation.encode()).hexdigest(),))
+                self.assertEqual(int(rows[0][0]),1)
+        asyncio.run(run())
 
     def test_competing_process_revocation_order_and_revision_conflicts(self):
         profile={'diet':'veg','allergens':[],'city':'Pune','budget':1000}
@@ -167,6 +242,8 @@ class PostgreSQLApplicationTest(unittest.TestCase):
         digest=sha256(token.encode()).hexdigest();op=uuid4().hex;dsn=os.environ['TWIGGY_TEST_POSTGRES_DSN']
         with patch.dict(os.environ,{'TWIGGY_POSTGRES_DSN':dsn,'TWIGGY_POSTGRES_RECOVERY_EPOCH':'1'}):
             storage.add(uid,digest,'d4',1,op,0)
+            confirmation=storage.preview(uid,digest)['confirmation_id']
+            order=storage.place(uid,digest,confirmation,None)['order_id']
             try:
                 with storage.connection(dsn) as db,storage.transaction(db):
                     db.static('UPDATE twiggy_app_v1.recovery SET epoch=2 WHERE singleton=TRUE')
@@ -174,6 +251,7 @@ class PostgreSQLApplicationTest(unittest.TestCase):
                 with patch.dict(os.environ,{'TWIGGY_POSTGRES_RECOVERY_EPOCH':'2'}):
                     self.assertEqual(storage.cart(uid,digest,op),{'status':'UNKNOWN'})
                     with self.assertRaises(storage.Rejected):storage.add(uid,digest,'d4',1,op,0)
+                    with self.assertRaises(storage.Rejected):storage.cancel(uid,digest,order)
             finally:
                 with storage.connection(dsn) as db,storage.transaction(db):
                     db.static('UPDATE twiggy_app_v1.recovery SET epoch=1 WHERE singleton=TRUE')

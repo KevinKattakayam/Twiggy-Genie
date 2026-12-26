@@ -25,15 +25,13 @@ _otel_instruments=None
 
 
 @contextmanager
-def provider_span(provider):
-    """Start a safe provider span when an operator has enabled the OTel API."""
+def _span(name,attributes):
     scope=None
     try:
         if os.environ.get('TWIGGY_OTEL_ENABLED')=='1':
             from opentelemetry import trace
-            name=provider if isinstance(provider,str) and provider in _providers else 'other'
-            scope=trace.get_tracer('twiggy.runtime').start_as_current_span('twiggy.provider.call',
-                attributes={'twiggy.provider':name},record_exception=False,set_status_on_exception=False)
+            scope=trace.get_tracer('twiggy.runtime').start_as_current_span(name,
+                attributes=attributes,record_exception=False,set_status_on_exception=False)
             scope.__enter__()
     except Exception:
         scope=None
@@ -43,6 +41,24 @@ def provider_span(provider):
         if scope is not None:
             try:scope.__exit__(None,None,None)
             except Exception:pass
+
+
+def provider_span(provider):
+    """Start a safe provider span when an operator has enabled the OTel API."""
+    name=provider if isinstance(provider,str) and provider in _providers else 'other'
+    return _span('twiggy.provider.call',{'twiggy.provider':name})
+
+
+def tool_span(tool):
+    name=tool if isinstance(tool,str) and tool in _tools else 'other'
+    return _span('twiggy.mcp.call',{'twiggy.tool':name})
+
+
+def http_span(method,category):
+    methods={'GET','POST','PUT','PATCH','DELETE','OPTIONS','HEAD'}
+    categories={'mcp','health','evaluation_token','group','chat','genie','api','other'}
+    return _span('twiggy.http.request',{'twiggy.method':method if method in methods else 'OTHER',
+                                       'twiggy.category':category if category in categories else 'other'})
 
 
 def _otel_observe(kind,name,outcome,duration_ms):

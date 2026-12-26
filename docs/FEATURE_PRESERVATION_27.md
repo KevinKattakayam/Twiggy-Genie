@@ -543,3 +543,15 @@ See [the V12 work register](ENTERPRISE_V12_WORK_REGISTER.md) for exact integrati
 | J / L | Opt-in identified-cart evidence capture and fenced worker export support a narrow same-host synthetic add/set/remove reconstruction laboratory. | No independent storage proof, complete evidence, automatic safe admission or production disaster-recovery claim. |
 | C / B3 | Group checkout preparation captures a non-authorizing, historically verified receipt with existing participant inspection and deletion controls. | Shared dishes, multiple restaurants and comprehensive decision receipts remain open. |
 | K | The existing provider/tool measurement path supports opt-in bounded OpenTelemetry API metrics and provider spans. | SDK/export configuration, actual export, distributed correlation, wider lifecycle coverage and measured objectives remain open. |
+
+## V13 bounded commerce and continuation
+
+See [the V13 work register](ENTERPRISE_V13_WORK_REGISTER.md) for exact source and acceptance; the provisional requirement inventory is unchanged.
+
+| Requirement | Implemented scope | Remaining gate |
+|---|---|---|
+| D / I / J | Direct authenticated PostgreSQL MCP cart edits, simulated preview/placement/tracking/cancellation and transactional pending lifecycle records. | Workflow-owned authority, external recovery, catalog import, current-order controls, delivered outbox and full Genie remain open. |
+| J / L | Indexed cart evidence export and primary-independent coverage inspection detect observed gaps while retaining unknown tails. | Unsigned, same-host, no consequential-operation reconstruction beyond cart edits or independent disaster-recovery acceptance. |
+| B3 / C / F / H | Host-opted multi-restaurant simulated group checkout, independently checked participant allocations, atomic local child partitions and captured receipts. | Shared-dish portion splitting, external merchant transactions, independent child cancellation and full-scale benchmarks remain open. |
+| A / B / E / J / B2 | A customer-reviewed multilingual request draft can be reauthenticated and revalidated after restart without restoring approval or replaying provider calls. | Test uses a synthetic metered provider, not live-model accuracy or arbitrary conversation continuation. |
+| K | Optional pinned OTel SDK exports bounded HTTP/provider/MCP spans to an explicitly authorized private local file. | Remote exporter, metrics export, broad lifecycle correlation and measured objectives remain open. |

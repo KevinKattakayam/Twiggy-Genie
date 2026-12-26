@@ -39,10 +39,11 @@ def _guard(db,epoch):
 def setup(restaurants, source):
     if source!='synthetic-development-only':raise StorageUnavailable('PostgreSQL catalog import is not supported for this source')
     dsn,epoch=_settings()
-    ddl=Path(__file__).with_name('postgres_migrations').joinpath('001_application_slice.sql').read_text()
+    migrations=Path(__file__).with_name('postgres_migrations')
     with connection(dsn) as db,transaction(db):
         db.static('SELECT pg_advisory_xact_lock(71423,1)')
-        db.static(ddl)
+        for migration in sorted(migrations.glob('*.sql')):
+            db.static(migration.read_text())
         db.params("INSERT INTO twiggy_app_v1.recovery(singleton,epoch,state) VALUES(TRUE,$1,'READY') ON CONFLICT DO NOTHING",(epoch,))
         _guard(db,epoch)
         db.params("INSERT INTO twiggy_app_v1.catalog(singleton,generation,revision,source,restaurants) VALUES(TRUE,$1,1,$2,$3::jsonb) ON CONFLICT DO NOTHING",(secrets.token_hex(16),source,_json(restaurants)))
@@ -186,4 +187,133 @@ def add(uid,digest,dish,quantity,operation_id,expected):
         db.params('UPDATE twiggy_app_v1.carts SET version=$2 WHERE user_id=$1',(uid,version+1))
         result['operation']={'id':operation_id,'status':'COMMITTED','result_cart_version':version+1,'replayed':False}
         db.params('INSERT INTO twiggy_app_v1.cart_operations VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb)',(uid,operation_id,request_hash,epoch,generation,revision,version+1,_json(result)))
+        return result
+
+
+def edit(uid,digest,dish,quantity,operation,operation_id,expected):
+    """Direct-client identified set/remove; no workflow authority is implied."""
+    if operation not in ('set','remove') or not isinstance(dish,str) or not 1<=len(dish)<=120:
+        raise Rejected('Invalid cart edit.')
+    identified=operation_id is not None
+    if ((identified and (not isinstance(operation_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id) or type(expected) is not int))
+        or (expected is not None and (type(expected) is not int or expected<0))
+        or type(quantity) is not int or (operation=='set' and not 0<=quantity<=20)):
+        raise Rejected('Invalid operation identity, cart version or quantity.')
+    if not identified:operation_id=secrets.token_urlsafe(24)
+    dsn,epoch=_settings()
+    with connection(dsn) as db,transaction(db):
+        _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
+        cart_row=db.params('SELECT version FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        if not cart_row:raise Rejected('Cart unavailable.')
+        version=int(cart_row[0][0]);expected=version if expected is None else expected
+        request_hash=sha256(_json({'operation':operation,'dish_id':dish,'quantity':quantity,'expected_cart_version':expected}).encode()).hexdigest()
+        old=db.params('SELECT request_hash,result::text,recovery_epoch FROM twiggy_app_v1.cart_operations WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
+        if old:
+            if int(old[0][2])!=epoch:raise Rejected('Operation requires recovery reconciliation.')
+            if old[0][0]!=request_hash:raise Rejected('Operation identity conflicts with a prior request.')
+            result=json.loads(old[0][1]);result['operation']['replayed']=True;return result
+        if version!=expected:raise Rejected('Cart version changed.')
+        items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
+        if dish not in items:raise Rejected('Dish is not in the cart.')
+        if operation=='remove' or quantity==0:items.pop(dish)
+        else:items[dish]=quantity
+        result=commerce.snapshot(user,_conf(version+1),items,catalog,require_items=False)
+        if dish not in items:db.params('DELETE FROM twiggy_app_v1.cart_items WHERE user_id=$1 AND dish_id=$2',(uid,dish))
+        else:db.params('UPDATE twiggy_app_v1.cart_items SET quantity=$3 WHERE user_id=$1 AND dish_id=$2',(uid,dish,quantity))
+        db.params('UPDATE twiggy_app_v1.carts SET version=$2 WHERE user_id=$1',(uid,version+1))
+        result['operation']={'id':operation_id,'status':'COMMITTED','result_cart_version':version+1,'replayed':False}
+        db.params('INSERT INTO twiggy_app_v1.cart_operations VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb)',(uid,operation_id,request_hash,epoch,generation,revision,version+1,_json(result)))
+        return result
+
+
+def preview(uid,digest):
+    """Issue a review-bound token; preview itself is not approval."""
+    dsn,epoch=_settings()
+    with connection(dsn) as db,transaction(db):
+        _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
+        row=db.params('SELECT version FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        if not row:raise Rejected('Cart unavailable.')
+        version=int(row[0][0]);items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
+        snapshot=commerce.snapshot(user,_conf(version),items,catalog)
+        token=secrets.token_urlsafe(32);now=time.time();expiry=now+commerce.PREVIEW_TTL_SECONDS
+        db.params('INSERT INTO twiggy_app_v1.confirmations VALUES($1,$2,$3::jsonb,$4,FALSE,$5,$6,$7,$8)',
+                  (sha256(token.encode()).hexdigest(),uid,_json(snapshot),expiry,version,generation,revision,epoch))
+        return {'confirmation_id':token,'expires_at':commerce.timestamp(expiry),'preview':snapshot,
+                'high_value_acknowledgement_required':snapshot['total_paise']>commerce.HIGH_VALUE_PAISE,
+                'warnings':['Synthetic simulated order; preview does not establish approval.']}
+
+
+def place(uid,digest,confirmation,acknowledgement):
+    """An explicit direct customer call consumes a bound single-use preview."""
+    if not isinstance(confirmation,str) or not 1<=len(confirmation)<=200:raise Rejected('Invalid confirmation.')
+    token_hash=sha256(confirmation.encode()).hexdigest();dsn,epoch=_settings()
+    with connection(dsn) as db,transaction(db):
+        _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
+        cart_row=db.params('SELECT version FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        row=db.params('SELECT snapshot::text,expires_at,consumed,cart_version,catalog_generation,catalog_revision,recovery_epoch FROM twiggy_app_v1.confirmations WHERE token_hash=$1 AND user_id=$2 FOR UPDATE',(token_hash,uid))
+        if not row or not cart_row:raise Rejected('Confirmation is invalid.')
+        saved,expiry,consumed,version,saved_generation,saved_revision,saved_epoch=row[0]
+        if int(saved_epoch)!=epoch:raise Rejected('Confirmation requires recovery reconciliation.')
+        if consumed=='t':
+            orders=db.params('SELECT id FROM twiggy_app_v1.orders WHERE confirmation_hash=$1 AND user_id=$2',(token_hash,uid))
+            if not orders:raise Rejected('Order outcome requires reconciliation.')
+            return {'order_id':orders[0][0],'retry':True}
+        now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0])
+        if now>=float(expiry) or int(cart_row[0][0])!=int(version) or (generation,revision)!=(saved_generation,int(saved_revision)):
+            raise Rejected('Preview is stale or expired; review again.')
+        items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
+        live=commerce.snapshot(user,_conf(int(version)),items,catalog)
+        if live!=json.loads(saved):raise Rejected('Preview is stale; review again.')
+        if live['total_paise']>commerce.HIGH_VALUE_PAISE and (type(acknowledgement) is not int or acknowledgement!=live['total_paise']):
+            raise Rejected('High-value order requires acknowledgement of the exact total in paise.')
+        order=secrets.token_urlsafe(18)
+        db.params('INSERT INTO twiggy_app_v1.orders VALUES($1,$2,$3,$4::jsonb,$5,NULL,$6)',(order,uid,token_hash,_json(live),now,epoch))
+        db.params('INSERT INTO twiggy_app_v1.order_events(event_id,order_id,sequence,kind,created_at) VALUES($1,$2,1,\'PLACED\',$3)',(secrets.token_hex(16),order,now))
+        db.params('UPDATE twiggy_app_v1.confirmations SET consumed=TRUE WHERE token_hash=$1 AND user_id=$2',(token_hash,uid))
+        db.params('DELETE FROM twiggy_app_v1.cart_items WHERE user_id=$1',(uid,))
+        db.params('UPDATE twiggy_app_v1.carts SET version=version+1 WHERE user_id=$1',(uid,))
+        return {'order_id':order,'retry':False,'state':'PLACED','snapshot':live,'simulated':True}
+
+
+def track(uid,digest,order_id=None,confirmation=None):
+    dsn,epoch=_settings()
+    if bool(order_id)==bool(confirmation):raise Rejected('Provide one order ID or confirmation ID.')
+    with connection(dsn) as db,transaction(db):
+        _guard(db,epoch);_auth(db,uid,digest)
+        if confirmation:
+            key=sha256(confirmation.encode()).hexdigest()
+            row=db.params('SELECT id,snapshot::text,placed_at,cancelled_at FROM twiggy_app_v1.orders WHERE user_id=$1 AND confirmation_hash=$2',(uid,key))
+        else:row=db.params('SELECT id,snapshot::text,placed_at,cancelled_at FROM twiggy_app_v1.orders WHERE user_id=$1 AND id=$2',(uid,order_id))
+        if not row:
+            if confirmation:return None
+            raise Rejected('Order not found.')
+        r=row[0]
+        return commerce.order_status((r[0],r[1],float(r[2]),float(r[3]) if r[3] is not None else None),time.time())
+
+
+def cancel(uid,digest,order_id,operation_id=None):
+    if not isinstance(order_id,str) or not 1<=len(order_id)<=120:raise Rejected('Invalid order.')
+    if operation_id is not None and (not isinstance(operation_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id)):
+        raise Rejected('Invalid cancellation operation identity.')
+    request_hash=sha256(_json({'order_id':order_id}).encode()).hexdigest();dsn,epoch=_settings()
+    with connection(dsn) as db,transaction(db):
+        _guard(db,epoch);_auth(db,uid,digest)
+        row=db.params('SELECT id,snapshot::text,placed_at,cancelled_at,recovery_epoch FROM twiggy_app_v1.orders WHERE id=$1 AND user_id=$2 FOR UPDATE',(order_id,uid))
+        if not row:raise Rejected('Order not found.')
+        r=row[0]
+        if int(r[4])!=epoch:raise Rejected('Order requires recovery reconciliation.')
+        if operation_id:
+            old=db.params('SELECT request_hash,cancelled_at,recovery_epoch FROM twiggy_app_v1.cancellation_operations WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
+            if old:
+                if int(old[0][2])!=epoch or old[0][0]!=request_hash or r[3] is None or float(r[3])!=float(old[0][1]):raise Rejected('Cancellation requires reconciliation.')
+                return {**commerce.order_status((r[0],r[1],float(r[2]),float(r[3])),time.time()),'operation':{'id':operation_id,'status':'COMMITTED','replayed':True}}
+        now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0])
+        current=commerce.order_status((r[0],r[1],float(r[2]),float(r[3]) if r[3] is not None else None),now)
+        if current['state']!='PLACED':raise Rejected('Cancellation is available only while the simulated order is PLACED.')
+        db.params('UPDATE twiggy_app_v1.orders SET cancelled_at=$3 WHERE id=$1 AND user_id=$2',(order_id,uid,now))
+        db.params('INSERT INTO twiggy_app_v1.order_events(event_id,order_id,sequence,kind,created_at) VALUES($1,$2,2,\'CANCELLED\',$3)',(secrets.token_hex(16),order_id,now))
+        if operation_id:
+            db.params('INSERT INTO twiggy_app_v1.cancellation_operations VALUES($1,$2,$3,$4,$5,$6)',(uid,operation_id,request_hash,order_id,now,epoch))
+        result=commerce.order_status((r[0],r[1],float(r[2]),now),now)
+        if operation_id:result['operation']={'id':operation_id,'status':'COMMITTED','replayed':False}
         return result

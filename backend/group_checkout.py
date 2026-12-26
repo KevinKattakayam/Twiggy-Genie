@@ -18,6 +18,28 @@ def _canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'
 def _digest(value):return sha256(value.encode()).hexdigest()
 
 
+def _child_id(parent_order_id,restaurant_id):
+    return sha256(_canonical(['group-simulated-child-v1',parent_order_id,restaurant_id]).encode()).hexdigest()
+
+
+def _partition_specs(items,slots,assignment):
+    """Derive locally simulated partitions and participant attribution."""
+    if len(slots)!=len(assignment):raise ValueError('Incomplete group attribution')
+    indexed={item['dish_id']:item['restaurant_id'] for item in items}
+    if len(indexed)!=len(items) or set(indexed)!=set(assignment):raise ValueError('Invalid group attribution')
+    specs=[]
+    for restaurant_id in sorted(set(indexed.values())):
+        selected=[item for item in items if item['restaurant_id']==restaurant_id]
+        attributed=[{'member_id':slot['member_id'],'dish_id':dish,'quantity':slot['quantity']}
+                    for slot,dish in zip(slots,assignment) if indexed[dish]==restaurant_id]
+        portions=Counter()
+        for entry in attributed:portions[entry['dish_id']]+=entry['quantity']
+        if portions!={item['dish_id']:item['quantity'] for item in selected}:raise ValueError('Group portions do not reconcile')
+        specs.append({'restaurant_id':restaurant_id,'items':selected,'attributions':attributed,
+                      'subtotal_paise':sum(item['quantity']*item['unit_price_paise'] for item in selected)})
+    return specs
+
+
 def _bindings(db,uid,group_id,revision):
     # Keep the full admitted deployment/database/epoch identity inside the
     # primary database, never in the customer-visible checkout response.
@@ -53,6 +75,10 @@ def _current(db,uid,group_id,revision):
     total=sum(item['quantity']*item['unit_price_paise'] for item in items)
     if total!=checked['subtotal_paise']:raise groups.GroupConflict('The shared basket needs current review.')
     snapshot={'items':items,'total_paise':total,'subtotal_paise':total,'fees':'not modelled','simulated':True,'group_order':True}
+    if groups.multiple_restaurants(db,group_id):
+        partitions=_partition_specs(items,slots,assignment)
+        snapshot.update({'restaurant_policy':'MULTIPLE_SIMULATED','restaurant_partitions':partitions,
+                         'partition_semantics':'ATOMIC_LOCAL_PERSISTENCE_NO_MERCHANT_COMMITMENT'})
     return group,members,slots,assignment,snapshot
 
 
@@ -79,7 +105,7 @@ def preview(path,uid,bearer,session,group_id,revision,*,now=None):
 
 def _committed(db,group_id,checkout_id,order_id,host_uid,confirmation_hash):
     """Require matching order, consumed confirmation and durable outbox evidence."""
-    row=db.execute('''SELECT g.slots FROM orders o JOIN confirmations c ON c.token_hash=o.confirmation_hash
+    row=db.execute('''SELECT g.slots,g.snapshot,g.assignment FROM orders o JOIN confirmations c ON c.token_hash=o.confirmation_hash
         JOIN group_order_outbox_v1 x ON x.order_id=o.id
         JOIN group_checkouts_v1 g ON g.order_id=o.id
         WHERE o.id=? AND o.user_id=? AND o.confirmation_hash=? AND c.user_id=? AND c.consumed=1
@@ -90,6 +116,13 @@ def _committed(db,group_id,checkout_id,order_id,host_uid,confirmation_hash):
         slots=json.loads(row[0]); slot_members={slot['member_id'] for slot in slots}
         members=db.execute('SELECT user_id,member_id FROM collaborative_members_v1 WHERE group_id=?',(group_id,)).fetchall()
         mapped={row[0] for row in db.execute('SELECT user_id FROM group_order_members_v1 WHERE group_id=? AND order_id=?',(group_id,order_id)).fetchall()}
+        snapshot=json.loads(row[1]);partitions=snapshot.get('restaurant_partitions')
+        stored=db.execute('SELECT restaurant_id,child_order_id,subtotal_paise,snapshot FROM group_order_partitions_v1 WHERE parent_order_id=? ORDER BY restaurant_id',(order_id,)).fetchall()
+        if partitions is not None:
+            if partitions!=_partition_specs(snapshot['items'],slots,json.loads(row[2])):return False
+            expected=sorted((p['restaurant_id'],_child_id(order_id,p['restaurant_id']),p['subtotal_paise'],_canonical(p)) for p in partitions)
+            if stored!=expected or sum(x[2] for x in stored)!=snapshot['total_paise']:return False
+        elif stored:return False
         return bool(slots) and len(slot_members)==len(members) and slot_members=={member[1] for member in members} and mapped=={member[0] for member in members}
     except (TypeError,ValueError,KeyError):return False
 
@@ -130,6 +163,9 @@ def approve(path,uid,bearer,session,group_id,checkout_id,stage,acknowledgement=N
             approvals=[{'type':'HOST_EXPLICIT_APPROVAL','high_value':total>commerce.HIGH_VALUE_PAISE}])
         order_id=secrets.token_urlsafe(18)
         db.execute('INSERT INTO orders(id,user_id,confirmation_hash,snapshot,placed_at) VALUES(?,?,?,?,?)',(order_id,uid,row[6],row[5],now))
+        for partition in snapshot.get('restaurant_partitions',[]):
+            db.execute('INSERT INTO group_order_partitions_v1 VALUES(?,?,?,?,?)',
+                       (order_id,partition['restaurant_id'],_child_id(order_id,partition['restaurant_id']),partition['subtotal_paise'],_canonical(partition)))
         if db.execute('UPDATE confirmations SET consumed=1 WHERE token_hash=? AND user_id=? AND consumed=0',(row[6],uid)).rowcount!=1:
             raise groups.GroupConflict('Confirmation changed.')
         db.executemany('INSERT INTO group_order_members_v1 VALUES(?,?,?)',[(order_id,group_id,user_id) for user_id,_ in members])
@@ -175,4 +211,8 @@ def track(path,uid,group_id,order_id,*,now=None,bearer_digest=None):
             JOIN group_checkouts_v1 c ON c.order_id=o.id AND c.group_id=g.group_id
             WHERE g.group_id=? AND g.user_id=? AND o.id=?''',(group_id,uid,order_id)).fetchone()
         if not row or not _committed(db,group_id,row[4],row[0],row[5],row[6]):raise groups.GroupConflict('Order unavailable or needs reconciliation.')
-        return commerce.order_status(row[:4],time.time() if now is None else now)
+        result=commerce.order_status(row[:4],time.time() if now is None else now)
+        result['restaurant_orders']=[{'restaurant_id':restaurant,'order_id':child,'subtotal_paise':subtotal,
+                                      'state':result['state'],'simulated':True} for restaurant,child,subtotal in
+            db.execute('SELECT restaurant_id,child_order_id,subtotal_paise FROM group_order_partitions_v1 WHERE parent_order_id=? ORDER BY restaurant_id',(order_id,)).fetchall()]
+        return result
