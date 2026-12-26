@@ -544,10 +544,20 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                 'candidate_combinations':result.get('candidate_combinations')}
 
 
-def apply(db_path, uid, token, *, now=None):
+def apply(db_path, uid, token, *, now=None, workflow_authority=None):
     digest = sha256(token.encode()).hexdigest()
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if workflow_authority is not None:
+            # This argument is internal execution authority, never model or
+            # customer supplied. Check it under the same write lock as the
+            # resulting cart and proposal updates.
+            from backend import workflow_lease
+            try:
+                workflow, worker_digest, fence = workflow_authority
+                workflow_lease.assert_current(db, workflow, uid, worker_digest, fence)
+            except (workflow_lease.LeaseConflict, ValueError, TypeError):
+                raise commerce.Rejected('Workflow lease is stale or cancelled.') from None
         try:
             contract_recovery.assert_clear(db, uid, allowed_hash=digest)
         except contract_recovery.Pending as error:
@@ -686,10 +696,54 @@ def apply(db_path, uid, token, *, now=None):
                        (uid, proposal['meal_revision'], conf['version'], commerce.canonical(proposal['meal_assignment']),commerce.canonical(quantities)))
             db.execute('CREATE TABLE IF NOT EXISTS meal_allocation_fingerprints (user_id INTEGER PRIMARY KEY REFERENCES users(id), state_hash TEXT NOT NULL)')
             db.execute('INSERT INTO meal_allocation_fingerprints VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET state_hash=excluded.state_hash', (uid,current(db,uid)[-1]))
+        # The proposal digest is its stable operation identity. This record
+        # and the authoritative mutation commit together; it stores no raw
+        # proposal token, prompt, model text or customer requirement payload.
+        binding = getattr(db, 'recovery_binding', None)
+        db.execute('INSERT INTO proposal_operation_outcomes_v1 VALUES(?,?,?,?,?,?,?,?,?)',
+                   (uid, digest, record[0], proposal['kind'], conf['version'],
+                    commerce.canonical(binding) if binding is not None else None,
+                    workflow_authority[0] if workflow_authority is not None else None,
+                    workflow_authority[2] if workflow_authority is not None else None,
+                    time.time() if now is None else now))
         contract_recovery.applied(db, uid, digest)
         if proposal['kind'] in {'budgets','request_requirements','spice'}:
             checked['_continuation_state_hash'] = current(db, uid)[-1]
         return checked
+
+
+def recover_outcome(db_path, uid, token):
+    """Return owner-bound committed evidence, never replay a proposal.
+
+    A missing record is unknown: an operation may still be in flight, or
+    evidence may be unavailable. Current cart contents do not prove an outcome.
+    """
+    if not isinstance(token, str) or not 1 <= len(token) <= 256:
+        raise commerce.Rejected('Invalid proposal identity.')
+    digest = sha256(token.encode()).hexdigest()
+    with closing(connect(db_path, mode='ro')) as db:
+        row = db.execute('SELECT proposal_kind,result_cart_version,recovery_binding FROM proposal_operation_outcomes_v1 '
+                         'WHERE user_id=? AND proposal_hash=?', (uid, digest)).fetchone()
+        if not row:
+            return {'status':'UNKNOWN'}
+        binding = getattr(db, 'recovery_binding', None)
+        if row[2] != (commerce.canonical(binding) if binding is not None else None):
+            return {'status':'UNKNOWN'}
+        return {'status':'COMMITTED','proposal_kind':row[0],'result_cart_version':row[1]}
+
+
+def recover_latest_outcome(db_path, uid):
+    """Inspect the owner's latest reserved proposal without replay or bearer storage."""
+    with closing(connect(db_path, mode='ro')) as db:
+        row = db.execute('SELECT o.proposal_kind,o.result_cart_version,o.recovery_binding '
+                         'FROM contract_attempts a LEFT JOIN proposal_operation_outcomes_v1 o '
+                         'ON o.user_id=a.user_id AND o.proposal_hash=a.proposal_hash WHERE a.user_id=?', (uid,)).fetchone()
+        if not row or row[0] is None:
+            return {'status':'UNKNOWN'}
+        binding = getattr(db, 'recovery_binding', None)
+        if row[2] != (commerce.canonical(binding) if binding is not None else None):
+            return {'status':'UNKNOWN'}
+        return {'status':'COMMITTED','proposal_kind':row[0],'result_cart_version':row[1]}
 
 
 def decline(db_path, uid, token):

@@ -1894,6 +1894,76 @@ function providerLabel(provider) {
       $('context-result').textContent=detail;
     } catch (error) { $('context-result').textContent='Context is unavailable. You can continue ordering.'; }
   });
+  let groupState=null, groupScope=null, groupInviteId=null;
+  const fragment=location.hash.match(/^#group-invite=([A-Za-z0-9_-]{20,80})$/);
+  if (fragment) { $('group-token').value=fragment[1]; history.replaceState(null,'',location.pathname+location.search); $('group-planning').open=true; }
+  function groupReady() { return groupState && groupScope===currentCartScope; }
+  async function showGroup(id) {
+    const scope=currentCartScope; groupState=null; groupScope=null;
+    const response=await fetch('/api/genie/groups/'+encodeURIComponent(id),{cache:'no-store'});
+    if (!response.ok) throw Error('Group unavailable. Sign in or check the reference.');
+    const state=await response.json(); if (!scope || scope!==currentCartScope) throw Error('Your session changed. Open the group again.');
+    groupState=state; groupScope=scope; $('group-id').value=state.group_id;
+    const root=$('group-details'); root.replaceChildren();
+    root.append(node('p',`Group ${state.role.toLowerCase()} · Basket ${state.budget_status.toLowerCase().replaceAll('_',' ')} · Checkout unavailable`));
+    for (const member of state.members) {
+      const box=node('div'); box.append(node('p',(member.mine?'Your selections':'Participant')+' · '+member.status.toLowerCase().replaceAll('_',' ')));
+      for (const item of member.items) box.append(node('p',`${item.dish_id} × ${item.quantity}${item.locked?' (locked)':''}`,'fine'));
+      if (state.role==='HOST' && !member.mine) { const remove=node('button','Remove participant','secondary'); remove.type='button'; remove.onclick=async()=>{if(!groupReady())return; try{await post(`groups/${state.group_id}/members/${member.member_id}/remove`,{expected_revision:groupState.revision});await showGroup(state.group_id);}catch(_){$('group-status').textContent='Could not remove participant. Refresh the group.';}}; box.append(remove); }
+      root.append(box);
+    }
+    const mine=state.members.find(x=>x.mine); const form=node('form',undefined,'form-grid');
+    form.append(node('p','Edit your own selections, one per line: dish ID, quantity, locked (yes or no). Unlock a protected selection in a separate save before changing it.'));
+    const choices=node('textarea');choices.rows=3;choices.maxLength=4000;choices.setAttribute('aria-label','My group selections');
+    choices.value=(mine?.items || []).map(item=>`${item.dish_id},${item.quantity},${item.locked?'yes':'no'}`).join('\n');
+    form.append(choices,node('button','Save my selections','secondary'));
+    form.onsubmit=async event=>{event.preventDefault();if(!groupReady())return;try{
+      const items=choices.value.split('\n').map(x=>x.trim()).filter(Boolean).map(line=>{
+        const parts=line.split(',').map(x=>x.trim());
+        if(parts.length!==3 || !parts[0] || !/^[1-9]\d*$/.test(parts[1]) || !['yes','no'].includes(parts[2].toLowerCase())) throw Error('Invalid selection');
+        return {dish_id:parts[0],quantity:Number(parts[1]),locked:parts[2].toLowerCase()==='yes'};
+      });
+      await post(`groups/${state.group_id}/selections`,{expected_revision:groupState.revision,expected_selection_revision:groupState.selection_revision,items});
+      await showGroup(state.group_id);$('group-status').textContent='Selections saved.';
+    }catch(_){$('group-status').textContent='Selections could not be saved. Check the format, refresh and review requirements.';}};
+    root.append(form);
+    const budgetForm=node('form',undefined,'form-grid');
+    const budgetLabel=node('label','Budget in rupees (blank removes the selected limit) '),budgetInput=node('input');
+    budgetInput.type='number';budgetInput.min='0';budgetInput.max='10000000';budgetInput.step='0.01';budgetLabel.append(budgetInput);
+    const sharedLabel=node('label','Shared group budget '),shared=node('input');shared.type='checkbox';shared.disabled=state.role!=='HOST';sharedLabel.append(shared);
+    budgetForm.append(budgetLabel,sharedLabel,node('button','Save budget','secondary'));
+    budgetForm.onsubmit=async event=>{event.preventDefault();if(!groupReady())return;try{
+      const budget=budgetInput.value===''?null:Math.round(Number(budgetInput.value)*100);
+      await post(`groups/${state.group_id}/budget`,{expected_revision:groupState.revision,budget_paise:budget,shared:shared.checked});
+      await showGroup(state.group_id);$('group-status').textContent='Budget saved. Review the group basket.';
+    }catch(_){$('group-status').textContent='Budget could not be saved. Refresh the group.';}};
+    root.append(budgetForm);
+    if (state.role==='HOST') {
+      const invite=node('button','Create invitation','secondary');invite.type='button';invite.onclick=async()=>{if(!groupReady())return;try{const result=await post(`groups/${state.group_id}/invitations`,{expected_revision:groupState.revision});groupInviteId=result.invite_id;await showGroup(state.group_id);const link=node('input');link.readOnly=true;link.value=location.origin+location.pathname+'#group-invite='+result.token;link.setAttribute('aria-label','Invitation link');$('group-details').prepend(link);$('group-status').textContent='Share this one-use link privately.';}catch(_){$('group-status').textContent='Invitation unavailable. Refresh the group.';}};root.append(invite);
+      if(groupInviteId){const revoke=node('button','Revoke latest invitation','secondary');revoke.type='button';revoke.onclick=async()=>{if(!groupReady())return;try{await post(`groups/${state.group_id}/invitations/${groupInviteId}/revoke`,{expected_revision:groupState.revision});groupInviteId=null;await showGroup(state.group_id);$('group-status').textContent='Invitation revoked.';}catch(_){$('group-status').textContent='Could not revoke invitation. Refresh the group.';}};root.append(revoke);}
+    }
+  }
+  $('group-create').onclick=async()=>{try{const g=await post('groups',{});await showGroup(g.group_id);$('group-status').textContent='Group created. Save the group reference to return.';}catch(_){$('group-status').textContent='Sign in to create a group.';}};
+  $('group-load').onclick=async()=>{try{await showGroup($('group-id').value.trim());$('group-status').textContent='Group opened.';}catch(error){$('group-status').textContent=error.message;}};
+  $('group-join').onclick=async()=>{try{const g=await post('groups/join',{token:$('group-token').value.trim()});$('group-token').value='';await showGroup(g.group_id);$('group-status').textContent='Joined group.';}catch(_){$('group-status').textContent='Invitation unavailable. Sign in or request another link.';}};
+  let learningRevision=null, learningScope=null;
+  async function loadLearning() {
+    learningRevision=null; learningScope=null; const scope=currentCartScope;
+    const response=await fetch('/api/genie/preferences/learning',{cache:'no-store'});
+    if (!response.ok) throw Error('Sign in to manage learning.');
+    const result=await response.json();
+    if (!scope || scope!==currentCartScope) throw Error('Your session changed. Check learning again.');
+    learningScope=scope; learningRevision=result.settings.revision;
+    $('learning-status').textContent=result.settings.enabled ? `Learning is on. ${result.order_count} eligible recent orders considered.` : 'Learning is off.';
+  }
+  $('learning-load').addEventListener('click',async()=>{try{await loadLearning();}catch(error){$('learning-status').textContent=error.message;}});
+  async function setLearning(enabled) {
+    if (learningRevision===null || learningScope!==currentCartScope) { $('learning-status').textContent='Check learning first.'; return; }
+    try { await post('preferences/learning',{expected_revision:learningRevision,enabled}); await loadLearning(); }
+    catch (_) { learningRevision=null; $('learning-status').textContent='Settings could not be changed. Check learning again.'; }
+  }
+  $('learning-on').addEventListener('click',()=>setLearning(true));
+  $('learning-off').addEventListener('click',()=>setLearning(false));
   let preferenceRevision = null, preferenceScope = null;
   const preferenceForm = $('preference-form');
   async function loadPreferences() {

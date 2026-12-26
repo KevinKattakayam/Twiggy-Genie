@@ -1057,6 +1057,128 @@ async def customer_context(body: ContextRequest,request: Request,x_twiggy_reques
     except ValueError:raise HTTPException(422,'Choose a valid time zone.') from None
 
 
+class GroupCreate(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    shared_budget_paise: int | None = Field(default=None,ge=0,le=1_000_000_000)
+
+
+class GroupRevision(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    expected_revision: int = Field(ge=1)
+
+
+class GroupInvite(GroupRevision):
+    ttl_seconds: int = Field(default=3600,ge=60,le=604800)
+
+
+class GroupJoin(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    token: str = Field(min_length=20,max_length=80)
+
+
+class GroupChoice(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    dish_id: str = Field(min_length=1,max_length=120)
+    quantity: int = Field(ge=1,le=20)
+    locked: bool = False
+
+
+class GroupSelections(GroupRevision):
+    expected_selection_revision: int = Field(ge=0)
+    items: list[GroupChoice] = Field(max_length=20)
+
+
+class GroupBudget(GroupRevision):
+    budget_paise: int | None = Field(default=None,ge=0,le=1_000_000_000)
+    shared: bool = False
+
+
+def group_owner(cookie):
+    session=session_for(cookie);ensure_active(session)
+    if 'expires_at' not in session:raise HTTPException(403,'Group planning requires an account.')
+    return session['uid']
+
+
+def group_call(function,*args,**kwargs):
+    from backend import collaborative_groups
+    try:return function(DB,*args,**kwargs)
+    except collaborative_groups.GroupConflict:raise HTTPException(409,'Group information changed or is unavailable.') from None
+
+
+@router.post('/groups')
+async def group_create(body: GroupCreate,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    guard(request,x_twiggy_request);return group_call(collaborative_groups.create,group_owner(twiggy_session),body.shared_budget_paise)
+
+
+@router.post('/groups/join')
+async def group_join(body: GroupJoin,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    guard(request,x_twiggy_request);return group_call(collaborative_groups.join,group_owner(twiggy_session),body.token)
+
+
+@router.get('/groups/{group_id}')
+async def group_inspect(group_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    return group_call(collaborative_groups.inspect,group_owner(twiggy_session),group_id)
+
+
+@router.post('/groups/{group_id}/invitations')
+async def group_invite(group_id: str,body: GroupInvite,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    guard(request,x_twiggy_request);return group_call(collaborative_groups.invite,group_owner(twiggy_session),group_id,body.expected_revision,body.ttl_seconds)
+
+
+@router.post('/groups/{group_id}/invitations/{invite_id}/revoke')
+async def group_revoke(group_id: str,invite_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    guard(request,x_twiggy_request);return group_call(collaborative_groups.revoke,group_owner(twiggy_session),group_id,invite_id,body.expected_revision)
+
+
+@router.post('/groups/{group_id}/members/{member_id}/remove')
+async def group_remove_member(group_id: str,member_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    guard(request,x_twiggy_request);return group_call(collaborative_groups.remove_member,group_owner(twiggy_session),group_id,member_id,body.expected_revision)
+
+
+@router.post('/groups/{group_id}/budget')
+async def group_budget(group_id: str,body: GroupBudget,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    guard(request,x_twiggy_request);return group_call(collaborative_groups.set_budget,group_owner(twiggy_session),group_id,body.expected_revision,body.budget_paise,shared=body.shared)
+
+
+@router.post('/groups/{group_id}/selections')
+async def group_select(group_id: str,body: GroupSelections,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    guard(request,x_twiggy_request);return group_call(collaborative_groups.select,group_owner(twiggy_session),group_id,body.expected_revision,body.expected_selection_revision,[item.model_dump() for item in body.items])
+
+
+class LearningRequest(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    expected_revision: int = Field(ge=0)
+    enabled: bool
+
+
+@router.get('/preferences/learning')
+async def get_learning(twiggy_session: str | None=Cookie(default=None)):
+    from backend import learned_preferences
+    session=session_for(twiggy_session);ensure_active(session)
+    if 'expires_at' not in session:raise HTTPException(403,'Preference learning requires an account.')
+    try:return learned_preferences.read(DB,session['uid'])
+    except Exception:raise HTTPException(503,'Preference learning is unavailable.') from None
+
+
+@router.post('/preferences/learning')
+async def set_learning(body: LearningRequest,request: Request,x_twiggy_request: str | None=Header(default=None),
+                       twiggy_session: str | None=Cookie(default=None)):
+    from backend import learned_preferences
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);ensure_active(session)
+    if 'expires_at' not in session:raise HTTPException(403,'Preference learning requires an account.')
+    try:return learned_preferences.change(DB,session['uid'],body.expected_revision,body.enabled)
+    except learned_preferences.Conflict:raise HTTPException(409,'Preference learning settings changed.') from None
+    except Exception:raise HTTPException(503,'Preference learning is unavailable.') from None
+
+
 @router.get('/preferences')
 async def get_preferences(twiggy_session: str | None = Cookie(default=None)):
     from backend import customer_preferences
@@ -1946,7 +2068,9 @@ async def recover_contract(request: Request, x_twiggy_request: str | None = Head
             'NONE':'No unresolved contract change is recorded.',
             'UNAVAILABLE':'The outcome is unavailable. Do not assume the change failed.',
         }
-        return {'status':outcome, 'message':messages[outcome], 'cart':cart}
+        try: evidence=proposals.recover_latest_outcome(DB,s['uid'])
+        except Exception: evidence={'status':'UNKNOWN'}
+        return {'status':outcome, 'message':messages[outcome], 'cart':cart, 'committed_evidence':evidence}
 
 
 @router.post('/preview')

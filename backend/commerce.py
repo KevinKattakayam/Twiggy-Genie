@@ -105,6 +105,11 @@ def setup(db_path, restaurants, source='synthetic-development-only'):
         db.execute('INSERT OR IGNORE INTO development_catalog(id,restaurants,source) VALUES(1,?,?)', (canonical(restaurants), source))
         from backend import catalog_revision
         catalog_revision.setup(db)
+    # Direct local users of setup, as well as app startup, must receive the
+    # same ordered schema migrations before proposal transactions run.
+    from backend import accounts, recovery
+    recovery.setup(db_path)
+    accounts.migration(db_path)
 
 def catalog(db):
     columns = {row[1] for row in db.execute('PRAGMA table_info(development_catalog)')}
@@ -484,7 +489,7 @@ def preview(db_path, uid, restaurants, now=None):
             db.execute('INSERT INTO confirmation_recovery_bindings VALUES(?,?,?,?)', (sha256(token.encode()).hexdigest(),recovery_binding['deployment'],recovery_binding['database'],recovery_binding['epoch']))
         return {'confirmation_id':token, 'expires_at':timestamp(expiry), 'preview':snap, 'high_value_acknowledgement_required':snap['total_paise'] > HIGH_VALUE_PAISE, 'warnings':['Synthetic development data; fees and taxes are not modelled.', 'Menu data cannot rule out cross-contact.', 'A preview does not prove human approval.']}
 
-def place(db_path, uid, restaurants, confirmation_id, acknowledgement=None, now=None):
+def place(db_path, uid, restaurants, confirmation_id, acknowledgement=None, now=None, *, workflow_authority=None):
     digest = sha256(confirmation_id.encode()).hexdigest()
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
@@ -502,6 +507,15 @@ def place(db_path, uid, restaurants, confirmation_id, acknowledgement=None, now=
             if not order:
                 raise Rejected('Confirmation already used.')
             return {'order_id':order[0], 'retry':True}
+        if workflow_authority is not None:
+            # Internal execution authority only; external MCP/manual callers
+            # continue to present their own confirmation without a lease.
+            from backend import workflow_lease
+            try:
+                workflow, worker_digest, fence = workflow_authority
+                workflow_lease.assert_current(db, workflow, uid, worker_digest, fence)
+            except (workflow_lease.LeaseConflict, ValueError, TypeError):
+                raise Rejected('Workflow lease is stale or cancelled.') from None
         if now >= expiry:
             raise Rejected('Confirmation expired.')
         recovery_binding=getattr(db,'recovery_binding',None)

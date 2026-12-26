@@ -302,7 +302,9 @@ class CommerceTest(unittest.TestCase):
         from backend import accounts, recovery
         self.update(user=2, dish='d4')
         recovery.setup(self.db)
-        with connect(self.db) as db: db.execute('DROP TABLE cart_order_diet')
+        with connect(self.db) as db:
+            db.execute('DROP TABLE cart_order_diet')
+            db.execute("DELETE FROM schema_migrations WHERE name='005_order_diet.sql'")
         accounts.migration(self.db)
         accounts.migration(self.db)
         result = commerce.update_cart(self.db, 2, self.fixtures, '', 1, 'restrict', None, None,
@@ -494,6 +496,7 @@ class CommerceTest(unittest.TestCase):
         recovery.setup(self.db)
         with connect(self.db) as db:
             db.execute('DROP TABLE cart_item_limits')
+            db.execute("DELETE FROM schema_migrations WHERE name='004_per_item_budget.sql'")
         accounts.migration(self.db)
         accounts.migration(self.db)
         with connect(self.db) as db:
