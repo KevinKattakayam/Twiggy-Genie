@@ -2071,7 +2071,7 @@ async def execute_tool(mcp, name, arguments):
             try:
                 cart_lifecycle.prepare(DB,context.owner_id,context.last_operation_id,context.workflow_id,
                     arguments.get('dish_id'),arguments.get('quantity',1),arguments['expected_cart_version'],
-                    expected_recovery_binding=context.recovery_binding)
+                    expected_recovery_binding=context.recovery_binding,expected_lease=context.lease_identity())
                 cart_lifecycle.dispatch(DB,context.owner_id,context.last_operation_id)
             except cart_lifecycle.Conflict:
                 return {'status':'REJECTED','message':'The cart operation is unavailable or needs recovery.'}

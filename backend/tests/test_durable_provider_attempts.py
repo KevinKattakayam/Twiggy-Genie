@@ -12,6 +12,11 @@ from backend import provider_orchestration as orchestration
 from backend import workflow_context
 
 
+def _lease_migration(path):
+    migration=Path(__file__).resolve().parents[1]/'migrations'/'015_workflow_leases.sql'
+    with sqlite3.connect(path) as db:db.executescript(migration.read_text())
+
+
 def _reserve(path, barrier, output):
     barrier.wait()
     try:
@@ -158,6 +163,7 @@ class IntegratedProviderAttemptTest(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
         with tempfile.TemporaryDirectory() as tmp:
             path=str(Path(tmp)/'db');sqlite3.connect(path).close()
+            _lease_migration(path)
             execution=workflow_context.Workflow.start(1,estimated_token_limit=500,reserved_output_tokens=10)
             execution.journal_path=path;execution.journal_session='session'
             execution.admit_provider_request({'message':'synthetic'},1024)
@@ -202,6 +208,7 @@ class IntegratedProviderAttemptTest(unittest.IsolatedAsyncioTestCase):
     async def test_provider_dispatch_is_journaled_before_and_after_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=str(Path(tmp)/'db');sqlite3.connect(path).close()
+            _lease_migration(path)
             execution=workflow_context.Workflow.start(1,estimated_token_limit=500,reserved_output_tokens=10)
             execution.journal_path=path;execution.journal_session='session'
             execution.admit_provider_request({'message':'private text'},1024)

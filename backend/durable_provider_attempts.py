@@ -64,7 +64,20 @@ def create(path, workflow_id, owner_id, session_id, recovery_binding, deadline, 
             db.rollback();raise
 
 
-def reserve(path, workflow_id, owner_id, session_id, recovery_binding, provider, model, estimated_input, reserved_output):
+def _check_lease(db, workflow_id, owner_id, lease, *, allow_cancel=False):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_leases_v1'").fetchone():
+        if lease is not None:raise AdmissionError('Workflow lease migration unavailable')
+        return
+    exists=db.execute('SELECT 1 FROM workflow_leases_v1 WHERE workflow_id=?',(workflow_id,)).fetchone()
+    if lease is not None and not exists:raise AdmissionError('Workflow lease unavailable')
+    if exists:
+        if not isinstance(lease,tuple) or len(lease)!=2:raise AdmissionError('Workflow lease required')
+        from backend import workflow_lease
+        try:workflow_lease.assert_current(db,workflow_id,owner_id,*lease,allow_cancel=allow_cancel)
+        except workflow_lease.LeaseConflict as error:raise AdmissionError(str(error)) from None
+
+
+def reserve(path, workflow_id, owner_id, session_id, recovery_binding, provider, model, estimated_input, reserved_output, *, lease=None):
     if provider not in ('groq','openai') or not isinstance(model,str) or not re.fullmatch(r'[A-Za-z0-9._:/-]{1,100}',model):
         raise AdmissionError('Invalid provider configuration')
     if type(estimated_input) is not int or estimated_input<0 or type(reserved_output) is not int or reserved_output<1:
@@ -73,6 +86,7 @@ def reserve(path, workflow_id, owner_id, session_id, recovery_binding, provider,
         db.execute('BEGIN IMMEDIATE')
         try:
             if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
+            _check_lease(db,workflow_id,owner_id,lease)
             digest=hashlib.sha256(session_id.encode()).hexdigest()
             row=db.execute('SELECT state,deadline,attempt_limit,token_limit FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=? AND session_digest=?',(workflow_id,owner_id,digest)).fetchone()
             if row is None or row[0]!='ACTIVE' or time.time()>=row[1]:raise AdmissionError('Workflow unavailable or expired')
@@ -80,6 +94,8 @@ def reserve(path, workflow_id, owner_id, session_id, recovery_binding, provider,
                 raise AdmissionError('Workflow cancellation requested')
             attempts=db.execute('SELECT state,estimated_input,reserved_output,reported_input,reported_output FROM provider_attempts_v1 WHERE workflow_id=?',(workflow_id,)).fetchall()
             if len(attempts)>=row[2]:raise AdmissionError('Provider attempt budget exhausted')
+            if lease is not None and any(a[0]!='REPORTED' for a in attempts):
+                raise AdmissionError('Prior provider outcome or usage is unresolved')
             if row[3] is not None:
                 if any(a[0]!='REPORTED' for a in attempts):raise AdmissionError('Prior provider usage unknown')
                 consumed=sum(a[3]+a[4] for a in attempts)
@@ -112,7 +128,7 @@ def cancel(path, workflow_id, owner_id):
             db.rollback();raise
 
 
-def admit_tool(path, workflow_id, owner_id, session_id, recovery_binding, name, limit):
+def admit_tool(path, workflow_id, owner_id, session_id, recovery_binding, name, limit, *, lease=None):
     """Serialize cancellation and tool admission; admission is not a commit."""
     if name not in ('view_cart','search_restaurants','get_menu','add_to_cart','preview_order','place_order','track_order','cancel_order'):
         raise AdmissionError('Unsupported tool')
@@ -120,11 +136,14 @@ def admit_tool(path, workflow_id, owner_id, session_id, recovery_binding, name, 
         db.execute('BEGIN IMMEDIATE')
         try:
             if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
+            _check_lease(db,workflow_id,owner_id,lease)
             row=db.execute('SELECT state,deadline FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=? AND session_digest=?',
                            (workflow_id,owner_id,hashlib.sha256(session_id.encode()).hexdigest())).fetchone()
             if not row or row[0]!='ACTIVE' or time.time()>=row[1]:raise AdmissionError('Workflow unavailable or expired')
             if db.execute('SELECT 1 FROM provider_workflow_controls_v1 WHERE workflow_id=?',(workflow_id,)).fetchone():
                 raise AdmissionError('Workflow cancellation requested')
+            if lease is not None and db.execute("SELECT 1 FROM provider_tool_admissions_v1 WHERE workflow_id=? AND state='ADMITTED' LIMIT 1",(workflow_id,)).fetchone():
+                raise AdmissionError('Prior tool outcome requires reconciliation')
             if db.execute('SELECT count(*) FROM provider_tool_admissions_v1 WHERE workflow_id=?',(workflow_id,)).fetchone()[0]>=limit:
                 raise AdmissionError('Workflow tool budget exhausted')
             invocation=secrets.token_urlsafe(18)
@@ -136,13 +155,14 @@ def admit_tool(path, workflow_id, owner_id, session_id, recovery_binding, name, 
             db.rollback();raise
 
 
-def observe_tool(path,workflow_id,owner_id,session_id,recovery_binding,invocation,status):
+def observe_tool(path,workflow_id,owner_id,session_id,recovery_binding,invocation,status,*,lease=None):
     """Record a bounded observed response, not proof of a committed effect."""
     value=status if status in ('OK','REJECTED','NOT_FOUND','UNKNOWN') else 'OTHER'
     with closing(_connect(path)) as db:
         db.execute('BEGIN IMMEDIATE')
         try:
             if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
+            _check_lease(db,workflow_id,owner_id,lease,allow_cancel=True)
             changed=db.execute('''UPDATE provider_tool_admissions_v1 SET state='OBSERVED',result_status=?
                 WHERE invocation_id=? AND workflow_id=? AND state='ADMITTED' AND EXISTS
                 (SELECT 1 FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=? AND session_digest=?)''',
@@ -154,7 +174,7 @@ def observe_tool(path,workflow_id,owner_id,session_id,recovery_binding,invocatio
             db.rollback();raise
 
 
-def transition(path, workflow_id, owner_id, session_id, recovery_binding, attempt_id, old, new, usage=None):
+def transition(path, workflow_id, owner_id, session_id, recovery_binding, attempt_id, old, new, usage=None, *, lease=None):
     allowed={('DISPATCH_POSSIBLE','RESPONSE_RECEIVED'),('DISPATCH_POSSIBLE','USAGE_UNKNOWN'),
              ('RESPONSE_RECEIVED','REPORTED'),('RESPONSE_RECEIVED','USAGE_UNKNOWN')}
     if (old,new) not in allowed:raise AdmissionError('Invalid attempt transition')
@@ -164,6 +184,7 @@ def transition(path, workflow_id, owner_id, session_id, recovery_binding, attemp
         db.execute('BEGIN IMMEDIATE')
         try:
             if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
+            _check_lease(db,workflow_id,owner_id,lease,allow_cancel=True)
             values=usage if usage is not None else (None,None)
             cursor=db.execute('''UPDATE provider_attempts_v1 SET state=?,reported_input=?,reported_output=?
               WHERE attempt_id=? AND workflow_id=? AND state=? AND EXISTS
@@ -176,11 +197,12 @@ def transition(path, workflow_id, owner_id, session_id, recovery_binding, attemp
             db.rollback();raise
 
 
-def finish(path,workflow_id,owner_id,session_id,recovery_binding):
+def finish(path,workflow_id,owner_id,session_id,recovery_binding,*,lease=None):
     with closing(_connect(path)) as db:
         db.execute('BEGIN IMMEDIATE')
         try:
             if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
+            _check_lease(db,workflow_id,owner_id,lease,allow_cancel=True)
             unresolved=db.execute("SELECT 1 FROM provider_attempts_v1 WHERE workflow_id=? AND state!='REPORTED' LIMIT 1",(workflow_id,)).fetchone()
             unresolved = unresolved or db.execute("SELECT 1 FROM provider_tool_admissions_v1 WHERE workflow_id=? AND state='ADMITTED' LIMIT 1",(workflow_id,)).fetchone()
             db.execute("UPDATE provider_workflows_v1 SET state=?,revision=revision+1 WHERE workflow_id=? AND owner_id=? AND session_digest=? AND state='ACTIVE'",

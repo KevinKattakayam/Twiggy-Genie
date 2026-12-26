@@ -43,6 +43,13 @@ class Workflow:
     attempt_limit: int=5
     tool_limit: int=32
     journal_tool: str | None=None
+    worker_id: str | None=None
+    lease_fence: int | None=None
+
+    def lease_identity(self):
+        if self.worker_id is None or self.lease_fence is None:return None
+        from hashlib import sha256
+        return (sha256(self.worker_id.encode()).hexdigest(),self.lease_fence)
 
     @classmethod
     def start(cls,owner_id,*,seconds=None,attempts=None,per_attempt_seconds=None,mcp_calls=None,observed_token_limit=None,estimated_token_limit=None,estimate_bytes_per_token=None,reserved_output_tokens=None,clock=time.monotonic,recovery_binding=None):
@@ -113,8 +120,15 @@ class Workflow:
                 journal.create(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,
                                self.recovery_binding,time.time()+remaining,self.attempt_limit,self.estimated_token_limit)
                 self.journal_started=True
+                from backend import workflow_lease
+                self.worker_id=secrets.token_urlsafe(24)
+                self.lease_fence=workflow_lease.acquire(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,
+                                                       self.recovery_binding,self.worker_id,seconds=120)
+            else:
+                from backend import workflow_lease
+                workflow_lease.renew(self.journal_path,self.workflow_id,self.owner_id,self.recovery_binding,self.worker_id,self.lease_fence,seconds=120)
             self.journal_attempt=journal.reserve(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,self.recovery_binding,
-                                                  provider,model,self.estimated_input,self.provider_output_limit(1000 if provider=='openai' else 1024))
+                                                  provider,model,self.estimated_input,self.provider_output_limit(1000 if provider=='openai' else 1024),lease=self.lease_identity())
         except Exception as error:
             raise provider_orchestration.Exhausted('Durable provider admission unavailable') from error
 
@@ -122,7 +136,7 @@ class Workflow:
         if self.journal_attempt is None:return
         from backend import durable_provider_attempts as journal
         try:
-            journal.transition(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,self.recovery_binding,self.journal_attempt,old,new,usage)
+            journal.transition(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,self.recovery_binding,self.journal_attempt,old,new,usage,lease=self.lease_identity())
         except Exception as error:
             raise provider_orchestration.Exhausted('Durable provider accounting unavailable') from error
         if new in ('REPORTED','USAGE_UNKNOWN'):self.journal_attempt=None
@@ -130,7 +144,7 @@ class Workflow:
     def finish_journal(self):
         if not self.journal_started:return
         from backend import durable_provider_attempts as journal
-        journal.finish(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,self.recovery_binding)
+        journal.finish(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,self.recovery_binding,lease=self.lease_identity())
 
     def admit_tool(self,name):
         self.check_observed_token_limit()
@@ -141,8 +155,10 @@ class Workflow:
         if self.journal_started:
             from backend import durable_provider_attempts as journal
             try:
+                from backend import workflow_lease
+                workflow_lease.renew(self.journal_path,self.workflow_id,self.owner_id,self.recovery_binding,self.worker_id,self.lease_fence,seconds=120)
                 self.journal_tool=journal.admit_tool(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,
-                                                      self.recovery_binding,name,self.tool_limit)
+                                                      self.recovery_binding,name,self.tool_limit,lease=self.lease_identity())
             except Exception as error:
                 raise provider_orchestration.Exhausted('Durable tool admission unavailable or cancelled') from error
         self.remaining_mcp_calls-=1
@@ -157,7 +173,7 @@ class Workflow:
             from backend import durable_provider_attempts as journal
             try:
                 journal.observe_tool(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,
-                                     self.recovery_binding,self.journal_tool,status)
+                                     self.recovery_binding,self.journal_tool,status,lease=self.lease_identity())
             except Exception as error:
                 raise provider_orchestration.Exhausted('Tool outcome could not be durably recorded; check current state') from error
             self.journal_tool=None

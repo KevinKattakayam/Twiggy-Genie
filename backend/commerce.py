@@ -286,6 +286,8 @@ def update_cart(db_path, uid, restaurants, dish_id, quantity, operation, replace
             if pending_row and (pending_row[1] not in ('DISPATCH_PENDING','COMMITTED_PENDING_ACK','COMMITTED')
                                 or not cart_lifecycle.binding_matches(db,uid,operation_id)):
                 raise Rejected('Operation is not dispatchable.')
+            if not cart_lifecycle.workflow_binding_matches(db,uid,operation_id,workflow_id):
+                raise Rejected('Workflow lease is stale or cancelled.')
             if db.execute('SELECT count(*) FROM cart_operations_v1 WHERE user_id=?',(uid,)).fetchone()[0]>=1000:
                 raise Rejected('Cart operation retention limit reached.')
         try:

@@ -47,6 +47,20 @@ def binding_matches(db, uid, operation_id):
     return bool(row and row[0]==expected)
 
 
+def workflow_binding_matches(db, uid, operation_id, workflow_id):
+    """Check an identified cart addition's lease inside the caller's transaction."""
+    tables=db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('workflow_leases_v1','cart_workflow_fences_v1')").fetchone()[0]
+    if tables==0:return True  # Legacy database with no workflow-lease feature.
+    if tables!=2:return False  # A partially migrated database must fail closed.
+    binding=db.execute('SELECT workflow_id,worker_digest,fence FROM cart_workflow_fences_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone()
+    active=db.execute('SELECT 1 FROM workflow_leases_v1 WHERE workflow_id=?',(workflow_id,)).fetchone()
+    if not binding:return not active  # Legacy, non-workflow identified additions.
+    if binding[0]!=workflow_id:return False
+    from backend import workflow_lease
+    try:workflow_lease.assert_current(db,workflow_id,uid,binding[1],binding[2]);return True
+    except workflow_lease.LeaseConflict:return False
+
+
 def pending(db,uid,allowed=None):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cart_dispatch_v1'").fetchone():return None
     row=db.execute("SELECT operation_id FROM cart_dispatch_v1 WHERE user_id=? AND state IN ('PREPARED','DISPATCH_PENDING','COMMITTED_PENDING_ACK') LIMIT 1",(uid,)).fetchone()
@@ -71,7 +85,7 @@ def list_pending(path,uid,*,limit=20):
                 'has_more':len(rows)>limit}
 
 
-def prepare(path,uid,operation_id,workflow_id,dish_id,quantity,version,*,expected_recovery_binding=None):
+def prepare(path,uid,operation_id,workflow_id,dish_id,quantity,version,*,expected_recovery_binding=None,expected_lease=None):
     identity(operation_id);identity(workflow_id)
     if not isinstance(dish_id,str) or not dish_id or len(dish_id)>120 or type(quantity) is not int or not 1<=quantity<=20 or type(version) is not int or version<0:
         raise Conflict('Invalid cart operation.')
@@ -93,11 +107,20 @@ def prepare(path,uid,operation_id,workflow_id,dish_id,quantity,version,*,expecte
         if existing:
             if existing[0]!=digest:raise Conflict('Operation identity conflicts with an earlier request.')
             if not binding_matches(db,uid,operation_id):raise Conflict('Operation requires recovery after an epoch change.')
+            if not workflow_binding_matches(db,uid,operation_id,workflow_id):raise Conflict('Workflow lease is stale or cancelled.')
             return existing[1]
+        if expected_lease is not None:
+            from backend import workflow_lease
+            try:workflow_lease.assert_current(db,workflow_id,uid,*expected_lease)
+            except workflow_lease.LeaseConflict:raise Conflict('Workflow lease is stale or cancelled.') from None
+        elif db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_leases_v1'").fetchone() and db.execute('SELECT 1 FROM workflow_leases_v1 WHERE workflow_id=?',(workflow_id,)).fetchone():
+            raise Conflict('Workflow lease required.')
         if db.execute('SELECT count(*) FROM cart_dispatch_v1 WHERE user_id=?',(uid,)).fetchone()[0]>=1000:raise Conflict('Operation retention limit reached.')
         current=db.execute('SELECT version FROM cart_settings WHERE user_id=?',(uid,)).fetchone()
         if (current[0] if current else 0)!=version:raise Conflict('Cart changed; review again.')
         db.execute('INSERT INTO cart_dispatch_v1 VALUES(?,?,?,?,?,?,?,?)',(uid,operation_id,workflow_id,digest,version,'PREPARED',now,now))
+        if expected_lease is not None:
+            db.execute('INSERT INTO cart_workflow_fences_v1 VALUES(?,?,?,?,?)',(uid,operation_id,workflow_id,*expected_lease))
         binding=getattr(db,'recovery_binding',None)
         if binding is not None:
             db.execute('INSERT INTO cart_dispatch_recovery_v1 VALUES(?,?,?)',(uid,operation_id,json.dumps(binding,sort_keys=True,separators=(',',':'))))
@@ -108,8 +131,8 @@ def dispatch(path,uid,operation_id):
     identity(operation_id)
     with closing(connect(path)) as db,db:
         db.execute('BEGIN IMMEDIATE');setup(db)
-        row=db.execute('SELECT state FROM cart_dispatch_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone()
-        if not row or row[0] not in ('PREPARED','DISPATCH_PENDING') or not binding_matches(db,uid,operation_id):
+        row=db.execute('SELECT state,workflow_id FROM cart_dispatch_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone()
+        if not row or row[0] not in ('PREPARED','DISPATCH_PENDING') or not binding_matches(db,uid,operation_id) or not workflow_binding_matches(db,uid,operation_id,row[1]):
             raise Conflict('Operation cannot be dispatched.')
         db.execute("UPDATE cart_dispatch_v1 SET state='DISPATCH_PENDING',updated_at=? WHERE user_id=? AND operation_id=?",(int(time.time()),uid,operation_id))
 
