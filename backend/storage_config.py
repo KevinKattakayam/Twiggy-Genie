@@ -1,7 +1,7 @@
-"""Explicit application storage selection; PostgreSQL is not yet supported.
+"""Keep SQLite connections isolated from the PostgreSQL application slice.
 
-The current application transaction spans identity, catalog and commerce in
-one SQLite database. A split database would not preserve those guarantees.
+The PostgreSQL slice selects its own coherent transaction domain; unsupported
+paths must never silently open SQLite while PostgreSQL is selected.
 """
 import os
 
@@ -14,5 +14,5 @@ def require_sqlite():
     backend=os.environ.get('TWIGGY_STORAGE_BACKEND','sqlite').strip().lower()
     if backend!='sqlite':
         # Do not include configuration values: a mistaken URL can contain a secret.
-        raise StorageConfigurationError('Unsupported storage backend. This application currently supports SQLite only.')
+        raise StorageConfigurationError('The SQLite connector is unavailable for the selected storage backend.')
     return 'sqlite'

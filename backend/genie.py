@@ -1183,6 +1183,12 @@ async def retire_session(sid):
         async with old['lock']:
             if old['approval'] in {'PLACEMENT_UNKNOWN', 'PLACING_ORDER'}:
                 raise HTTPException(409, 'Check the previous placement outcome before continuing.')
+            if os.environ.get('TWIGGY_STORAGE_BACKEND','sqlite').strip().lower()=='postgresql':
+                from backend import postgres_app_storage
+                postgres_app_storage.revoke(old['token'])
+                old['retired']=True
+                SESSIONS.pop(sid,None)
+                return
             if recovery.lookup(DB, sid)['status'] == 'UNKNOWN':
                 raise HTTPException(409, 'Check the previous placement outcome before changing sessions.')
             proposals.advance_scope(DB, old['uid'], sid)
@@ -1208,7 +1214,10 @@ def cart_scope(uid):
 @router.post('/signup', status_code=202)
 async def signup(body: accounts.Signup, request: Request, x_twiggy_request: str | None = Header(default=None)):
     guard(request, x_twiggy_request)
-    await to_thread.run_sync(accounts.signup, DB, body, limiter=PASSWORD_WORKERS)
+    if os.environ.get('TWIGGY_STORAGE_BACKEND','sqlite').strip().lower()=='postgresql':
+        from backend import postgres_app_storage
+        await to_thread.run_sync(postgres_app_storage.signup,body,limiter=PASSWORD_WORKERS)
+    else:await to_thread.run_sync(accounts.signup, DB, body, limiter=PASSWORD_WORKERS)
     return {'message':'If this username was available, the account is ready. Try signing in.'}
 
 
@@ -1216,6 +1225,19 @@ async def signup(body: accounts.Signup, request: Request, x_twiggy_request: str 
 async def login(body: accounts.Credentials, request: Request, response: Response,
                 x_twiggy_request: str | None = Header(default=None), twiggy_session: str | None = Cookie(default=None)):
     guard(request, x_twiggy_request)
+    if os.environ.get('TWIGGY_STORAGE_BACKEND','sqlite').strip().lower()=='postgresql':
+        from backend import postgres_app_storage
+        result=await to_thread.run_sync(postgres_app_storage.login,body,limiter=PASSWORD_WORKERS)
+        if result is None:raise HTTPException(401,'Invalid username or password.')
+        uid,token,expiry=result
+        try:await retire_session(twiggy_session)
+        except Exception:
+            postgres_app_storage.revoke(token)
+            raise
+        profile=postgres_app_storage.token_profile(token)
+        if profile is None:raise HTTPException(401,'Invalid username or password.')
+        set_session(response,request,uid,token,profile,expiry=expiry)
+        return {'status':'OK'}
     if twiggy_session and recovery.lookup(DB, twiggy_session)['status'] == 'UNKNOWN':
         raise HTTPException(409, 'Check the previous placement outcome before signing in.')
     result = await to_thread.run_sync(accounts.login, DB, body, limiter=PASSWORD_WORKERS)

@@ -29,7 +29,12 @@ from fastapi.responses import FileResponse
 
 ROOT = Path(__file__).resolve().parent.parent
 DB = os.environ.get('TWIGGY_DEV_DB', str(ROOT / 'twiggy-dev.sqlite3'))
+def postgres_enabled():
+    return os.environ.get('TWIGGY_STORAGE_BACKEND','sqlite').strip().lower() == 'postgresql'
+
 def fixture():
+    if postgres_enabled():
+        raise RuntimeError('PostgreSQL catalog access requires transactional authority')
     with closing(connect(DB)) as db:
         return commerce.catalog(db)
 
@@ -43,6 +48,7 @@ def catalog_source_in(db):
     return 'synthetic-development-only'
 
 def catalog_source():
+    if postgres_enabled():return 'synthetic-development-only'
     with closing(connect(DB)) as db:return catalog_source_in(db)
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
@@ -60,6 +66,10 @@ class Result(BaseModel):
 
 def setup():
     expected = os.environ.get('TWIGGY_CATALOG_SOURCE')
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        postgres_app_storage.setup(json.loads((ROOT / 'data/fixtures/restaurants.json').read_text())['restaurants'],expected or 'synthetic-development-only')
+        return
     if expected is not None and (not isinstance(expected, str) or not expected.strip() or len(expected) > 120):
         raise RuntimeError('Invalid catalog selection')
     if expected and expected != 'synthetic-development-only':
@@ -79,6 +89,9 @@ def setup():
 def profile_for_token(header: str | None):
     if not header or not header.startswith('Bearer ') or not header[7:]:
         return None
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        return postgres_app_storage.token_profile(header[7:])
     with closing(connect(DB)) as db:
         row = db.execute('SELECT u.id,u.diet,u.allergens,u.city,u.budget,u.address FROM users u JOIN tokens t ON t.user_id=u.id LEFT JOIN accounts a ON a.user_id=u.id LEFT JOIN account_sessions s ON s.token_hash=t.token_hash WHERE t.token_hash=? AND (a.user_id IS NULL OR s.expires_at>?)', (sha256(header[7:].encode()).hexdigest(), time.time())).fetchone()
     if row is None:
@@ -135,15 +148,20 @@ def authority_for(ctx: Context):
 def search_restaurants(ctx: Context, query: str = '', cuisine: str = '', max_price_paise: int | None = None, min_rating: float | None = None, max_eta_minutes: Annotated[int, Field(ge=0, le=1440)] | None = None, food_query: Annotated[str, Field(max_length=200)] = '', restaurant_query: Annotated[str, Field(max_length=120)] = '', min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None, max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None) -> Result:
     """Search the user's city; food_query and restaurant_query are separate literal name filters."""
     user = user_for(ctx)
-    with closing(connect(DB)) as db,db:
-        db.execute('BEGIN IMMEDIATE')
-        from backend import transaction_authority
-        if not transaction_authority.valid(db,user['id'],authority_for(ctx)):
-            return Result(status='REJECTED',message='Authorization expired or revoked.')
-        user = commerce.profile(db, user['id'])
-        conf = commerce.settings(db, user['id'])
-        restaurants=commerce.catalog(db);source=catalog_source_in(db)
-        item_cap = conf['per_item_budget_paise']
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        try:user,conf,restaurants,source=postgres_app_storage.context(user['id'],authority_for(ctx))
+        except commerce.Rejected:return Result(status='REJECTED',message='Authorization expired or revoked.')
+    else:
+        with closing(connect(DB)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,user['id'],authority_for(ctx)):
+                return Result(status='REJECTED',message='Authorization expired or revoked.')
+            user = commerce.profile(db, user['id'])
+            conf = commerce.settings(db, user['id'])
+            restaurants=commerce.catalog(db);source=catalog_source_in(db)
+    item_cap = conf['per_item_budget_paise']
     if conf['spice_required']:
         return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurants':[], 'source':source})
     matches = []
@@ -174,15 +192,20 @@ def search_restaurants(ctx: Context, query: str = '', cuisine: str = '', max_pri
 def get_menu(restaurant_id: str, ctx: Context, min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None, max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None) -> Result:
     """Return eligible synthetic menu items for one restaurant."""
     user = user_for(ctx)
-    with closing(connect(DB)) as db,db:
-        db.execute('BEGIN IMMEDIATE')
-        from backend import transaction_authority
-        if not transaction_authority.valid(db,user['id'],authority_for(ctx)):
-            return Result(status='REJECTED',message='Authorization expired or revoked.')
-        user = commerce.profile(db, user['id'])
-        conf = commerce.settings(db, user['id'])
-        restaurants=commerce.catalog(db);source=catalog_source_in(db)
-        item_cap = conf['per_item_budget_paise']
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        try:user,conf,restaurants,source=postgres_app_storage.context(user['id'],authority_for(ctx))
+        except commerce.Rejected:return Result(status='REJECTED',message='Authorization expired or revoked.')
+    else:
+        with closing(connect(DB)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,user['id'],authority_for(ctx)):
+                return Result(status='REJECTED',message='Authorization expired or revoked.')
+            user = commerce.profile(db, user['id'])
+            conf = commerce.settings(db, user['id'])
+            restaurants=commerce.catalog(db);source=catalog_source_in(db)
+    item_cap = conf['per_item_budget_paise']
     if conf['spice_required']:
         return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurant_id':restaurant_id, 'dishes':[], 'source':source})
     restaurant = next((r for r in restaurants if r['id'] == restaurant_id and r['city'].casefold() == user['city'].casefold()), None)
@@ -214,6 +237,10 @@ def result_call(fn, *args, **kwargs):
 def view_cart(ctx: Context, operation_id: str | None = None, reconcile: bool = False) -> Result:
     """View the cart; an owner may explicitly reconcile an identified cart operation."""
     uid=user_for(ctx)['id'];authority=authority_for(ctx)
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        if reconcile and not operation_id:return Result(status='REJECTED',message='Operation identity is required.')
+        return result_call(postgres_app_storage.cart,uid,authority,operation_id)
     if operation_id is not None or reconcile:
         if not operation_id:return Result(status='REJECTED',message='Operation identity is required.')
         from backend import cart_lifecycle
@@ -243,6 +270,14 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
                 max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None,
                 operation_id: str | None = None, workflow_id: str | None = None) -> Result:
     """Edit your cart, fence prior versioned edits, or apply an owned reviewed proposal."""
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        if (operation!='add' or workflow_id is not None or proposal_id is not None or replace_dish_id is not None
+            or budget_paise is not None or request_allergens is not None or max_eta_minutes is not None
+            or reset_constraints or per_item_budget_paise is not None or clear_per_item_budget or request_diet is not None
+            or spice_required or clear_spice or min_spice_level is not None or max_spice_level is not None):
+            return Result(status='NOT_IMPLEMENTED',message='This operation is unavailable on the selected storage backend.')
+        return result_call(postgres_app_storage.add,user_for(ctx)['id'],authority_for(ctx),dish_id,quantity,operation_id,expected_cart_version)
     if proposal_id is not None:
         if operation_id is not None or workflow_id is not None:
             return Result(status='REJECTED', message='Operation identity is unsupported for proposals.')
@@ -285,16 +320,19 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
 @mcp.tool()
 def preview_order(ctx: Context) -> Result:
     """Validate the live cart and issue an expiring, single-use confirmation."""
+    if postgres_enabled():return Result(status='NOT_IMPLEMENTED',message='Checkout is unavailable on the selected storage backend.')
     return result_call(commerce.preview, DB, user_for(ctx)['id'], fixture(),bearer_digest=authority_for(ctx))
 
 @mcp.tool()
 def place_order(confirmation_id: str, ctx: Context, high_value_acknowledged_total_paise: int | None = None) -> Result:
     """Place a previewed simulated order; totals above 200000 paise require exact-total acknowledgement."""
+    if postgres_enabled():return Result(status='NOT_IMPLEMENTED',message='Checkout is unavailable on the selected storage backend.')
     return result_call(commerce.place, DB, user_for(ctx)['id'], fixture(), confirmation_id, high_value_acknowledged_total_paise,bearer_digest=authority_for(ctx))
 
 @mcp.tool()
 def track_order(ctx: Context, order_id: str | None = None, confirmation_id: str | None = None) -> Result:
     """Return the owner's persistent, simulated order timeline."""
+    if postgres_enabled():return Result(status='NOT_IMPLEMENTED',message='Orders are unavailable on the selected storage backend.')
     if confirmation_id and not order_id:
         try:found = commerce.find_order_by_confirmation(DB, user_for(ctx)['id'], confirmation_id,bearer_digest=authority_for(ctx))
         except commerce.Rejected:return Result(status='REJECTED',message='Authorization expired or revoked.')
@@ -306,6 +344,7 @@ def track_order(ctx: Context, order_id: str | None = None, confirmation_id: str 
 @mcp.tool()
 def cancel_order(order_id: str, ctx: Context, operation_id: str | None = None, workflow_id: str | None = None) -> Result:
     """Cancel the owner's simulated order while it is PLACED."""
+    if postgres_enabled():return Result(status='NOT_IMPLEMENTED',message='Orders are unavailable on the selected storage backend.')
     uid=user_for(ctx)['id'];authority=authority_for(ctx)
     if operation_id is not None or workflow_id is not None:
         # IDs are references only: an existing server-prepared lease-bound
@@ -347,6 +386,9 @@ class PrivateAPIResponses:
         self.app = app
 
     async def __call__(self, scope, receive, send):
+        if (postgres_enabled() and scope['type']=='http' and scope['path'].startswith('/api/genie/')
+                and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout')):
+            return await JSONResponse({'detail':'This customer capability is not yet available for PostgreSQL.'},status_code=503)(scope,receive,send)
         if scope['type'] != 'http' or not scope['path'].startswith(('/api/', '/mcp')):
             await self.app(scope, receive, send)
             return
@@ -385,6 +427,7 @@ def health():
 
 @app.get('/api/catalog/source')
 def catalog_info():
+    if postgres_enabled():return {'source':'synthetic-development-only','availability_policy':None}
     source = catalog_source()
     policy = None
     with closing(connect(DB)) as db:
@@ -396,6 +439,14 @@ def catalog_info():
 
 @app.get('/ready')
 def ready():
+    if postgres_enabled():
+        try:
+            from backend import postgres_app_storage
+            dsn,epoch=postgres_app_storage._settings()
+            with postgres_app_storage.connection(dsn) as db,postgres_app_storage.transaction(db):
+                postgres_app_storage._guard(db,epoch);postgres_app_storage._catalog(db)
+            return {'status':'ready','storage':'postgresql','capabilities':['accounts','authentication','discovery','menu','identified_cart_addition']}
+        except Exception:return JSONResponse({'status':'unavailable'},status_code=503)
     try:
         with closing(connect(DB, mode='ro', timeout=1)) as db:
             commerce.catalog(db)
@@ -416,6 +467,9 @@ def ready():
 
 @app.post('/api/eval/token', status_code=201)
 def eval_token(profile: ProfileIn):
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        return {'token':postgres_app_storage.issue_eval(profile)}
     token = secrets.token_urlsafe(32)
     with closing(connect(DB)) as db, db:
         cur = db.execute('INSERT INTO users(diet,allergens,city,budget) VALUES(?,?,?,?)', (profile.diet, json.dumps(profile.allergens), profile.city, profile.budget))

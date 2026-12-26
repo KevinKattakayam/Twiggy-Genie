@@ -28,7 +28,7 @@ def capture(db,uid,group_id,revision,slots,assignment,*,event,operation_ref,appr
     """Construct bounded private evidence while the caller holds its write lock."""
     from backend.recovery_admission import require_admitted
     require_admitted(db)
-    if not db.in_transaction or event not in ('PROPOSAL_APPLIED','ORDER_PLACED'):
+    if not db.in_transaction or event not in ('PROPOSAL_APPLIED','ORDER_PLACED','CHECKOUT_PREPARED'):
         raise groups.GroupConflict('Group evidence unavailable.')
     check=group_allocation_verifier.verify_in_transaction(db,uid,group_id,revision,slots,assignment)
     if check['status']!='VERIFIED':raise groups.GroupConflict('Group evidence cannot be verified.')
@@ -81,7 +81,7 @@ def capture(db,uid,group_id,revision,slots,assignment,*,event,operation_ref,appr
 def _verify(payload):
     """Recompute participant and shared constraints from captured facts."""
     try:
-        if payload['version']!=1 or payload['event'] not in ('PROPOSAL_APPLIED','ORDER_PLACED'):
+        if payload['version']!=1 or payload['event'] not in ('PROPOSAL_APPLIED','ORDER_PLACED','CHECKOUT_PREPARED'):
             return 'UNSUPPORTED'
         members=payload['participants'];catalog=payload['catalog']
         if not isinstance(members,list) or not 1<=len(members)<=20:return 'INVALID'
@@ -106,8 +106,9 @@ def _verify(payload):
         if payload['shared_budget_paise'] is not None and total>payload['shared_budget_paise']:return 'INVALID'
         approvals=payload['approval_references']
         if not isinstance(approvals,list):return 'INVALID'
-        if payload['event']=='ORDER_PLACED':
-            if approvals!=[{'type':'HOST_EXPLICIT_APPROVAL','high_value':total>commerce.HIGH_VALUE_PAISE}]:return 'INVALID'
+        if payload['event'] in ('ORDER_PLACED','CHECKOUT_PREPARED'):
+            expected_approvals=[{'type':'HOST_EXPLICIT_APPROVAL','high_value':total>commerce.HIGH_VALUE_PAISE}] if payload['event']=='ORDER_PLACED' else []
+            if approvals!=expected_approvals:return 'INVALID'
             if any(sorted((i['dish_id'],i['quantity']) for i in m['before'])!=sorted(zip(m['assignment'],(s['quantity'] for s in m['slots']))) for m in members):return 'INVALID'
         else:
             known={m['member_id'] for m in members}
@@ -130,15 +131,18 @@ def store(db,payload):
         raise groups.GroupConflict('Group evidence was retired.')
     raw=_canonical(payload)
     if len(raw.encode())>MAX_BYTES:raise groups.GroupConflict('Group evidence is too large.')
-    prior=db.execute('SELECT receipt_id,payload_sha256 FROM group_decision_receipts_v1 WHERE group_id=? AND event_type=? AND operation_ref=?',
+    review=payload['event']=='CHECKOUT_PREPARED'
+    table='group_checkout_review_receipts_v1' if review else 'group_decision_receipts_v1'
+    members_table='group_checkout_review_receipt_members_v1' if review else 'group_receipt_members_v1'
+    prior=db.execute(f'SELECT receipt_id,payload_sha256 FROM {table} WHERE group_id=? AND event_type=? AND operation_ref=?',
                      (payload['group_id'],payload['event'],payload['operation_ref'])).fetchone()
     if prior:
         if prior[1]!=_digest(payload):raise groups.GroupConflict('Group evidence conflicts with an existing operation.')
         return prior[0]
     rid=secrets.token_urlsafe(24)
-    db.execute('INSERT INTO group_decision_receipts_v1 VALUES(?,?,?,?,?,?,?)',
+    db.execute(f'INSERT INTO {table} VALUES(?,?,?,?,?,?,?)',
                (rid,payload['group_id'],payload['event'],payload['operation_ref'],raw,_digest(payload),payload['created_at']))
-    db.executemany('INSERT INTO group_receipt_members_v1 VALUES(?,?,?)',
+    db.executemany(f'INSERT INTO {members_table} VALUES(?,?,?)',
                    [(rid,m['user_id'],m['member_id']) for m in payload['participants']])
     return rid
 
@@ -159,12 +163,16 @@ def _authorize(db,uid,bearer,group_id):
 def list_receipts(path,uid,bearer,group_id):
     with closing(connect(path,mode='ro')) as db:
         db.execute('BEGIN');_authorize(db,uid,bearer,group_id)
-        rows=db.execute('SELECT receipt_id,event_type,created_at FROM group_decision_receipts_v1 WHERE group_id=? ORDER BY created_at DESC LIMIT 50',(group_id,)).fetchall()
+        rows=db.execute('''SELECT receipt_id,event_type,created_at FROM (
+          SELECT receipt_id,event_type,created_at FROM group_decision_receipts_v1 WHERE group_id=?
+          UNION ALL SELECT receipt_id,event_type,created_at FROM group_checkout_review_receipts_v1 WHERE group_id=?
+          ) ORDER BY created_at DESC LIMIT 50''',(group_id,group_id)).fetchall()
         return {'receipts':[{'receipt_id':r[0],'event':r[1],'created_at':r[2]} for r in rows]}
 
 
 def find(db,group_id,event,operation_ref):
-    row=db.execute('SELECT receipt_id FROM group_decision_receipts_v1 WHERE group_id=? AND event_type=? AND operation_ref=?',
+    table='group_checkout_review_receipts_v1' if event=='CHECKOUT_PREPARED' else 'group_decision_receipts_v1'
+    row=db.execute(f'SELECT receipt_id FROM {table} WHERE group_id=? AND event_type=? AND operation_ref=?',
                    (group_id,event,operation_ref)).fetchone()
     return row[0] if row else None
 
@@ -178,7 +186,8 @@ def _operation_link(db,payload,receipt_id):
     """Match private captured facts to the authoritative committed operation."""
     try:
         group_id=payload['group_id'];ref=payload['operation_ref'];event=payload['event']
-        membership={(r[0],r[1]) for r in db.execute('SELECT user_id,member_id FROM group_receipt_members_v1 WHERE receipt_id=?',(receipt_id,)).fetchall()}
+        member_table='group_checkout_review_receipt_members_v1' if event=='CHECKOUT_PREPARED' else 'group_receipt_members_v1'
+        membership={(r[0],r[1]) for r in db.execute(f'SELECT user_id,member_id FROM {member_table} WHERE receipt_id=?',(receipt_id,)).fetchall()}
         if membership!={(m['user_id'],m['member_id']) for m in payload['participants']}:return False
         if event=='PROPOSAL_APPLIED':
             row=db.execute("SELECT slots,assignment,bindings,group_revision FROM group_proposals_v1 WHERE group_id=? AND proposal_id=? AND state='COMMITTED'",(group_id,ref)).fetchone()
@@ -191,8 +200,9 @@ def _operation_link(db,payload,receipt_id):
                 if found!=(approval['selection_revision'],):return False
             return True
         from backend import group_checkout
-        row=db.execute("SELECT order_id,host_user_id,confirmation_hash,slots,assignment,bindings,group_revision,snapshot FROM group_checkouts_v1 WHERE group_id=? AND checkout_id=? AND state='COMMITTED'",(group_id,ref)).fetchone()
-        if not row or not group_checkout._committed(db,group_id,ref,*row[:3]):return False
+        row=db.execute("SELECT order_id,host_user_id,confirmation_hash,slots,assignment,bindings,group_revision,snapshot FROM group_checkouts_v1 WHERE group_id=? AND checkout_id=?",(group_id,ref)).fetchone()
+        if not row:return False
+        if event=='ORDER_PLACED' and not group_checkout._committed(db,group_id,ref,*row[:3]):return False
         slots=json.loads(row[3]);assignment=json.loads(row[4]);bindings=json.loads(row[5]);snapshot=json.loads(row[7])
         bindings.pop('_recovery_binding',None)
         if len(slots)!=len(assignment) or row[6]!=payload['group_revision'] or bindings!=payload['bindings']:return False
@@ -211,7 +221,9 @@ def inspect(path,uid,bearer,group_id,receipt_id):
     """Return only an aggregate; private participant policy stays server-side."""
     with closing(connect(path,mode='ro')) as db:
         db.execute('BEGIN');_authorize(db,uid,bearer,group_id)
-        row=db.execute('SELECT event_type,operation_ref,payload,payload_sha256 FROM group_decision_receipts_v1 WHERE group_id=? AND receipt_id=?',(group_id,receipt_id)).fetchone()
+        row=db.execute('''SELECT event_type,operation_ref,payload,payload_sha256 FROM group_decision_receipts_v1 WHERE group_id=? AND receipt_id=?
+          UNION ALL SELECT event_type,operation_ref,payload,payload_sha256 FROM group_checkout_review_receipts_v1 WHERE group_id=? AND receipt_id=?''',
+          (group_id,receipt_id,group_id,receipt_id)).fetchone()
         if not row:raise groups.GroupConflict('Group evidence unavailable.')
         try:
             if len(row[2].encode())>MAX_BYTES:raise ValueError()
@@ -234,8 +246,10 @@ def _retire(db, row, reason, requested_by, now):
     rid,group_id,event,ref=row
     db.execute('INSERT INTO group_receipt_retirements_v1 VALUES(?,?,?,?,?,?,?)',
                (rid,group_id,event,ref,now,reason,requested_by))
-    db.execute('DELETE FROM group_receipt_members_v1 WHERE receipt_id=?',(rid,))
-    db.execute('DELETE FROM group_decision_receipts_v1 WHERE receipt_id=?',(rid,))
+    members='group_checkout_review_receipt_members_v1' if event=='CHECKOUT_PREPARED' else 'group_receipt_members_v1'
+    table='group_checkout_review_receipts_v1' if event=='CHECKOUT_PREPARED' else 'group_decision_receipts_v1'
+    db.execute(f'DELETE FROM {members} WHERE receipt_id=?',(rid,))
+    db.execute(f'DELETE FROM {table} WHERE receipt_id=?',(rid,))
 
 
 def erase(path,uid,bearer,group_id,receipt_id):
@@ -250,8 +264,11 @@ def erase(path,uid,bearer,group_id,receipt_id):
         db.execute('BEGIN IMMEDIATE')
         if not isinstance(bearer,str) or not bearer or not approval_workflow_fences._bearer_current(db,uid,sha256(bearer.encode()).hexdigest()):
             raise groups.GroupConflict('Group evidence unavailable.')
-        row=db.execute('SELECT r.receipt_id,r.group_id,r.event_type,r.operation_ref FROM group_decision_receipts_v1 r JOIN group_receipt_members_v1 m ON m.receipt_id=r.receipt_id WHERE r.group_id=? AND r.receipt_id=? AND m.user_id=?',
-                       (group_id,receipt_id,uid)).fetchone()
+        row=db.execute('''SELECT r.receipt_id,r.group_id,r.event_type,r.operation_ref FROM group_decision_receipts_v1 r
+          JOIN group_receipt_members_v1 m ON m.receipt_id=r.receipt_id WHERE r.group_id=? AND r.receipt_id=? AND m.user_id=?
+          UNION ALL SELECT r.receipt_id,r.group_id,r.event_type,r.operation_ref FROM group_checkout_review_receipts_v1 r
+          JOIN group_checkout_review_receipt_members_v1 m ON m.receipt_id=r.receipt_id WHERE r.group_id=? AND r.receipt_id=? AND m.user_id=?''',
+          (group_id,receipt_id,uid,group_id,receipt_id,uid)).fetchone()
         if row:
             _retire(db,row,'PARTICIPANT_REQUEST',uid,time.time())
             db.commit()
@@ -279,8 +296,10 @@ def purge_expired(path, *, retention_seconds, now=None, limit=50):
         raise ValueError('invalid current time')
     with closing(connect(path)) as db:
         db.execute('BEGIN IMMEDIATE')
-        rows=db.execute('SELECT receipt_id,group_id,event_type,operation_ref FROM group_decision_receipts_v1 WHERE created_at<=? ORDER BY created_at,receipt_id LIMIT ?',
-                        (now-retention_seconds,limit+1)).fetchall()
+        rows=db.execute('''SELECT receipt_id,group_id,event_type,operation_ref FROM (
+          SELECT receipt_id,group_id,event_type,operation_ref,created_at FROM group_decision_receipts_v1 WHERE created_at<=?
+          UNION ALL SELECT receipt_id,group_id,event_type,operation_ref,created_at FROM group_checkout_review_receipts_v1 WHERE created_at<=?
+          ) ORDER BY created_at,receipt_id LIMIT ?''',(now-retention_seconds,now-retention_seconds,limit+1)).fetchall()
         for row in rows[:limit]:_retire(db,row,'RETENTION_EXPIRED',None,now)
         db.commit()
         return {'retired':min(len(rows),limit),'has_more':len(rows)>limit}

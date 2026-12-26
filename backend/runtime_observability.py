@@ -1,9 +1,11 @@
-"""Bounded process-local measurements for admitted provider and MCP calls.
+"""Bounded measurements for admitted provider and MCP calls.
 
-This does not provide distributed tracing, billing data or durable metrics.
-No request content, provider response, identity or arbitrary label is kept.
+Process-local aggregates reset on restart. Optional OpenTelemetry API metrics
+and active-span events require a separately configured SDK and exporter. No
+request content, provider response, identity or arbitrary label is retained.
 """
 from collections import defaultdict
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -18,6 +20,53 @@ _lock=threading.Lock()
 _counts=defaultdict(int)
 _durations=defaultdict(int)
 _logger=logging.getLogger('twiggy.runtime')
+_otel_lock=threading.Lock()
+_otel_instruments=None
+
+
+@contextmanager
+def provider_span(provider):
+    """Start a safe provider span when an operator has enabled the OTel API."""
+    scope=None
+    try:
+        if os.environ.get('TWIGGY_OTEL_ENABLED')=='1':
+            from opentelemetry import trace
+            name=provider if isinstance(provider,str) and provider in _providers else 'other'
+            scope=trace.get_tracer('twiggy.runtime').start_as_current_span('twiggy.provider.call',
+                attributes={'twiggy.provider':name},record_exception=False,set_status_on_exception=False)
+            scope.__enter__()
+    except Exception:
+        scope=None
+    try:
+        yield
+    finally:
+        if scope is not None:
+            try:scope.__exit__(None,None,None)
+            except Exception:pass
+
+
+def _otel_observe(kind,name,outcome,duration_ms):
+    """Emit only bounded attributes to an operator-configured OTel provider.
+
+    The application does not install an exporter or configure a destination.
+    A host may configure an SDK/exporter separately; the OTel API otherwise
+    uses its no-op provider. No request, account or operation data is emitted.
+    """
+    global _otel_instruments
+    if os.environ.get('TWIGGY_OTEL_ENABLED')!='1':return
+    from opentelemetry import metrics, trace
+    if _otel_instruments is None:
+        with _otel_lock:
+            if _otel_instruments is None:
+                meter=metrics.get_meter('twiggy.runtime')
+                _otel_instruments=(meter.create_counter('twiggy.runtime.calls',unit='{call}'),
+                                   meter.create_histogram('twiggy.runtime.duration',unit='ms'))
+    attrs={'twiggy.kind':kind,'twiggy.name':name,'twiggy.outcome':outcome}
+    _otel_instruments[0].add(1,attrs)
+    _otel_instruments[1].record(duration_ms,attrs)
+    span=trace.get_current_span()
+    if span.is_recording():
+        span.add_event('twiggy.runtime.call',{**attrs,'twiggy.duration_ms':duration_ms})
 
 
 def observe(kind,name,outcome,duration_ns):
@@ -30,6 +79,10 @@ def observe(kind,name,outcome,duration_ns):
     with _lock:
         _counts[(kind,name,outcome)]+=1
         _durations[(kind,name,bucket)]+=1
+    try:_otel_observe(kind,name,outcome,duration_ms)
+    except Exception:
+        # Telemetry must never alter authorization, provider or commerce paths.
+        pass
     if os.environ.get('TWIGGY_RUNTIME_TELEMETRY_LOG')=='1':
         _logger.info(json.dumps({'event':'runtime_call','kind':kind,'name':name,
                                  'outcome':outcome,'duration_ms':duration_ms},separators=(',',':')))

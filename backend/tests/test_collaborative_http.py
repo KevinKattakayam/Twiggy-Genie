@@ -135,6 +135,12 @@ class CollaborationHTTPTest(unittest.TestCase):
                     fresh=host.get('/api/genie/groups/'+gid).json()
                     checkout=host.post('/api/genie/groups/'+gid+'/checkout',json={'expected_revision':fresh['revision']}).json()
                     cid=checkout['checkout_id']
+                    review_receipt=checkout['receipt_id']
+                    review_summary=a.get('/api/genie/groups/'+gid+'/receipts/'+review_receipt)
+                    self.assertEqual(review_summary.status_code,200)
+                    self.assertEqual(review_summary.json()['event'],'CHECKOUT_PREPARED')
+                    self.assertEqual(review_summary.json()['status'],'VERIFIED_AGAINST_CAPTURED_EVIDENCE')
+                    self.assertEqual(review_summary.json()['authorization'],'NOT_GRANTED')
                     self.assertEqual(b.post('/api/genie/groups/'+gid+'/checkout/'+cid+'/approve',json={'stage':'order'}).status_code,409)
                     (gate/'armed').touch();response=[]
                     def send_checkout():
@@ -155,13 +161,17 @@ class CollaborationHTTPTest(unittest.TestCase):
                     receipt=b.get('/api/genie/groups/'+gid+'/receipts/'+checkout_receipt)
                     self.assertEqual(receipt.status_code,200);self.assertEqual(receipt.json()['status'],'VERIFIED_AGAINST_CAPTURED_EVIDENCE')
                     self.assertEqual(receipt.json()['current_state'],'NOT_CHECKED');self.assertNotIn('peanut',receipt.text)
-                    self.assertEqual(len(a.get('/api/genie/groups/'+gid+'/receipts').json()['receipts']),3)
+                    self.assertEqual(a.get('/api/genie/groups/'+gid+'/receipts/'+review_receipt).json()['status'],'VERIFIED_AGAINST_CAPTURED_EVIDENCE')
+                    self.assertEqual(len(a.get('/api/genie/groups/'+gid+'/receipts').json()['receipts']),5)
                     with httpx.Client(base_url=base,headers={'X-Twiggy-Request':'1'},timeout=20) as outsider:
                         credentials={'username':'group_outsider','password':'synthetic-password-only'}
                         self.assertEqual(outsider.post('/api/genie/signup',json={**credentials,'profile':profile}).status_code,202)
                         self.assertEqual(outsider.post('/api/genie/login',json=credentials).status_code,200)
                         self.assertEqual(outsider.get('/api/genie/groups/'+gid+'/receipts/'+checkout_receipt).status_code,409)
+                        self.assertEqual(outsider.get('/api/genie/groups/'+gid+'/receipts/'+review_receipt).status_code,409)
                         self.assertEqual(outsider.post('/api/genie/groups/'+gid+'/receipts/'+proposal_receipt+'/delete',json={}).status_code,409)
+                    self.assertEqual(a.post('/api/genie/groups/'+gid+'/receipts/'+review_receipt+'/delete',json={}).json()['status'],'REMOVED')
+                    self.assertEqual(host.get('/api/genie/groups/'+gid+'/receipts/'+review_receipt).status_code,409)
                     no_marker=a.build_request('POST','/api/genie/groups/'+gid+'/receipts/'+proposal_receipt+'/delete',json={})
                     del no_marker.headers['X-Twiggy-Request']
                     self.assertEqual(a.send(no_marker).status_code,403)

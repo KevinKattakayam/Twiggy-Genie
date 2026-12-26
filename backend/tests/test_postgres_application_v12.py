@@ -1,0 +1,179 @@
+"""Opt-in real PostgreSQL application/official MCP acceptance; disposable DB only."""
+import asyncio
+import multiprocessing
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from uuid import uuid4
+from hashlib import sha256
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+
+def add_race(dsn,uid,token,op,position,ready,proceed,results):
+    from unittest.mock import patch
+    from backend import postgres_app_storage as storage
+    os.environ.update(TWIGGY_POSTGRES_DSN=dsn,TWIGGY_POSTGRES_RECOVERY_EPOCH='1')
+    original=storage._auth
+    def synchronized(*args):
+        if position=='before':ready.set();proceed.wait(15)
+        result=original(*args)
+        if position=='after':ready.set();proceed.wait(15)
+        return result
+    try:
+        with patch.object(storage,'_auth',synchronized):
+            storage.add(uid,sha256(token.encode()).hexdigest(),'d4',1,op,0)
+        results.put('COMMITTED')
+    except storage.Rejected:results.put('REJECTED')
+
+
+def revoke_race(dsn,token,started,results):
+    from backend import postgres_app_storage as storage
+    os.environ.update(TWIGGY_POSTGRES_DSN=dsn,TWIGGY_POSTGRES_RECOVERY_EPOCH='1')
+    started.set();storage.revoke(token);results.put('REVOKED')
+
+
+@unittest.skipUnless(os.environ.get('TWIGGY_TEST_POSTGRES_DSN'),'Disposable PostgreSQL DSN not configured')
+class PostgreSQLApplicationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.db=str(Path(self.tmp.name)/'must-not-exist.sqlite3')
+        with socket.socket() as s:s.bind(('127.0.0.1',0));self.port=s.getsockname()[1]
+        self.url=f'http://127.0.0.1:{self.port}';self.start()
+
+    def start(self):
+        env={**os.environ,'TWIGGY_STORAGE_BACKEND':'postgresql','TWIGGY_POSTGRES_DSN':os.environ['TWIGGY_TEST_POSTGRES_DSN'],
+             'TWIGGY_POSTGRES_RECOVERY_EPOCH':'1','TWIGGY_DEV_DB':self.db,'TWIGGY_PROVIDER':'demo','UVICORN_WS':'none'}
+        env.pop('TWIGGY_RECOVERY_REFERENCE',None)
+        self.proc=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(self.port),'--no-access-log'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for _ in range(120):
+            try:
+                if httpx.get(self.url+'/ready',timeout=.3).status_code==200:return
+            except httpx.HTTPError:pass
+            if self.proc.poll() is not None:break
+            time.sleep(.1)
+        raise RuntimeError('PostgreSQL application did not become ready.')
+
+    def stop(self):
+        self.proc.terminate();self.proc.wait(timeout=10)
+
+    def tearDown(self):
+        if self.proc.poll() is None:self.stop()
+        self.tmp.cleanup()
+
+    def test_authenticated_mcp_cart_restart_and_account_isolation(self):
+        profile={'diet':'veg','allergens':['peanut'],'city':'Pune','budget':1000}
+        a=httpx.post(self.url+'/api/eval/token',json=profile).json()['token']
+        b=httpx.post(self.url+'/api/eval/token',json=profile).json()['token']
+        self.assertEqual(httpx.get(self.url+'/api/profile',headers={'Authorization':'Bearer '+a}).status_code,200)
+        self.assertEqual(httpx.get(self.url+'/api/genie/state').status_code,503)
+        op=uuid4().hex
+        async def journey(token,add=False,plain=False):
+            async with httpx.AsyncClient(headers={'Authorization':'Bearer '+token}) as client:
+                async with streamable_http_client(self.url+'/mcp',http_client=client) as (reader,writer,_):
+                    async with ClientSession(reader,writer) as session:
+                        await session.initialize()
+                        async def call(name,args):
+                            result=await session.call_tool(name,args)
+                            self.assertFalse(result.isError)
+                            return result.structuredContent
+                        if add:
+                            listing=await call('search_restaurants',{});self.assertEqual(listing['status'],'OK')
+                            menu=await call('get_menu',{'restaurant_id':'r1'});self.assertEqual(menu['status'],'OK')
+                            self.assertEqual((await call('view_cart',{}))['data']['cart_version'],0)
+                            incomplete=await call('add_to_cart',{'dish_id':'d4','operation_id':uuid4().hex})
+                            self.assertEqual(incomplete['status'],'REJECTED')
+                            args={'dish_id':'d4','quantity':1,'operation_id':op,'expected_cart_version':0}
+                            first=await call('add_to_cart',args);self.assertEqual(first['status'],'OK')
+                            retry=await call('add_to_cart',args);self.assertTrue(retry['data']['operation']['replayed'])
+                            conflict=await call('add_to_cart',{**args,'quantity':2});self.assertEqual(conflict['status'],'REJECTED')
+                            stale=await call('add_to_cart',{**args,'operation_id':uuid4().hex});self.assertEqual(stale['status'],'REJECTED')
+                            self.assertEqual((await call('preview_order',{}))['status'],'NOT_IMPLEMENTED')
+                        if plain:self.assertEqual((await call('add_to_cart',{'dish_id':'d4'}))['status'],'OK')
+                        return await call('view_cart',{})
+        asyncio.run(journey(a,True))
+        self.assertEqual(asyncio.run(journey(b))['data']['items'],[])
+        self.assertEqual(asyncio.run(journey(b,plain=True))['data']['cart_version'],1)
+        self.stop();self.start()
+        result=asyncio.run(journey(a))['data']
+        self.assertEqual(result['cart_version'],1)
+        self.assertEqual([(x['dish_id'],x['quantity']) for x in result['items']],[('d4',1)])
+        self.assertFalse(Path(self.db).exists())
+
+    def test_account_signup_login_logout(self):
+        username='p'+uuid4().hex[:20];password='synthetic-password-12345'
+        profile={'diet':'veg','allergens':[],'city':'Pune','budget':1000,'address':'Synthetic'}
+        with httpx.Client(base_url=self.url,headers={'X-Twiggy-Request':'1'}) as client:
+            self.assertEqual(client.post('/api/genie/signup',json={'username':username,'password':password,'profile':profile}).status_code,202)
+            self.stop();self.start()
+            self.assertEqual(client.post('/api/genie/login',json={'username':username,'password':password}).status_code,200)
+            self.assertIn('twiggy_session',client.cookies)
+            self.assertEqual(client.post('/api/genie/logout',json={}).status_code,200)
+
+    def test_competing_process_revocation_order_and_revision_conflicts(self):
+        profile={'diet':'veg','allergens':[],'city':'Pune','budget':1000}
+        dsn=os.environ['TWIGGY_TEST_POSTGRES_DSN'];ctx=multiprocessing.get_context('spawn')
+        for position,expected in [('before','REJECTED'),('after','COMMITTED')]:
+            token=httpx.post(self.url+'/api/eval/token',json=profile).json()['token']
+            uid=httpx.get(self.url+'/api/profile',headers={'Authorization':'Bearer '+token}).json()['id']
+            ready=ctx.Event();proceed=ctx.Event();started=ctx.Event();results=ctx.Queue()
+            worker=ctx.Process(target=add_race,args=(dsn,uid,token,uuid4().hex,position,ready,proceed,results));worker.start()
+            revoker=None
+            try:
+                self.assertTrue(ready.wait(15))
+                revoker=ctx.Process(target=revoke_race,args=(dsn,token,started,results));revoker.start()
+                self.assertTrue(started.wait(15))
+                if position=='before':
+                    self.assertEqual(results.get(timeout=15),'REVOKED')
+                proceed.set()
+                first=results.get(timeout=15)
+                if position=='before':self.assertEqual(first,expected)
+                else:self.assertEqual({first,results.get(timeout=15)},{expected,'REVOKED'})
+                worker.join(10);revoker.join(10)
+                self.assertEqual(worker.exitcode,0);self.assertEqual(revoker.exitcode,0)
+                self.assertEqual(httpx.get(self.url+'/api/profile',headers={'Authorization':'Bearer '+token}).status_code,401)
+            finally:
+                proceed.set()
+                for p in (worker,revoker):
+                    if p is not None and p.is_alive():p.kill();p.join(5)
+                results.close()
+        # Both processes observe the same initial revision. Only one commits.
+        token=httpx.post(self.url+'/api/eval/token',json=profile).json()['token']
+        uid=httpx.get(self.url+'/api/profile',headers={'Authorization':'Bearer '+token}).json()['id']
+        ready=[ctx.Event(),ctx.Event()];proceed=ctx.Event();results=ctx.Queue()
+        workers=[ctx.Process(target=add_race,args=(dsn,uid,token,uuid4().hex,'before',ready[i],proceed,results)) for i in range(2)]
+        for worker in workers:worker.start()
+        try:
+            self.assertTrue(all(event.wait(15) for event in ready));proceed.set()
+            self.assertEqual({results.get(timeout=15),results.get(timeout=15)},{'COMMITTED','REJECTED'})
+            for worker in workers:worker.join(10);self.assertEqual(worker.exitcode,0)
+        finally:
+            proceed.set()
+            for worker in workers:
+                if worker.is_alive():worker.kill();worker.join(5)
+            results.close()
+
+    def test_epoch_change_blocks_old_operation_replay(self):
+        from unittest.mock import patch
+        from backend import postgres_app_storage as storage
+        profile={'diet':'veg','allergens':[],'city':'Pune','budget':1000}
+        token=httpx.post(self.url+'/api/eval/token',json=profile).json()['token']
+        uid=httpx.get(self.url+'/api/profile',headers={'Authorization':'Bearer '+token}).json()['id']
+        digest=sha256(token.encode()).hexdigest();op=uuid4().hex;dsn=os.environ['TWIGGY_TEST_POSTGRES_DSN']
+        with patch.dict(os.environ,{'TWIGGY_POSTGRES_DSN':dsn,'TWIGGY_POSTGRES_RECOVERY_EPOCH':'1'}):
+            storage.add(uid,digest,'d4',1,op,0)
+            try:
+                with storage.connection(dsn) as db,storage.transaction(db):
+                    db.static('UPDATE twiggy_app_v1.recovery SET epoch=2 WHERE singleton=TRUE')
+                with self.assertRaises(storage.Rejected):storage.cart(uid,digest,op)
+                with patch.dict(os.environ,{'TWIGGY_POSTGRES_RECOVERY_EPOCH':'2'}):
+                    self.assertEqual(storage.cart(uid,digest,op),{'status':'UNKNOWN'})
+                    with self.assertRaises(storage.Rejected):storage.add(uid,digest,'d4',1,op,0)
+            finally:
+                with storage.connection(dsn) as db,storage.transaction(db):
+                    db.static('UPDATE twiggy_app_v1.recovery SET epoch=1 WHERE singleton=TRUE')

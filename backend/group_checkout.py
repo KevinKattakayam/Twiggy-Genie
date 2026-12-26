@@ -69,8 +69,12 @@ def preview(path,uid,bearer,session,group_id,revision,*,now=None):
         db.execute('INSERT INTO confirmations(token_hash,user_id,snapshot,expires_at,consumed) VALUES(?,?,?,?,0)',(confirmation_hash,uid,_canonical(snapshot),expires))
         db.execute('INSERT INTO group_checkouts_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                    (checkout,group_id,uid,group[1],_canonical(bindings),group_proposals._fingerprint(db,group_id),_canonical(slots),_canonical(assignment),_canonical(snapshot),confirmation_hash,_digest(session),_digest(bearer),'REVIEW',expires,None,now))
+        from backend import group_decision_receipts
+        evidence=group_decision_receipts.capture(db,uid,group_id,revision,slots,assignment,
+            event='CHECKOUT_PREPARED',operation_ref=checkout)
+        receipt=group_decision_receipts.store(db,evidence)
         return {'checkout_id':checkout,'status':'REVIEW','snapshot':snapshot,'expires_at':expires,
-                'high_value_approval_required':snapshot['total_paise']>commerce.HIGH_VALUE_PAISE,'simulated':True}
+                'receipt_id':receipt,'high_value_approval_required':snapshot['total_paise']>commerce.HIGH_VALUE_PAISE,'simulated':True}
 
 
 def _committed(db,group_id,checkout_id,order_id,host_uid,confirmation_hash):

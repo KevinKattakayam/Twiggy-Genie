@@ -141,6 +141,8 @@ def apply(path, uid, operation_id, workflow, dish, quantity, operation, version,
             raise Conflict('Cart changed; review again.')
         if dish not in items:
             raise Conflict('Dish is not in the cart.')
+        from backend import cart_reconstruction_evidence
+        cart_evidence_before = cart_reconstruction_evidence.capture_before(db,uid)
         old_quantity = items[dish]
         result_quantity = 0 if operation == 'remove' else quantity
         if result_quantity:
@@ -162,6 +164,7 @@ def apply(path, uid, operation_id, workflow, dish, quantity, operation, version,
         db.execute("UPDATE cart_edit_dispatch_v1 SET state='COMMITTED_PENDING_ACK',result_version=?,result_quantity=?,updated_at=? "
                    'WHERE user_id=? AND operation_id=?',
                    (conf['version'], result_quantity, int(time.time()), uid, operation_id))
+        cart_reconstruction_evidence.capture_committed(db,uid,operation_id,workflow,dish,quantity,operation,version,request_hash,cart_evidence_before)
         return {**result, 'operation': {'id': operation_id, 'status': 'COMMITTED',
                                       'result_cart_version': conf['version'], 'result_quantity': result_quantity,
                                       'replayed': False}}

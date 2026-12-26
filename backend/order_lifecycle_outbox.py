@@ -150,18 +150,25 @@ def customer_status(path,uid,order_id,*,bearer_digest=None):
 
 
 def run_once(path,worker=None):
-    worker=worker or secrets.token_urlsafe(18);lease=claim(path,worker)
-    if not lease:return {'status':'IDLE'}
+    worker=worker or secrets.token_urlsafe(18)
+    # Service one cart export and one order event per iteration so sustained
+    # order traffic cannot starve the cart evidence queue (or vice versa).
+    from backend.cart_reconstruction_evidence import run_once as cart_evidence_run_once
+    cart_result=cart_evidence_run_once(path,worker)
+    lease=claim(path,worker)
+    if not lease:return cart_result
     try:
         deliver_local(path,lease['event_id'],worker,lease['fence'])
         from backend.order_evidence_export import export_claimed
         export_claimed(path,lease['event_id'],worker,lease['fence'])
-        return acknowledge(path,lease['event_id'],worker,lease['fence'])
+        result=acknowledge(path,lease['event_id'],worker,lease['fence'])
     except Conflict:
-        return {'event_id':lease['event_id'],'status':'UNKNOWN'}
+        result={'event_id':lease['event_id'],'status':'UNKNOWN'}
     except Exception:
-        try:return defer(path,lease['event_id'],worker,lease['fence'])
-        except Exception:return {'event_id':lease['event_id'],'status':'UNKNOWN'}
+        try:result=defer(path,lease['event_id'],worker,lease['fence'])
+        except Exception:result={'event_id':lease['event_id'],'status':'UNKNOWN'}
+    if cart_result['status']!='IDLE':result['cart_evidence_status']=cart_result['status']
+    return result
 
 
 def diagnostics(path):
@@ -186,17 +193,25 @@ def main():
     parser.add_argument('--database',required=True);parser.add_argument('--watch',action='store_true')
     parser.add_argument('--diagnostics',action='store_true',help='Print local aggregate state and exit')
     parser.add_argument('--enable-evidence',action='store_true',help='Enable required order evidence export; trusted local operator only')
+    parser.add_argument('--enable-cart-evidence',action='store_true',help='Enable cart evidence for an enrolled recovery backup')
+    parser.add_argument('--cart-evidence-backup',help='Absolute path to the existing verified backup')
     parser.add_argument('--evidence-directory',help='Existing private mode-0700 destination directory')
     parser.add_argument('--failure-domain',help='Operator-declared destination failure-domain label')
     parser.add_argument('--interval',type=float,default=2)
     args=parser.parse_args()
     if not math.isfinite(args.interval) or not 1<=args.interval<=60:parser.error('interval must be 1 to 60 seconds')
     if args.enable_evidence:
-        if args.watch or args.diagnostics or not args.evidence_directory or not args.failure_domain:
+        if args.watch or args.diagnostics or args.enable_cart_evidence or args.cart_evidence_backup or not args.evidence_directory or not args.failure_domain:
             parser.error('enable-evidence requires evidence-directory and failure-domain, without watch or diagnostics')
         from backend.order_evidence_export import configure
         print(json.dumps(configure(args.database,args.evidence_directory,args.failure_domain),sort_keys=True));return
     if args.evidence_directory or args.failure_domain:parser.error('evidence options require enable-evidence')
+    if args.enable_cart_evidence:
+        if args.watch or args.diagnostics or not args.cart_evidence_backup:
+            parser.error('enable-cart-evidence requires cart-evidence-backup without watch or diagnostics')
+        from backend.cart_reconstruction_evidence import enable
+        print(json.dumps(enable(args.database,args.cart_evidence_backup),sort_keys=True));return
+    if args.cart_evidence_backup:parser.error('cart-evidence-backup requires enable-cart-evidence')
     if args.diagnostics:
         if args.watch:parser.error('diagnostics cannot be combined with watch')
         print(json.dumps(diagnostics(args.database),sort_keys=True));return

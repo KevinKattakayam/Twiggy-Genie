@@ -74,7 +74,9 @@ async def choose(adapters, required, state, budget, *, tool_dispatched=False, re
         if execution is not None:execution.begin_attempt(adapter.provider,adapter.model)
         started=time.monotonic_ns();outcome='interrupted'
         try:
-            value=await asyncio.wait_for(adapter.call(),timeout=min(remaining,budget.per_attempt_seconds))
+            from backend import runtime_observability
+            with runtime_observability.provider_span(adapter.provider):
+                value=await asyncio.wait_for(adapter.call(),timeout=min(remaining,budget.per_attempt_seconds))
             if execution is not None:execution.attempt_transition('DISPATCH_POSSIBLE','RESPONSE_RECEIVED')
             outcome='success'
             return adapter.provider,adapter.model,value

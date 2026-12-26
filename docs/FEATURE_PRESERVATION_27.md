@@ -532,3 +532,14 @@ See [the V11 work register](ENTERPRISE_V11_WORK_REGISTER.md) for the exact evide
 | C / I / B3 | Migration 035 and the authenticated receipt route support participant-requested logical deletion of shared group receipts, with an explicit customer warning. | Physical deletion from WAL, free pages and backups is not established. Alternative, conflict and cancellation receipts and broader collaborative acceptance remain open. |
 | A / B / E / B2 | The actual metered Genie multilingual review can propose follow-up changes to an existing request draft, with explicit review, revision CAS and account/cart fingerprint revalidation. | Mocked-provider tests do not establish live multilingual accuracy, unrestricted multi-turn conversation, browser acceptance or checkout authority. |
 | D | A transaction call graph and fail-closed backend-selection tests document the PostgreSQL integration dependency. | Application storage remains SQLite; no actual PostgreSQL application journey was completed. |
+
+## V12 bounded application integrations
+
+See [the V12 work register](ENTERPRISE_V12_WORK_REGISTER.md) for exact integration and acceptance boundaries. The 226-cluster provisional inventory is unchanged.
+
+| Requirement | Implemented scope | Remaining gate |
+|---|---|---|
+| D / I / J | PostgreSQL-backed application routes and official MCP discovery, menu and cart addition use one transactional identity/catalog/cart domain with row-lock authority and epoch checks. | The catalog is synthetic; workflow leases, independent recovery, checkout and other application domains are unsupported. |
+| J / L | Opt-in identified-cart evidence capture and fenced worker export support a narrow same-host synthetic add/set/remove reconstruction laboratory. | No independent storage proof, complete evidence, automatic safe admission or production disaster-recovery claim. |
+| C / B3 | Group checkout preparation captures a non-authorizing, historically verified receipt with existing participant inspection and deletion controls. | Shared dishes, multiple restaurants and comprehensive decision receipts remain open. |
+| K | The existing provider/tool measurement path supports opt-in bounded OpenTelemetry API metrics and provider spans. | SDK/export configuration, actual export, distributed correlation, wider lifecycle coverage and measured objectives remain open. |

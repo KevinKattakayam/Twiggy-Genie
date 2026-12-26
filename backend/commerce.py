@@ -319,6 +319,10 @@ def update_cart(db_path, uid, restaurants, dish_id, quantity, operation, replace
         if expected_cart_version is not None and conf['version'] != expected_cart_version:
             raise Rejected('Cart changed in another session. Review it and try again.')
         original_qty = items.get(dish_id, 0)
+        cart_evidence_before = None
+        if journal_hash is not None:
+            from backend import cart_reconstruction_evidence
+            cart_evidence_before = cart_reconstruction_evidence.capture_before(db,uid)
         if reset_constraints:
             if conf['request_allergens'] or conf['max_eta_minutes'] is not None or conf['request_diet'] or conf['spice_required'] or conf['min_spice_level'] is not None or conf['max_spice_level'] is not None:
                 raise Rejected('Order restrictions cannot be cleared without review.')
@@ -442,6 +446,7 @@ def update_cart(db_path, uid, restaurants, dish_id, quantity, operation, replace
             db.execute("UPDATE cart_dispatch_v1 SET state='COMMITTED_PENDING_ACK',updated_at=? WHERE user_id=? AND operation_id=?",(int(time.time()),uid,operation_id))
             from backend import cart_outbox
             cart_outbox.enqueue(db,uid,operation_id,conf['version'])
+            cart_reconstruction_evidence.capture_committed(db,uid,operation_id,workflow_id,dish_id,quantity,'add',expected_cart_version,journal_hash,cart_evidence_before)
             result={**result,'operation':{'id':operation_id,'status':'COMMITTED',
                     'result_cart_version':conf['version'],'replayed':False}}
         return result
