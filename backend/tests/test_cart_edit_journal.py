@@ -170,7 +170,9 @@ class CartEditApplicationTest(unittest.IsolatedAsyncioTestCase):
         from starlette.requests import Request
         from backend import genie
         request=Request({'type':'http','method':'POST','scheme':'http','path':'/api/genie/cart','query_string':b'','headers':[]})
-        session={'uid':1,'lock':asyncio.Lock(),'approval':'NO_PENDING_PREVIEW'}
+        token='synthetic-manual-session-token'
+        with connect(self.path) as db:db.execute('INSERT INTO tokens VALUES(?,?)',(sha256(token.encode()).hexdigest(),1))
+        session={'uid':1,'lock':asyncio.Lock(),'approval':'NO_PENDING_PREVIEW','token':token}
         operation='synthetic_route_edit_001'
         body=genie.CartEdit(dish_id='d4',quantity=2,operation='set',expected_cart_version=1,operation_id=operation,workflow_id=WORKFLOW)
         with patch.object(genie,'DB',self.path),patch.object(genie,'guard'),patch.object(genie,'ensure_active'),patch.object(genie,'session_for',return_value=session):
@@ -185,6 +187,32 @@ class CartEditApplicationTest(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute('SELECT quantity FROM cart_items WHERE user_id=1').fetchone()[0],2)
             self.assertEqual(db.execute('SELECT count(*) FROM cart_edit_dispatch_v1').fetchone()[0],1)
+
+    async def test_manual_route_rechecks_revocation_at_mutation_boundary(self):
+        import asyncio
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        from starlette.requests import Request
+        from backend import genie
+        request=Request({'type':'http','method':'POST','scheme':'http','path':'/api/genie/cart','query_string':b'','headers':[]})
+        token='synthetic-manual-session-token'
+        digest=sha256(token.encode()).hexdigest()
+        with connect(self.path) as db:db.execute('INSERT INTO tokens VALUES(?,?)',(digest,1))
+        session={'uid':1,'lock':asyncio.Lock(),'approval':'NO_PENDING_PREVIEW','token':token}
+        original=edits.dispatch
+        def revoke_after_dispatch(*args,**kwargs):
+            original(*args,**kwargs)
+            with connect(self.path) as db:db.execute('DELETE FROM tokens WHERE token_hash=?',(digest,))
+        operation='synthetic_route_revoked_001'
+        body=genie.CartEdit(dish_id='d4',quantity=2,operation='set',expected_cart_version=1,operation_id=operation,workflow_id=WORKFLOW)
+        with patch.object(genie,'DB',self.path),patch.object(genie,'guard'),patch.object(genie,'ensure_active'),patch.object(genie,'session_for',return_value=session),patch.object(edits,'dispatch',side_effect=revoke_after_dispatch):
+            with self.assertRaises(HTTPException) as rejected:await genie.edit_cart(body,request,'1','owner')
+            self.assertEqual(rejected.exception.status_code,409)
+            with self.assertRaises(HTTPException) as denied:await genie.pending_cart_operations(request,'1','owner')
+            self.assertEqual(denied.exception.status_code,401)
+            with self.assertRaises(HTTPException):await genie.reconcile_cart_operation(operation,request,'1','owner')
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT quantity FROM cart_items WHERE user_id=1').fetchone()[0],1)
 
 class CartEditHTTPIntegrationTest(unittest.TestCase):
     def test_authenticated_http_edit_restart_and_owner_isolation(self):

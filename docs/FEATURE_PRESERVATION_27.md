@@ -555,3 +555,14 @@ See [the V13 work register](ENTERPRISE_V13_WORK_REGISTER.md) for exact source an
 | B3 / C / F / H | Host-opted multi-restaurant simulated group checkout, independently checked participant allocations, atomic local child partitions and captured receipts. | Shared-dish portion splitting, external merchant transactions, independent child cancellation and full-scale benchmarks remain open. |
 | A / B / E / J / B2 | A customer-reviewed multilingual request draft can be reauthenticated and revalidated after restart without restoring approval or replaying provider calls. | Test uses a synthetic metered provider, not live-model accuracy or arbitrary conversation continuation. |
 | K | Optional pinned OTel SDK exports bounded HTTP/provider/MCP spans to an explicitly authorized private local file. | Remote exporter, metrics export, broad lifecycle correlation and measured objectives remain open. |
+
+## V14 bounded transactional and recovery integration
+
+See [the V14 work register](ENTERPRISE_V14_WORK_REGISTER.md) for the actual implementation and remaining acceptance. The provisional 226-cluster inventory and all earlier workstreams are preserved.
+
+| Requirement | Implemented scope | Remaining gate |
+|---|---|---|
+| D / I / J | PostgreSQL profile changes and bounded current-order restrictions are revalidated inside the existing direct MCP commerce domain. SQLite identified manual edits now revalidate their server-derived bearer at journal and mutation boundaries. | PostgreSQL workflow-owned Genie, canonical catalog import and full cross-path authority coverage remain open. |
+| J / L | Optional Ed25519 authentication covers existing reconstructable cart evidence and committed order event references, with bounded rotation and historical verification. | Order/proposal post-state reconstruction, independent storage and evidence completeness remain open; the unknown tail is not inferred. |
+| B3 / C / F / H | An actual three-account multi-restaurant disruption/repair/approval/checkout path is checked, and applied-proposal receipt change totals are independently recomputed. | Shared portion and cost splitting, partial child cancellation and general optimality remain open. |
+| K | Explicitly enabled local OpenTelemetry metrics and traces include bounded request, provider, MCP, cart-reconciliation and outbox measurements. | Full distributed correlation, remote collection and measured SLOs remain open. |

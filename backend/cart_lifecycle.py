@@ -147,7 +147,7 @@ def dispatch(path,uid,operation_id,*,bearer_digest=None):
         db.execute("UPDATE cart_dispatch_v1 SET state='DISPATCH_PENDING',updated_at=? WHERE user_id=? AND operation_id=?",(int(time.time()),uid,operation_id))
 
 
-def reconcile(path,uid,operation_id,*,bearer_digest=None):
+def _reconcile(path,uid,operation_id,*,bearer_digest=None):
     """Atomically close a known pending identity; late dispatch is then rejected."""
     identity(operation_id)
     with closing(connect(path)) as db,db:
@@ -168,3 +168,17 @@ def reconcile(path,uid,operation_id,*,bearer_digest=None):
         else:return {'status':'UNKNOWN'}
         db.execute('UPDATE cart_dispatch_v1 SET state=?,updated_at=? WHERE user_id=? AND operation_id=?',(state,int(time.time()),uid,operation_id))
         return {'status':state,'operation_id':operation_id,'result_cart_version':version}
+
+
+def reconcile(path,uid,operation_id,*,bearer_digest=None):
+    """Reconcile under transaction authority with bounded optional telemetry."""
+    from backend import runtime_observability
+    started=time.monotonic_ns();outcome='unknown'
+    try:
+        with runtime_observability.lifecycle_span('cart_reconciliation'):
+            result=_reconcile(path,uid,operation_id,bearer_digest=bearer_digest)
+        outcome={'COMMITTED':'committed','NOT_COMMITTED':'not_committed'}.get(result.get('status'),'unknown')
+        return result
+    finally:
+        try:runtime_observability.observe_lifecycle('cart_reconciliation',outcome,time.monotonic_ns()-started)
+        except Exception:pass

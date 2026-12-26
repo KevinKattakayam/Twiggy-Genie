@@ -376,6 +376,21 @@ class CommerceTest(unittest.TestCase):
         with connect(self.db) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM schema_migrations WHERE name='006_order_spice.sql'").fetchone()[0], 1)
 
+    def test_maximum_spice_does_not_resolve_an_unspecified_minimum(self):
+        commerce.update_cart(self.db, 2, self.fixtures, '', 1, 'restrict', None,
+                             None, None, None, False, spice_required=True)
+        result = commerce.update_cart(self.db, 2, self.fixtures, '', 1, 'restrict', None,
+                                      None, None, None, False, max_spice_level=3)
+        self.assertTrue(result['constraints']['spice_required'])
+        self.assertEqual(result['constraints']['max_spice_level'], 3)
+        self.assertEqual(result['constraint_evidence']['spice']['status'], 'unknown')
+        with self.assertRaises(commerce.Rejected):
+            self.update(user=2, dish='d4')
+        result = commerce.update_cart(self.db, 2, self.fixtures, '', 1, 'restrict', None,
+                                      None, None, None, False, min_spice_level=2)
+        self.assertFalse(result['constraints']['spice_required'])
+        self.assertEqual(result['constraints']['max_spice_level'], 3)
+
     def test_remove_order_only_restrictions_never_changes_profile(self):
         commerce.update_cart(self.db, 1, self.fixtures, '', 1, 'restrict', None, None,
                              ['peanut','milk'], None, False, request_diet='jain')

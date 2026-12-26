@@ -45,6 +45,10 @@ def _record(method, category, status, elapsed_ms, completed):
     with _lock:
         _counts[(method, category, family, outcome)] += 1
         _durations[(category, bucket)] += 1
+    try:
+        from backend import runtime_observability
+        runtime_observability.observe_http(method,category,family,outcome,elapsed_ms)
+    except Exception:pass
     # Only fixed enums and an integer duration reach logs; no caller data.
     if os.environ.get('TWIGGY_HTTP_TELEMETRY_LOG') == '1':
         _LOG.info(json.dumps({'event':'http_request','method':method,'category':category,

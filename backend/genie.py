@@ -1704,6 +1704,16 @@ async def edit_profile(body: accounts.Profile, request: Request, x_twiggy_reques
         raise HTTPException(403, 'Profile settings require an account.')
     async with session['lock']:
         ensure_active(session)
+        if os.environ.get('TWIGGY_STORAGE_BACKEND','sqlite').strip().lower()=='postgresql':
+            from backend import postgres_app_storage
+            if session['approval'] in {'PLACEMENT_UNKNOWN','PLACING_ORDER'}:
+                raise HTTPException(409,'An earlier order needs checking.')
+            try:
+                result=postgres_app_storage.update_profile(session['uid'],sha256(session['token'].encode()).hexdigest(),body)
+                session['profile']=body.model_dump()
+                session.pop('recommendation_context',None);session['proposal_ids']=set();clear_pending(session)
+                return result
+            except commerce.Rejected:raise HTTPException(409,'Profile or session changed; review again.') from None
         require_resolved(session)
         cleared = accounts.update_profile(DB, session['uid'], body)
         clear_pending(session)
@@ -1746,6 +1756,18 @@ async def state(twiggy_session: str | None = Cookie(default=None)):
     s = session_for(twiggy_session)
     async with s['lock']:
         ensure_active(s)
+        if os.environ.get('TWIGGY_STORAGE_BACKEND','sqlite').strip().lower()=='postgresql':
+            from backend import postgres_app_storage
+            profile=postgres_app_storage.token_profile(s['token'])
+            if profile is None:raise HTTPException(401,'Session unavailable.')
+            try:
+                async with client(s['token']) as mcp:cart=await view(mcp)
+                scope=postgres_app_storage.customer_scope(s['uid'],sha256(s['token'].encode()).hexdigest())
+            except Exception:raise HTTPException(503,'Cart is unavailable.') from None
+            s['profile']=profile
+            return {'account':'expires_at' in s,'profile':profile,'cart':cart,'cart_scope':scope,
+                    'approval':s['approval'],'preview':None,'order_id':s['order_id'],
+                    'contract_recovery':'UNAVAILABLE','provider':os.environ.get('TWIGGY_PROVIDER','unconfigured')}
         if s['pending'] and expired(s) and s['approval'] != 'PLACEMENT_UNKNOWN': clear_pending(s)
         try:
             async with client(s['token']) as mcp: cart = await view(mcp)
@@ -2026,34 +2048,36 @@ async def edit_cart(body: CartEdit, request: Request, x_twiggy_request: str | No
         if body.operation in ('set','remove') and (body.operation_id is not None or body.workflow_id is not None):
             from backend import cart_edit_journal
             try:
+                authority=sha256(s['token'].encode()).hexdigest()
                 if body.operation_id is None or body.workflow_id is None or body.expected_cart_version is None:
                     raise cart_edit_journal.Conflict('An operation identity and cart revision are required.')
-                state=cart_edit_journal.prepare(DB,s['uid'],body.operation_id,body.workflow_id,body.dish_id,body.quantity,body.operation,body.expected_cart_version)
+                state=cart_edit_journal.prepare(DB,s['uid'],body.operation_id,body.workflow_id,body.dish_id,body.quantity,body.operation,body.expected_cart_version,bearer_digest=authority)
                 if state not in ('COMMITTED','COMMITTED_PENDING_ACK'):
-                    cart_edit_journal.dispatch(DB,s['uid'],body.operation_id)
-                outcome=cart_edit_journal.apply(DB,s['uid'],body.operation_id,body.workflow_id,body.dish_id,body.quantity,body.operation,body.expected_cart_version)
-                resolved=cart_edit_journal.reconcile(DB,s['uid'],body.operation_id)
+                    cart_edit_journal.dispatch(DB,s['uid'],body.operation_id,bearer_digest=authority)
+                outcome=cart_edit_journal.apply(DB,s['uid'],body.operation_id,body.workflow_id,body.dish_id,body.quantity,body.operation,body.expected_cart_version,bearer_digest=authority)
+                resolved=cart_edit_journal.reconcile(DB,s['uid'],body.operation_id,bearer_digest=authority)
                 if resolved['status']!='COMMITTED':raise RuntimeError('Cart outcome requires recovery.')
                 with closing(connect(DB)) as db: restaurants=commerce.catalog(db)
-                return {'result':{'status':'OK','data':public_data(outcome)},'cart':public_data(commerce.view(DB,s['uid'],restaurants))}
+                return {'result':{'status':'OK','data':public_data(outcome)},'cart':public_data(commerce.view(DB,s['uid'],restaurants,bearer_digest=authority))}
             except cart_edit_journal.Conflict as error:raise HTTPException(409,str(error)) from None
             except Exception:raise HTTPException(503,'Cart update unavailable. Check its outcome before retrying.') from None
         if body.operation_id is not None or body.workflow_id is not None:
             from backend import cart_lifecycle
             try:
+                authority=sha256(s['token'].encode()).hexdigest()
                 if body.operation!='add' or body.expected_cart_version is None:raise cart_lifecycle.Conflict('Unsupported operation.')
-                prepared=cart_lifecycle.prepare(DB,s['uid'],body.operation_id,body.workflow_id,body.dish_id,body.quantity,body.expected_cart_version)
-                if prepared!='COMMITTED':cart_lifecycle.dispatch(DB,s['uid'],body.operation_id)
+                prepared=cart_lifecycle.prepare(DB,s['uid'],body.operation_id,body.workflow_id,body.dish_id,body.quantity,body.expected_cart_version,bearer_digest=authority)
+                if prepared!='COMMITTED':cart_lifecycle.dispatch(DB,s['uid'],body.operation_id,bearer_digest=authority)
             except cart_lifecycle.Conflict as error:
                 if str(error)=='Operation identity conflicts with an earlier request.':
                     return {'result':{'status':'REJECTED','message':str(error),'data':{}},
-                            'cart':public_data(commerce.view(DB,s['uid'],[]))}
+                            'cart':public_data(commerce.view(DB,s['uid'],[],bearer_digest=authority))}
                 raise HTTPException(409,str(error)) from None
         try:
             async with client(s['token']) as mcp:
                 result = await call(mcp, 'add_to_cart', body.model_dump(exclude={'cart_scope','recommendation_context'}))
                 if body.operation_id is not None and prepared!='COMMITTED' and result.get('status')=='OK':
-                    if cart_lifecycle.reconcile(DB,s['uid'],body.operation_id)['status']!='COMMITTED':
+                    if cart_lifecycle.reconcile(DB,s['uid'],body.operation_id,bearer_digest=authority)['status']!='COMMITTED':
                         raise RuntimeError('Cart outcome requires recovery.')
                 cart = await view(mcp)
                 return {'result':public_data(result), 'cart':cart}
@@ -2070,12 +2094,18 @@ async def pending_cart_operations(request: Request,
         ensure_active(s)
         from backend import cart_lifecycle
         try:
-            result=cart_lifecycle.list_pending(DB,s['uid'])
             with closing(connect(DB,mode='ro')) as db:
-                rows=db.execute("SELECT operation_id,state FROM cart_edit_dispatch_v1 WHERE user_id=? AND state IN ('PREPARED','DISPATCH_PENDING','COMMITTED_PENDING_ACK') ORDER BY created_at,operation_id LIMIT 101",(s['uid'],)).fetchall()
-            result['operations'].extend({'operation_id':row[0],'state':row[1]} for row in rows[:100])
-            result['has_more']=result['has_more'] or len(rows)>100
-            return result
+                from backend import transaction_authority
+                db.execute('BEGIN')
+                if not transaction_authority.valid(db,s['uid'],sha256(s['token'].encode()).hexdigest()):
+                    raise HTTPException(401,'Session unavailable.')
+                pending=(db.execute("SELECT operation_id,state FROM cart_dispatch_v1 WHERE user_id=? AND state IN ('PREPARED','DISPATCH_PENDING','COMMITTED_PENDING_ACK') ORDER BY created_at,operation_id LIMIT 21",(s['uid'],)).fetchall()
+                         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cart_dispatch_v1'").fetchone() else [])
+                rows=(db.execute("SELECT operation_id,state FROM cart_edit_dispatch_v1 WHERE user_id=? AND state IN ('PREPARED','DISPATCH_PENDING','COMMITTED_PENDING_ACK') ORDER BY created_at,operation_id LIMIT 101",(s['uid'],)).fetchall()
+                      if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cart_edit_dispatch_v1'").fetchone() else [])
+                return {'operations':[{'operation_id':row[0],'state':row[1]} for row in pending[:20]+rows[:100]],
+                        'has_more':len(pending)>20 or len(rows)>100}
+        except HTTPException:raise
         except Exception:raise HTTPException(503,'Cart operation recovery is unavailable. Try again.') from None
 
 
@@ -2086,13 +2116,14 @@ async def cart_operation_status(operation_id: str, request: Request,
     guard(request,x_twiggy_request);s=session_for(twiggy_session)
     async with s['lock']:
         ensure_active(s)
+        from backend import cart_edit_journal
         try:
-            result=commerce.cart_operation_status(DB,s['uid'],operation_id)
+            authority=sha256(s['token'].encode()).hexdigest()
+            result=commerce.cart_operation_status(DB,s['uid'],operation_id,bearer_digest=authority)
             if result.get('status')=='UNKNOWN':
-                from backend import cart_edit_journal
-                result=cart_edit_journal.inspect(DB,s['uid'],operation_id)
+                result=cart_edit_journal.inspect(DB,s['uid'],operation_id,bearer_digest=authority)
             return result
-        except (commerce.Rejected, ValueError):raise HTTPException(422,'Invalid operation identity.') from None
+        except (commerce.Rejected,ValueError,cart_edit_journal.Conflict):raise HTTPException(422,'Operation or session unavailable.') from None
 
 
 @router.post('/cart/operations/{operation_id}/reconcile')
@@ -2104,10 +2135,11 @@ async def reconcile_cart_operation(operation_id: str, request: Request,
         ensure_active(s)
         from backend import cart_lifecycle
         try:
-            result=cart_lifecycle.reconcile(DB,s['uid'],operation_id)
+            authority=sha256(s['token'].encode()).hexdigest()
+            result=cart_lifecycle.reconcile(DB,s['uid'],operation_id,bearer_digest=authority)
             if result.get('status')=='UNKNOWN':
                 from backend import cart_edit_journal
-                result=cart_edit_journal.reconcile(DB,s['uid'],operation_id)
+                result=cart_edit_journal.reconcile(DB,s['uid'],operation_id,bearer_digest=authority)
             diagnostics.emit({'event':'cart_operation_recovery','status':result.get('status') if result.get('status') in ('COMMITTED','NOT_COMMITTED','UNKNOWN') else 'UNKNOWN'})
             return result
         except cart_lifecycle.Conflict:raise HTTPException(422,'Invalid operation identity.') from None

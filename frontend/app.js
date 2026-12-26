@@ -2144,6 +2144,8 @@ function providerLabel(provider) {
           if(!result.ok)throw Error('Group evidence is unavailable.');const evidence=await result.json();if(scope!==currentCartScope)return;
           const message=evidence.status==='VERIFIED_AGAINST_CAPTURED_EVIDENCE'?`Captured facts checked for ${evidence.participant_count} participants; food subtotal ${money(evidence.subtotal_paise)}.`:'The captured evidence or operation could not be verified.';
           root.append(node('p',message+' Current state and authenticity have not been established.','fine'));
+          if(evidence.change_summary){const c=evidence.change_summary;
+            root.append(node('p',`Captured change: ${c.participants_changed} participant selections changed; ${c.portions_preserved} portions preserved, ${c.portions_added} added, ${c.portions_removed} removed, including ${c.locked_portions_preserved} protected portions preserved.`, 'fine'));}
         }catch(error){announce(error.message);}finally{button.disabled=false;}};root.append(button);
         const remove=node('button','Remove shared evidence','secondary');remove.type='button';remove.onclick=async()=>{
           if(!window.confirm('Remove this evidence for every participant? This does not change the order. Backup copies may retain the evidence until their retention period expires.'))return;

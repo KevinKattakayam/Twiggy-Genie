@@ -30,7 +30,8 @@ class LocalTraceExportHTTPTest(unittest.TestCase):
             env={'PATH':os.environ.get('PATH',os.defpath),'HOME':directory,'NO_PROXY':'*','PYTHONDONTWRITEBYTECODE':'1',
                  'PYTHONPATH':os.environ.get('PYTHONPATH',''),'TWIGGY_DEV_DB':db,'TWIGGY_MCP_URL':base+'/mcp',
                  'TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'synthetic-only','GROQ_MODEL':'synthetic-only',
-                 'TWIGGY_OTEL_ENABLED':'1','TWIGGY_OTEL_EXPORT_DIRECTORY':str(traces)}
+                 'TWIGGY_OTEL_ENABLED':'1','TWIGGY_OTEL_EXPORT_DIRECTORY':str(traces),
+                 'TWIGGY_OTEL_METRIC_INTERVAL_SECONDS':'1'}
             child=subprocess.Popen([sys.executable,'-c',BOOTSTRAP,str(port)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             try:
                 for _ in range(150):
@@ -50,9 +51,20 @@ class LocalTraceExportHTTPTest(unittest.TestCase):
                     added=client.post('/api/genie/cart',json={'dish_id':'d4'})
                     self.assertEqual(added.status_code,200,added.text)
                     self.assertEqual(added.json()['result']['status'],'OK')
-                files=list(traces.iterdir());self.assertEqual(len(files),1)
-                self.assertEqual(stat.S_IMODE(files[0].stat().st_mode),0o600)
-                raw=files[0].read_text();self.assertNotIn('sensitive-canary',raw)
+                files=list(traces.iterdir());self.assertEqual(len(files),2)
+                for file in files:self.assertEqual(stat.S_IMODE(file.stat().st_mode),0o600)
+                trace_file=next(p for p in files if p.name.startswith('twiggy-traces-'))
+                metric_file=next(p for p in files if p.name.startswith('twiggy-metrics-'))
+                deadline=time.monotonic()+6
+                expected={'twiggy.http.requests','twiggy.http.duration','twiggy.runtime.calls','twiggy.runtime.duration'}
+                while time.monotonic()<deadline:
+                    try:
+                        observed={json.loads(line)['name'] for line in metric_file.read_text().splitlines()}
+                        if expected<=observed:break
+                    except (OSError,ValueError,KeyError):pass
+                    time.sleep(.05)
+                raw=trace_file.read_text();metric_raw=metric_file.read_text()
+                self.assertNotIn('sensitive-canary',raw+metric_raw)
                 self.assertNotIn('synthetic-password-only',raw);self.assertNotIn('/api/',raw)
                 rows=[json.loads(line) for line in raw.splitlines()]
                 self.assertTrue({'twiggy.http.request','twiggy.provider.call','twiggy.mcp.call'}.issubset({r['name'] for r in rows}))
@@ -60,5 +72,11 @@ class LocalTraceExportHTTPTest(unittest.TestCase):
                     self.assertEqual(set(row),{'name','trace_id','span_id','parent_span_id','duration_ms','attributes'})
                     self.assertTrue(set(row['attributes'])<={'twiggy.method','twiggy.category','twiggy.provider','twiggy.tool'})
                 self.assertTrue(any(r['name']=='twiggy.provider.call' and r['parent_span_id'] for r in rows))
+                measures=[json.loads(line) for line in metric_raw.splitlines()]
+                self.assertTrue(expected <= {m['name'] for m in measures})
+                self.assertNotIn('synthetic-password-only',metric_raw);self.assertNotIn('/api/',metric_raw)
+                for measure in measures:
+                    self.assertIn(measure['kind'],('counter','histogram'))
+                    self.assertTrue(set(measure['attributes']) <= {'twiggy.method','twiggy.category','twiggy.status_family','twiggy.kind','twiggy.name','twiggy.outcome'})
             finally:
                 if child.poll() is None:child.terminate();child.wait(timeout=10)

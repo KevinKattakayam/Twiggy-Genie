@@ -224,7 +224,7 @@ def snapshot(user, conf, items, restaurants, require_items=True):
                             'scope':'each dish', 'limit_paise':conf.get('per_item_budget_paise')},
         'eta': {'status':'not_requested' if conf['max_eta_minutes'] is None else ('unknown' if eta is None else 'met'),
                 'scope':'whole order', 'minutes':eta, 'limit_minutes':conf['max_eta_minutes']},
-        'spice': {'status':('unknown' if conf.get('spice_required') else 'not_requested') if conf.get('min_spice_level') is None and conf.get('max_spice_level') is None else 'met',
+        'spice': {'status':'unknown' if conf.get('spice_required') else ('not_requested' if conf.get('min_spice_level') is None and conf.get('max_spice_level') is None else 'met'),
                   'scope':'current order', 'source':'listed catalog value'},
         'availability': {'status':'met' if chosen else 'unknown', 'scope':'current catalog listing',
                          'live_stock':'unknown'},
@@ -352,7 +352,8 @@ def update_cart(db_path, uid, restaurants, dish_id, quantity, operation, replace
             conf['max_spice_level'] = min(conf['max_spice_level'] or 5, max_spice_level) if max_spice_level is not None else conf['max_spice_level']
             if conf['min_spice_level'] is not None and conf['max_spice_level'] is not None and conf['min_spice_level'] > conf['max_spice_level']:
                 raise Rejected('The requested spice range conflicts with the existing order requirement.')
-            conf['spice_required'] = False
+            if min_spice_level is not None:
+                conf['spice_required'] = False
         if request_diet is not None:
             levels = {'eggetarian': 1, 'veg': 2, 'jain': 3}
             if request_diet not in levels:

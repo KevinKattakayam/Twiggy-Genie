@@ -54,11 +54,14 @@ def _fenced(db, uid, operation, workflow, digest, fence):
 
 
 def prepare(path, uid, operation_id, workflow, dish, quantity, operation, version,
-            *, expected_recovery_binding=None, expected_lease=None):
+            *, expected_recovery_binding=None, expected_lease=None, bearer_digest=None):
     cart_lifecycle.identity(operation_id)
     request_hash = _request(workflow, dish, quantity, operation, version)
     with closing(connect(path, mode='rw')) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Conflict('Authorization expired or revoked.')
         if expected_recovery_binding is not None and getattr(db, 'recovery_binding', None) != expected_recovery_binding:
             raise Conflict('Workflow recovery generation changed.')
         if not db.execute('SELECT 1 FROM users WHERE id=?', (uid,)).fetchone():
@@ -91,10 +94,13 @@ def prepare(path, uid, operation_id, workflow, dish, quantity, operation, versio
         return 'PREPARED'
 
 
-def dispatch(path, uid, operation_id):
+def dispatch(path, uid, operation_id, *, bearer_digest=None):
     cart_lifecycle.identity(operation_id)
     with closing(connect(path, mode='rw')) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Conflict('Authorization expired or revoked.')
         row = db.execute('SELECT workflow_id,state,recovery_binding,worker_digest,fence FROM cart_edit_dispatch_v1 '
                          'WHERE user_id=? AND operation_id=?', (uid, operation_id)).fetchone()
         if not row or row[1] not in ('PREPARED', 'DISPATCH_PENDING') or row[2] != _binding(db):

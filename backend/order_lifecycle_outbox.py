@@ -149,7 +149,7 @@ def customer_status(path,uid,order_id,*,bearer_digest=None):
         return status_in_transaction(db,uid,order_id)
 
 
-def run_once(path,worker=None):
+def _run_once(path,worker=None):
     worker=worker or secrets.token_urlsafe(18)
     # Service one cart export and one order event per iteration so sustained
     # order traffic cannot starve the cart evidence queue (or vice versa).
@@ -169,6 +169,21 @@ def run_once(path,worker=None):
         except Exception:result={'event_id':lease['event_id'],'status':'UNKNOWN'}
     if cart_result['status']!='IDLE':result['cart_evidence_status']=cart_result['status']
     return result
+
+
+def run_once(path,worker=None):
+    """Run one bounded iteration with privacy-safe optional instrumentation."""
+    from backend import runtime_observability
+    started=time.monotonic_ns();outcome='unknown'
+    try:
+        with runtime_observability.lifecycle_span('order_outbox'):
+            result=_run_once(path,worker)
+        outcome={'IDLE':'idle','DONE':'success','RETRY':'retry','DEAD':'intervention',
+                 'UNKNOWN':'unknown'}.get(result.get('status'),'unknown')
+        return result
+    finally:
+        try:runtime_observability.observe_lifecycle('order_outbox',outcome,time.monotonic_ns()-started)
+        except Exception:pass
 
 
 def diagnostics(path):

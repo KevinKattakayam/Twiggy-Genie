@@ -57,11 +57,11 @@ def _profile(row):
             'longitude':float(row[7]) if row[7] is not None else None}
 
 
-def _auth(db,uid,digest):
+def _auth(db,uid,digest,*,profile_write=False):
     rows=db.params('''SELECT u.id,u.diet,u.allergens::text,u.city,u.budget,u.address,u.latitude,u.longitude,t.expires_at
        FROM twiggy_app_v1.tokens t JOIN twiggy_app_v1.users u ON u.id=t.user_id
        WHERE t.token_hash=$1 AND t.user_id=$2 AND NOT t.revoked
-       FOR SHARE OF t,u''',(digest,uid))
+       '''+('FOR SHARE OF t FOR UPDATE OF u' if profile_write else 'FOR SHARE OF t,u'),(digest,uid))
     if not rows:raise Rejected('Authorization expired or revoked.')
     # Check expiry after locks are obtained: waiting on a concurrent update
     # must not preserve the caller's earlier clock reading.
@@ -126,6 +126,37 @@ def revoke(raw):
         db.params('UPDATE twiggy_app_v1.tokens SET revoked=TRUE WHERE token_hash=$1',(sha256(raw.encode()).hexdigest(),))
 
 
+def update_profile(uid,digest,profile):
+    """Atomically update account facts and invalidate cart-bound reviews."""
+    dsn,epoch=_settings()
+    with connection(dsn) as db,transaction(db):
+        _guard(db,epoch);_auth(db,uid,digest,profile_write=True)
+        _,_,_,catalog=_catalog(db)
+        row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        if not row:raise Rejected('Cart unavailable.')
+        version=int(row[0][0]);conf=_conf(version+1,row[0][1])
+        user={'id':uid,'diet':profile.diet,'allergens':profile.allergens,'city':profile.city,
+              'budget':profile.budget,'address':profile.address,'latitude':profile.latitude,'longitude':profile.longitude}
+        items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
+        cleared=False
+        try:commerce.snapshot(user,conf,items,catalog,require_items=False)
+        except commerce.Rejected:
+            db.params('DELETE FROM twiggy_app_v1.cart_items WHERE user_id=$1',(uid,));cleared=bool(items)
+        db.params('''UPDATE twiggy_app_v1.users SET diet=$2,allergens=$3::jsonb,city=$4,budget=$5,address=$6,
+                     latitude=$7,longitude=$8,profile_revision=profile_revision+1 WHERE id=$1''',
+                  (uid,profile.diet,_json(profile.allergens),profile.city,profile.budget,profile.address,profile.latitude,profile.longitude))
+        db.params('UPDATE twiggy_app_v1.carts SET version=$2 WHERE user_id=$1',(uid,version+1))
+        return {'status':'OK','cart_cleared':cleared}
+
+
+def customer_scope(uid,digest):
+    """Non-authorizing browser marker scoped to the database and owner."""
+    dsn,epoch=_settings()
+    with connection(dsn) as db,transaction(db):
+        _guard(db,epoch);_auth(db,uid,digest);generation,_,_,_=_catalog(db)
+        return sha256(('twiggy-postgres-cart:'+generation+':'+str(uid)).encode()).hexdigest()
+
+
 def _catalog(db):
     row=db.static('SELECT generation,revision,source,restaurants::text FROM twiggy_app_v1.catalog WHERE singleton=TRUE FOR SHARE')
     if not row:raise Rejected('Catalog unavailable.')
@@ -133,8 +164,25 @@ def _catalog(db):
     return generation,int(revision),source,[{**r,'catalog_source':source} for r in json.loads(raw)]
 
 
-def _conf(version):
-    return {'version':version,'budget_paise':None,'request_allergens':[],'max_eta_minutes':None,'per_item_budget_paise':None,'request_diet':None,'spice_required':False,'min_spice_level':None,'max_spice_level':None}
+def _conf(version,raw='{}'):
+    """Read a closed, validated constraints schema; corrupt rows fail closed."""
+    base={'budget_paise':None,'request_allergens':[],'max_eta_minutes':None,'per_item_budget_paise':None,'request_diet':None,'spice_required':False,'min_spice_level':None,'max_spice_level':None}
+    try:
+        stored=json.loads(raw)
+        if not isinstance(stored,dict) or set(stored)-set(base):raise ValueError()
+        base.update(stored)
+        if (not isinstance(base['request_allergens'],list) or len(base['request_allergens'])>50 or
+            any(not isinstance(x,str) or not x.strip() or len(x)>120 for x in base['request_allergens']) or
+            base['request_diet'] not in (None,'veg','jain','eggetarian') or type(base['spice_required']) is not bool):raise ValueError()
+        for field,maximum in (('budget_paise',1_000_000_000),('per_item_budget_paise',1_000_000_000),('max_eta_minutes',1440)):
+            value=base[field]
+            if value is not None and (type(value) is not int or not 0<=value<=maximum):raise ValueError()
+        for field in ('min_spice_level','max_spice_level'):
+            value=base[field]
+            if value is not None and (type(value) is not int or not 1<=value<=5):raise ValueError()
+        if base['min_spice_level'] is not None and base['max_spice_level'] is not None and base['min_spice_level']>base['max_spice_level']:raise ValueError()
+    except (ValueError,TypeError,json.JSONDecodeError):raise Rejected('Order restrictions are unavailable.') from None
+    return {'version':version,**base}
 
 
 def context(uid,digest):
@@ -142,7 +190,54 @@ def context(uid,digest):
     with connection(dsn) as db,transaction(db):
         _guard(db,epoch); user=_auth(db,uid,digest)
         _,_,source,restaurants=_catalog(db)
-        return user,_conf(0),restaurants,source
+        row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR SHARE',(uid,))
+        if not row:raise Rejected('Cart unavailable.')
+        return user,_conf(int(row[0][0]),row[0][1]),restaurants,source
+
+
+def restrict(uid,digest,expected,request_allergens,request_diet,max_eta_minutes,spice_required,min_spice_level,max_spice_level):
+    """Apply only monotonic current-order safety restrictions for a direct client."""
+    if expected is not None and (type(expected) is not int or expected<0):raise Rejected('Invalid cart revision.')
+    if type(spice_required) is not bool:raise Rejected('Invalid spice restriction.')
+    if (request_allergens is not None and (not isinstance(request_allergens,list) or len(request_allergens)>50 or
+        any(not isinstance(x,str) or not x.strip() or len(x)>120 for x in request_allergens))):raise Rejected('Invalid exclusions.')
+    if request_diet not in (None,'eggetarian','veg','jain'):raise Rejected('Invalid order diet.')
+    if max_eta_minutes is not None and (type(max_eta_minutes) is not int or not 0<=max_eta_minutes<=1440):raise Rejected('Invalid ETA restriction.')
+    for value in (min_spice_level,max_spice_level):
+        if value is not None and (type(value) is not int or not 1<=value<=5):raise Rejected('Invalid spice restriction.')
+    if all(x is None for x in (request_allergens,request_diet,max_eta_minutes,min_spice_level,max_spice_level)) and not spice_required:
+        raise Rejected('Specify an order restriction.')
+    dsn,epoch=_settings()
+    with connection(dsn) as db,transaction(db):
+        _guard(db,epoch);user=_auth(db,uid,digest);_,_,_,catalog=_catalog(db)
+        row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        if not row:raise Rejected('Cart unavailable.')
+        version=int(row[0][0])
+        if expected is not None and version!=expected:raise Rejected('Cart version changed.')
+        conf=_conf(version+1,row[0][1])
+        if request_allergens is not None:
+            conf['request_allergens']=sorted({commerce.normalize_allergen(x) for x in conf['request_allergens']+request_allergens})
+            if len(conf['request_allergens'])>50:raise Rejected('Too many order exclusions.')
+        if request_diet is not None:
+            levels={'eggetarian':1,'veg':2,'jain':3}
+            if conf['request_diet'] and levels[request_diet]<levels[conf['request_diet']]:raise Rejected('Order diet cannot be relaxed without review.')
+            conf['request_diet']=request_diet
+        if max_eta_minutes is not None:
+            conf['max_eta_minutes']=min(max_eta_minutes,conf['max_eta_minutes']) if conf['max_eta_minutes'] is not None else max_eta_minutes
+        if spice_required:conf['spice_required']=True
+        if min_spice_level is not None:conf['min_spice_level']=max(conf['min_spice_level'] or 1,min_spice_level)
+        if max_spice_level is not None:conf['max_spice_level']=min(conf['max_spice_level'] or 5,max_spice_level)
+        # A maximum alone does not resolve an earlier qualitative request for
+        # spiciness; only an explicit minimum can establish that requirement.
+        if min_spice_level is not None:conf['spice_required']=False
+        if conf['min_spice_level'] is not None and conf['max_spice_level'] is not None and conf['min_spice_level']>conf['max_spice_level']:
+            raise Rejected('The spice range conflicts with existing requirements.')
+        items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
+        try:result=commerce.snapshot(user,conf,items,catalog,require_items=False)
+        except commerce.Rejected as error:result=commerce.cart_for_review(user,conf,items,catalog,error)
+        stored={key:value for key,value in conf.items() if key!='version'}
+        db.params('UPDATE twiggy_app_v1.carts SET version=$2,constraints=$3::jsonb WHERE user_id=$1',(uid,version+1,_json(stored)))
+        return result
 
 
 def cart(uid,digest,operation_id=None):
@@ -153,9 +248,11 @@ def cart(uid,digest,operation_id=None):
             if not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id):raise Rejected('Invalid operation identity.')
             row=db.params('SELECT result_version,recovery_epoch FROM twiggy_app_v1.cart_operations WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
             return {'status':'COMMITTED','operation_id':operation_id,'result_cart_version':int(row[0][0])} if row and int(row[0][1])==epoch else {'status':'UNKNOWN'}
-        row=db.params('SELECT version FROM twiggy_app_v1.carts WHERE user_id=$1',(uid,))
+        # Lock the cart row across the item read so READ COMMITTED cannot
+        # combine an old revision with newly committed item rows.
+        row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR SHARE',(uid,))
         if not row:raise Rejected('Cart unavailable.')
-        conf=_conf(int(row[0][0]));items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
+        conf=_conf(int(row[0][0]),row[0][1]);items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
         try:return commerce.snapshot(user,conf,items,catalog,require_items=False)
         except commerce.Rejected as e:return commerce.cart_for_review(user,conf,items,catalog,e)
 
@@ -169,7 +266,7 @@ def add(uid,digest,dish,quantity,operation_id,expected):
     dsn,epoch=_settings()
     with connection(dsn) as db,transaction(db):
         _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
-        row=db.params('SELECT version FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
         if not row:raise Rejected('Cart unavailable.')
         version=int(row[0][0])
         if expected is None:expected=version
@@ -182,7 +279,7 @@ def add(uid,digest,dish,quantity,operation_id,expected):
         if version!=expected:raise Rejected('Cart version changed.')
         items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
         items[dish]=items.get(dish,0)+quantity
-        result=commerce.snapshot(user,_conf(version+1),items,catalog,require_items=False)
+        result=commerce.snapshot(user,_conf(version+1,row[0][1]),items,catalog,require_items=False)
         db.params('INSERT INTO twiggy_app_v1.cart_items(user_id,dish_id,quantity) VALUES($1,$2,$3) ON CONFLICT(user_id,dish_id) DO UPDATE SET quantity=EXCLUDED.quantity',(uid,dish,items[dish]))
         db.params('UPDATE twiggy_app_v1.carts SET version=$2 WHERE user_id=$1',(uid,version+1))
         result['operation']={'id':operation_id,'status':'COMMITTED','result_cart_version':version+1,'replayed':False}
@@ -203,7 +300,7 @@ def edit(uid,digest,dish,quantity,operation,operation_id,expected):
     dsn,epoch=_settings()
     with connection(dsn) as db,transaction(db):
         _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
-        cart_row=db.params('SELECT version FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        cart_row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
         if not cart_row:raise Rejected('Cart unavailable.')
         version=int(cart_row[0][0]);expected=version if expected is None else expected
         request_hash=sha256(_json({'operation':operation,'dish_id':dish,'quantity':quantity,'expected_cart_version':expected}).encode()).hexdigest()
@@ -215,9 +312,14 @@ def edit(uid,digest,dish,quantity,operation,operation_id,expected):
         if version!=expected:raise Rejected('Cart version changed.')
         items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
         if dish not in items:raise Rejected('Dish is not in the cart.')
+        original=items[dish]
         if operation=='remove' or quantity==0:items.pop(dish)
         else:items[dish]=quantity
-        result=commerce.snapshot(user,_conf(version+1),items,catalog,require_items=False)
+        conf=_conf(version+1,cart_row[0][1])
+        try:result=commerce.snapshot(user,conf,items,catalog,require_items=False)
+        except commerce.Rejected as error:
+            if items.get(dish,0)>=original:raise
+            result=commerce.cart_for_review(user,conf,items,catalog,error)
         if dish not in items:db.params('DELETE FROM twiggy_app_v1.cart_items WHERE user_id=$1 AND dish_id=$2',(uid,dish))
         else:db.params('UPDATE twiggy_app_v1.cart_items SET quantity=$3 WHERE user_id=$1 AND dish_id=$2',(uid,dish,quantity))
         db.params('UPDATE twiggy_app_v1.carts SET version=$2 WHERE user_id=$1',(uid,version+1))
@@ -231,10 +333,10 @@ def preview(uid,digest):
     dsn,epoch=_settings()
     with connection(dsn) as db,transaction(db):
         _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
-        row=db.params('SELECT version FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
         if not row:raise Rejected('Cart unavailable.')
         version=int(row[0][0]);items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
-        snapshot=commerce.snapshot(user,_conf(version),items,catalog)
+        snapshot=commerce.snapshot(user,_conf(version,row[0][1]),items,catalog)
         token=secrets.token_urlsafe(32);now=time.time();expiry=now+commerce.PREVIEW_TTL_SECONDS
         db.params('INSERT INTO twiggy_app_v1.confirmations VALUES($1,$2,$3::jsonb,$4,FALSE,$5,$6,$7,$8)',
                   (sha256(token.encode()).hexdigest(),uid,_json(snapshot),expiry,version,generation,revision,epoch))
@@ -249,7 +351,7 @@ def place(uid,digest,confirmation,acknowledgement):
     token_hash=sha256(confirmation.encode()).hexdigest();dsn,epoch=_settings()
     with connection(dsn) as db,transaction(db):
         _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
-        cart_row=db.params('SELECT version FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        cart_row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
         row=db.params('SELECT snapshot::text,expires_at,consumed,cart_version,catalog_generation,catalog_revision,recovery_epoch FROM twiggy_app_v1.confirmations WHERE token_hash=$1 AND user_id=$2 FOR UPDATE',(token_hash,uid))
         if not row or not cart_row:raise Rejected('Confirmation is invalid.')
         saved,expiry,consumed,version,saved_generation,saved_revision,saved_epoch=row[0]
@@ -262,7 +364,7 @@ def place(uid,digest,confirmation,acknowledgement):
         if now>=float(expiry) or int(cart_row[0][0])!=int(version) or (generation,revision)!=(saved_generation,int(saved_revision)):
             raise Rejected('Preview is stale or expired; review again.')
         items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
-        live=commerce.snapshot(user,_conf(int(version)),items,catalog)
+        live=commerce.snapshot(user,_conf(int(version),cart_row[0][1]),items,catalog)
         if live!=json.loads(saved):raise Rejected('Preview is stale; review again.')
         if live['total_paise']>commerce.HIGH_VALUE_PAISE and (type(acknowledgement) is not int or acknowledgement!=live['total_paise']):
             raise Rejected('High-value order requires acknowledgement of the exact total in paise.')
@@ -271,7 +373,7 @@ def place(uid,digest,confirmation,acknowledgement):
         db.params('INSERT INTO twiggy_app_v1.order_events(event_id,order_id,sequence,kind,created_at) VALUES($1,$2,1,\'PLACED\',$3)',(secrets.token_hex(16),order,now))
         db.params('UPDATE twiggy_app_v1.confirmations SET consumed=TRUE WHERE token_hash=$1 AND user_id=$2',(token_hash,uid))
         db.params('DELETE FROM twiggy_app_v1.cart_items WHERE user_id=$1',(uid,))
-        db.params('UPDATE twiggy_app_v1.carts SET version=version+1 WHERE user_id=$1',(uid,))
+        db.params("UPDATE twiggy_app_v1.carts SET version=version+1,constraints='{}'::jsonb WHERE user_id=$1",(uid,))
         return {'order_id':order,'retry':False,'state':'PLACED','snapshot':live,'simulated':True}
 
 

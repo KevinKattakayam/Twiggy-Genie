@@ -48,7 +48,8 @@ class PostgreSQLApplicationTest(unittest.TestCase):
 
     def start(self):
         env={**os.environ,'TWIGGY_STORAGE_BACKEND':'postgresql','TWIGGY_POSTGRES_DSN':os.environ['TWIGGY_TEST_POSTGRES_DSN'],
-             'TWIGGY_POSTGRES_RECOVERY_EPOCH':'1','TWIGGY_DEV_DB':self.db,'TWIGGY_PROVIDER':'demo','UVICORN_WS':'none'}
+             'TWIGGY_POSTGRES_RECOVERY_EPOCH':'1','TWIGGY_DEV_DB':self.db,'TWIGGY_PROVIDER':'demo','UVICORN_WS':'none',
+             'TWIGGY_MCP_URL':self.url+'/mcp'}
         env.pop('TWIGGY_RECOVERY_REFERENCE',None)
         self.proc=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(self.port),'--no-access-log'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(120):
@@ -71,7 +72,7 @@ class PostgreSQLApplicationTest(unittest.TestCase):
         a=httpx.post(self.url+'/api/eval/token',json=profile).json()['token']
         b=httpx.post(self.url+'/api/eval/token',json=profile).json()['token']
         self.assertEqual(httpx.get(self.url+'/api/profile',headers={'Authorization':'Bearer '+a}).status_code,200)
-        self.assertEqual(httpx.get(self.url+'/api/genie/state').status_code,503)
+        self.assertEqual(httpx.get(self.url+'/api/genie/state').status_code,401)
         op=uuid4().hex
         async def journey(token,add=False,plain=False):
             async with httpx.AsyncClient(headers={'Authorization':'Bearer '+token}) as client:
@@ -114,6 +115,129 @@ class PostgreSQLApplicationTest(unittest.TestCase):
             self.assertEqual(client.post('/api/genie/login',json={'username':username,'password':password}).status_code,200)
             self.assertIn('twiggy_session',client.cookies)
             self.assertEqual(client.post('/api/genie/logout',json={}).status_code,200)
+
+    def test_account_profile_and_current_order_restrictions(self):
+        """Actual HTTP profile writes and direct-MCP restriction enforcement."""
+        username='p'+uuid4().hex[:20];credentials={'username':username,'password':'synthetic-password-12345'}
+        profile={'diet':'veg','allergens':[],'city':'Pune','budget':1000,'address':'Synthetic'}
+        with httpx.Client(base_url=self.url,headers={'X-Twiggy-Request':'1'}) as client:
+            self.assertEqual(client.post('/api/genie/signup',json={**credentials,'profile':profile}).status_code,202)
+            self.assertEqual(client.post('/api/genie/login',json=credentials).status_code,200)
+            changed={**profile,'diet':'jain','allergens':['peanut'],'budget':500,'latitude':18.52,'longitude':73.856}
+            result=client.post('/api/genie/profile',json=changed)
+            self.assertEqual(result.status_code,200,result.text)
+            state=client.get('/api/genie/state');self.assertEqual(state.status_code,200,state.text)
+            self.assertEqual(state.json()['profile']['diet'],'jain')
+            self.assertEqual(state.json()['profile']['allergens'],['peanut'])
+            self.assertEqual(state.json()['cart']['cart_version'],1)
+            self.stop();self.start()
+            self.assertEqual(client.post('/api/genie/login',json=credentials).status_code,200)
+            self.assertEqual(client.get('/api/genie/state').json()['profile']['budget'],500)
+        token=httpx.post(self.url+'/api/eval/token',json={'diet':'veg','allergens':['peanut'],'city':'Pune','budget':1000}).json()['token']
+        async def restrictions():
+            async with httpx.AsyncClient(headers={'Authorization':'Bearer '+token}) as client:
+                async with streamable_http_client(self.url+'/mcp',http_client=client) as (reader,writer,_):
+                    async with ClientSession(reader,writer) as session:
+                        await session.initialize()
+                        async def call(name,args):
+                            response=await session.call_tool(name,args);self.assertFalse(response.isError);return response.structuredContent
+                        result=await call('add_to_cart',{'dish_id':'','operation':'restrict','expected_cart_version':0,
+                                                        'request_allergens':['soy'],'max_spice_level':2})
+                        self.assertEqual(result['status'],'OK')
+                        current=(await call('view_cart',{}))['data'];self.assertEqual(current['cart_version'],1)
+                        self.assertEqual(current['constraints']['max_spice_level'],2)
+                        self.assertIsNone(current['constraints']['min_spice_level'])
+                        self.assertFalse(current['constraints']['spice_required'])
+                        self.assertIn('soy',current['constraints']['request_allergens'])
+                        self.assertEqual((await call('add_to_cart',{'dish_id':'d4'}))['status'],'REJECTED')
+                        self.assertEqual((await call('add_to_cart',{'dish_id':'','operation':'restrict','min_spice_level':4}))['status'],'REJECTED')
+                        self.assertEqual((await call('add_to_cart',{'dish_id':'','operation':'restrict','expected_cart_version':0,'request_allergens':['milk']}))['status'],'REJECTED')
+        asyncio.run(restrictions())
+        self.stop();self.start()
+        async def after_restart():
+            async with httpx.AsyncClient(headers={'Authorization':'Bearer '+token}) as client:
+                async with streamable_http_client(self.url+'/mcp',http_client=client) as (reader,writer,_):
+                    async with ClientSession(reader,writer) as session:
+                        await session.initialize();result=await session.call_tool('view_cart',{})
+                        return result.structuredContent['data']
+        persisted=asyncio.run(after_restart())
+        self.assertEqual(persisted['constraints']['max_spice_level'],2)
+        self.assertIn('soy',persisted['constraints']['request_allergens'])
+
+    def test_maximum_does_not_resolve_existing_qualitative_spice(self):
+        token=httpx.post(self.url+'/api/eval/token',json={'diet':'veg','allergens':[],'city':'Pune','budget':1000}).json()['token']
+        async def journey():
+            async with httpx.AsyncClient(headers={'Authorization':'Bearer '+token}) as client:
+                async with streamable_http_client(self.url+'/mcp',http_client=client) as (reader,writer,_):
+                    async with ClientSession(reader,writer) as session:
+                        await session.initialize()
+                        async def call(name,args):
+                            result=await session.call_tool(name,args);self.assertFalse(result.isError)
+                            return result.structuredContent
+                        qualitative=await call('add_to_cart',{'dish_id':'','operation':'restrict','expected_cart_version':0,'spice_required':True})
+                        self.assertTrue(qualitative['data']['constraints']['spice_required'])
+                        maximum=await call('add_to_cart',{'dish_id':'','operation':'restrict','expected_cart_version':1,'max_spice_level':3})
+                        self.assertEqual(maximum['status'],'OK')
+                        constraints=maximum['data']['constraints']
+                        self.assertTrue(constraints['spice_required'])
+                        self.assertIsNone(constraints['min_spice_level'])
+                        self.assertEqual(constraints['max_spice_level'],3)
+                        self.assertEqual((await call('search_restaurants',{}))['data']['restaurants'],[])
+                        self.assertEqual((await call('add_to_cart',{'dish_id':'d4'}))['status'],'REJECTED')
+                        minimum=await call('add_to_cart',{'dish_id':'','operation':'restrict','expected_cart_version':2,'min_spice_level':2})
+                        self.assertEqual(minimum['status'],'OK')
+                        self.assertFalse(minimum['data']['constraints']['spice_required'])
+                        self.assertEqual(minimum['data']['constraints']['min_spice_level'],2)
+                        self.assertEqual(minimum['data']['constraints']['max_spice_level'],3)
+        asyncio.run(journey())
+
+    def test_profile_revision_invalidates_preview_and_revocation_blocks_update(self):
+        from backend import accounts,postgres_app_storage as storage
+        from unittest.mock import patch
+        token=httpx.post(self.url+'/api/eval/token',json={'diet':'veg','allergens':[],'city':'Pune','budget':1000}).json()['token']
+        uid=httpx.get(self.url+'/api/profile',headers={'Authorization':'Bearer '+token}).json()['id']
+        digest=sha256(token.encode()).hexdigest();dsn=os.environ['TWIGGY_TEST_POSTGRES_DSN']
+        profile=accounts.Profile(diet='veg',allergens=['milk'],city='Pune',budget=900,address='Synthetic')
+        with patch.dict(os.environ,{'TWIGGY_POSTGRES_DSN':dsn,'TWIGGY_POSTGRES_RECOVERY_EPOCH':'1'}):
+            storage.add(uid,digest,'d4',1,uuid4().hex,0)
+            confirmation=storage.preview(uid,digest)['confirmation_id']
+            result=storage.update_profile(uid,digest,profile)
+            self.assertFalse(result['cart_cleared'])
+            with self.assertRaises(storage.Rejected):storage.place(uid,digest,confirmation,None)
+            self.assertEqual(storage.cart(uid,digest)['cart_version'],2)
+            storage.revoke(token)
+            with self.assertRaises(storage.Rejected):storage.update_profile(uid,digest,profile)
+
+    def test_placement_resets_temporary_restrictions_not_account_policy(self):
+        profile={'diet':'veg','allergens':['peanut'],'city':'Pune','budget':1000}
+        token=httpx.post(self.url+'/api/eval/token',json=profile).json()['token']
+        async def journey():
+            async with httpx.AsyncClient(headers={'Authorization':'Bearer '+token}) as client:
+                async with streamable_http_client(self.url+'/mcp',http_client=client) as (reader,writer,_):
+                    async with ClientSession(reader,writer) as session:
+                        await session.initialize()
+                        async def call(name,args):
+                            result=await session.call_tool(name,args);self.assertFalse(result.isError)
+                            return result.structuredContent
+                        restricted=await call('add_to_cart',{'dish_id':'','operation':'restrict',
+                            'expected_cart_version':0,'request_allergens':['soy']})
+                        self.assertEqual(restricted['status'],'OK')
+                        self.assertIn('soy',restricted['data']['constraints']['request_allergens'])
+                        added=await call('add_to_cart',{'dish_id':'d4','operation_id':uuid4().hex,'expected_cart_version':1})
+                        self.assertEqual(added['status'],'OK')
+                        preview=(await call('preview_order',{}))['data']['confirmation_id']
+                        placed=await call('place_order',{'confirmation_id':preview})
+                        self.assertEqual(placed['status'],'OK')
+                        repeated=await call('place_order',{'confirmation_id':preview})
+                        self.assertEqual(repeated['data']['order_id'],placed['data']['order_id'])
+                        self.assertTrue(repeated['data']['retry'])
+                        current=(await call('view_cart',{}))['data']
+                        self.assertEqual(current['items'],[])
+                        self.assertEqual(current['constraints']['request_allergens'],[])
+                        self.assertEqual(current['cart_version'],3)
+        asyncio.run(journey())
+        saved=httpx.get(self.url+'/api/profile',headers={'Authorization':'Bearer '+token})
+        self.assertEqual(saved.status_code,200);self.assertEqual(saved.json()['allergens'],['peanut'])
 
     def test_direct_mcp_checkout_edit_and_recovery(self):
         profile={'diet':'veg','allergens':['peanut'],'city':'Pune','budget':10000}

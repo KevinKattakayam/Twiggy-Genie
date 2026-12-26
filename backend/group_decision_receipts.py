@@ -24,6 +24,46 @@ def _canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'
 def _digest(value):return sha256(_canonical(value).encode()).hexdigest()
 
 
+def _change_summary(participants):
+    """Aggregate captured before/after portions without exposing policies."""
+    changed=preserved=added=removed=protected=0
+    for member in participants:
+        before={item['dish_id']:item['quantity'] for item in member['before']}
+        if len(before)!=len(member['before']):raise ValueError('Duplicate captured selection')
+        after={dish:slot['quantity'] for slot,dish in zip(member['slots'],member['assignment'])}
+        if len(after)!=len(member['assignment']):raise ValueError('Duplicate captured assignment')
+        changed+=int(before!=after)
+        for dish in set(before)|set(after):
+            old=before.get(dish,0);new=after.get(dish,0)
+            preserved+=min(old,new);added+=max(0,new-old);removed+=max(0,old-new)
+        protected+=sum(lock['quantity'] for lock in member['locked'] if after.get(lock['dish_id'])==lock['quantity'])
+    return {'participants_changed':changed,'portions_preserved':preserved,
+            'portions_added':added,'portions_removed':removed,'locked_portions_preserved':protected}
+
+
+def _verify_change_summary(participants,summary):
+    """Independently recompute captured change totals from per-member facts."""
+    names={'participants_changed','portions_preserved','portions_added','portions_removed','locked_portions_preserved'}
+    if not isinstance(summary,dict) or set(summary)!=names or any(type(summary[k]) is not int or summary[k]<0 for k in names):return False
+    actual=dict.fromkeys(names,0)
+    for member in participants:
+        before=Counter();after=Counter()
+        for item in member['before']:
+            if not isinstance(item['dish_id'],str) or type(item['quantity']) is not int or item['quantity']<1 or item['dish_id'] in before:return False
+            before[item['dish_id']]=item['quantity']
+        if len(member['slots'])!=len(member['assignment']):return False
+        for slot,dish in zip(member['slots'],member['assignment']):
+            if not isinstance(dish,str) or dish in after or type(slot['quantity']) is not int or slot['quantity']<1:return False
+            after[dish]=slot['quantity']
+        actual['participants_changed']+=int(before!=after)
+        actual['portions_preserved']+=sum((before&after).values())
+        actual['portions_added']+=sum((after-before).values())
+        actual['portions_removed']+=sum((before-after).values())
+        for lock in member['locked']:
+            if after.get(lock['dish_id'])==lock['quantity']:actual['locked_portions_preserved']+=lock['quantity']
+    return actual==summary
+
+
 def capture(db,uid,group_id,revision,slots,assignment,*,event,operation_ref,approvals=None):
     """Construct bounded private evidence while the caller holds its write lock."""
     from backend.recovery_admission import require_admitted
@@ -75,6 +115,7 @@ def capture(db,uid,group_id,revision,slots,assignment,*,event,operation_ref,appr
              'approval_references':approvals or [],'solver_status':'NOT_CAPTURED',
              'authorization':'NOT_GRANTED','authenticity':'NOT_ESTABLISHED',
              'evidence_scope':'CAPTURED_SELECTED_FACTS_ONLY','created_at':time.time()}
+    if event=='PROPOSAL_APPLIED':payload['change_summary']=_change_summary(participants)
     if _verify(payload)!='VERIFIED':raise groups.GroupConflict('Group evidence failed independent verification.')
     return payload
 
@@ -85,6 +126,8 @@ def _verify(payload):
         if payload['version']!=1 or payload['event'] not in ('PROPOSAL_APPLIED','ORDER_PLACED','CHECKOUT_PREPARED'):
             return 'UNSUPPORTED'
         members=payload['participants'];catalog=payload['catalog']
+        if 'change_summary' in payload and (payload['event']!='PROPOSAL_APPLIED' or not _verify_change_summary(members,payload['change_summary'])):
+            return 'INVALID'
         multiple=payload.get('allow_multiple_restaurants',False)
         if type(multiple) is not bool:return 'INVALID'
         if not isinstance(members,list) or not 1<=len(members)<=20:return 'INVALID'
@@ -245,7 +288,8 @@ def inspect(path,uid,bearer,group_id,receipt_id):
                 'subtotal_paise':payload['subtotal_paise'],'participant_count':len(payload['participants']),
                 'catalog_revision':payload['bindings']['catalog_revision'],
                 'historical_scope':'SELECTED_FACTS_ONLY','current_state':'NOT_CHECKED',
-                'authenticity':'NOT_ESTABLISHED','authorization':'NOT_GRANTED'}
+                'authenticity':'NOT_ESTABLISHED','authorization':'NOT_GRANTED',
+                **({'change_summary':payload['change_summary']} if linked and 'change_summary' in payload else {})}
 
 
 def _retire(db, row, reason, requested_by, now):

@@ -272,6 +272,13 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
     """Edit your cart, fence prior versioned edits, or apply an owned reviewed proposal."""
     if postgres_enabled():
         from backend import postgres_app_storage
+        if operation=='restrict':
+            if (dish_id or quantity!=1 or workflow_id is not None or operation_id is not None or proposal_id is not None
+                or replace_dish_id is not None or budget_paise is not None or reset_constraints
+                or per_item_budget_paise is not None or clear_per_item_budget or clear_spice):
+                return Result(status='NOT_IMPLEMENTED',message='This combined restriction is unavailable on the selected storage backend.')
+            return result_call(postgres_app_storage.restrict,user_for(ctx)['id'],authority_for(ctx),expected_cart_version,
+                               request_allergens,request_diet,max_eta_minutes,spice_required,min_spice_level,max_spice_level)
         if (operation not in ('add','set','remove') or workflow_id is not None or proposal_id is not None or replace_dish_id is not None
             or budget_paise is not None or request_allergens is not None or max_eta_minutes is not None
             or reset_constraints or per_item_budget_paise is not None or clear_per_item_budget or request_diet is not None
@@ -405,7 +412,7 @@ class PrivateAPIResponses:
 
     async def __call__(self, scope, receive, send):
         if (postgres_enabled() and scope['type']=='http' and scope['path'].startswith('/api/genie/')
-                and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout')):
+                and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout','/api/genie/profile','/api/genie/state')):
             return await JSONResponse({'detail':'This customer capability is not yet available for PostgreSQL.'},status_code=503)(scope,receive,send)
         if scope['type'] != 'http' or not scope['path'].startswith(('/api/', '/mcp')):
             await self.app(scope, receive, send)
@@ -463,7 +470,7 @@ def ready():
             dsn,epoch=postgres_app_storage._settings()
             with postgres_app_storage.connection(dsn) as db,postgres_app_storage.transaction(db):
                 postgres_app_storage._guard(db,epoch);postgres_app_storage._catalog(db)
-            return {'status':'ready','storage':'postgresql','capabilities':['accounts','authentication','discovery','menu','identified_cart_addition','identified_cart_edit','simulated_preview','simulated_order','simulated_cancellation']}
+            return {'status':'ready','storage':'postgresql','capabilities':['accounts','authentication','profile_edit','order_restrictions','discovery','menu','identified_cart_addition','identified_cart_edit','simulated_preview','simulated_order','simulated_cancellation']}
         except Exception:return JSONResponse({'status':'unavailable'},status_code=503)
     try:
         with closing(connect(DB, mode='ro', timeout=1)) as db:

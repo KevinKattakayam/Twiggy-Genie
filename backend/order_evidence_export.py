@@ -143,7 +143,32 @@ def export_claimed(path, event, worker, fence, *, now=None):
         if not policy:
             return {'status':'DISABLED'}
         payload, digest = _expected(db,event,policy)
-    _write(policy,event,payload)
+    reference=os.environ.get('TWIGGY_RECOVERY_REFERENCE')
+    from backend import evidence_auth_v14
+    # Hold recovery authority while checking directory separation and writing
+    # the base evidence. No evidence bytes are published on an overlap.
+    with evidence_auth_v14.publication_guard(reference,policy):
+        _write(policy,event,payload)
+    # When an operator has enabled evidence authentication, publish and anchor
+    # a signature before this worker may acknowledge the committed event. This
+    # is a separate durable write; it does not make primary and destination atomic.
+    key_directory=os.environ.get('TWIGGY_EVIDENCE_KEY_DIRECTORY')
+    if reference:
+        from backend import evidence_auth_v14,restore_lab
+        with restore_lab._lock(reference,True) as ref:
+            record=restore_lab._read(ref);auth=record.get('cart_evidence_auth_v1')
+            if auth is not None:
+                binding=json.loads(policy[5])
+                if (not isinstance(binding,dict) or record['state']!='READY' or
+                    (record['deployment'],record['database'],record['epoch'])!=
+                    (binding.get('deployment'),binding.get('database'),binding.get('epoch'))):
+                    raise EvidenceError('Order evidence recovery authority changed.')
+                evidence_auth_v14.sign_order_locked(record,auth,policy,event,digest,json.loads(payload))
+                restore_lab._write(ref,record)
+            elif key_directory:
+                raise EvidenceError('Evidence authentication policy unavailable.')
+    elif key_directory:
+        raise EvidenceError('Evidence authentication reference unavailable.')
     # Use current time for the second fence check, unless tests explicitly
     # supplied a logical clock. File publication never authorizes commerce.
     checked = time.time() if logical_now is None else logical_now
@@ -174,3 +199,15 @@ def verify_for_ack(db,event):
             raise EvidenceError('Destination evidence differs from the committed event.')
     finally:
         os.close(fd)
+    reference=os.environ.get('TWIGGY_RECOVERY_REFERENCE')
+    key_directory=os.environ.get('TWIGGY_EVIDENCE_KEY_DIRECTORY')
+    if reference:
+        from backend import evidence_auth_v14,restore_lab
+        with restore_lab._lock(reference,False) as ref:
+            record=restore_lab._read(ref);auth=record.get('cart_evidence_auth_v1')
+            if auth is not None:
+                evidence_auth_v14.verify_order_locked(record,policy,event,digest,json.loads(payload),key_directory,required=True)
+            elif key_directory:
+                raise EvidenceError('Evidence authentication policy unavailable.')
+    elif key_directory:
+        raise EvidenceError('Evidence authentication reference unavailable.')

@@ -22,6 +22,10 @@ _durations=defaultdict(int)
 _logger=logging.getLogger('twiggy.runtime')
 _otel_lock=threading.Lock()
 _otel_instruments=None
+_otel_http_instruments=None
+_otel_lifecycle_instruments=None
+_lifecycle_names=frozenset(('order_outbox','cart_reconciliation'))
+_lifecycle_outcomes=frozenset(('idle','success','retry','intervention','unknown','committed','not_committed'))
 
 
 @contextmanager
@@ -61,6 +65,11 @@ def http_span(method,category):
                                        'twiggy.category':category if category in categories else 'other'})
 
 
+def lifecycle_span(name):
+    name=name if isinstance(name,str) and name in _lifecycle_names else 'other'
+    return _span('twiggy.lifecycle.run',{'twiggy.lifecycle':name})
+
+
 def _otel_observe(kind,name,outcome,duration_ms):
     """Emit only bounded attributes to an operator-configured OTel provider.
 
@@ -83,6 +92,52 @@ def _otel_observe(kind,name,outcome,duration_ms):
     span=trace.get_current_span()
     if span.is_recording():
         span.add_event('twiggy.runtime.call',{**attrs,'twiggy.duration_ms':duration_ms})
+
+
+def observe_http(method,category,family,outcome,duration_ms):
+    """Record only bounded HTTP aggregates through a configured OTel provider."""
+    global _otel_http_instruments
+    if os.environ.get('TWIGGY_OTEL_ENABLED')!='1':return
+    methods={'GET','POST','PUT','PATCH','DELETE','OPTIONS','HEAD','OTHER'}
+    categories={'mcp','health','evaluation_token','group','chat','genie','api','other'}
+    families={'1xx','2xx','3xx','4xx','5xx','unknown'}
+    outcomes={'completed','interrupted'}
+    attrs={'twiggy.method':method if isinstance(method,str) and method in methods else 'OTHER',
+           'twiggy.category':category if isinstance(category,str) and category in categories else 'other',
+           'twiggy.status_family':family if isinstance(family,str) and family in families else 'unknown',
+           'twiggy.outcome':outcome if isinstance(outcome,str) and outcome in outcomes else 'interrupted'}
+    try:
+        from opentelemetry import metrics
+        if _otel_http_instruments is None:
+            with _otel_lock:
+                if _otel_http_instruments is None:
+                    meter=metrics.get_meter('twiggy.http')
+                    _otel_http_instruments=(meter.create_counter('twiggy.http.requests',unit='{request}'),
+                                            meter.create_histogram('twiggy.http.duration',unit='ms'))
+        _otel_http_instruments[0].add(1,attrs)
+        _otel_http_instruments[1].record(max(0,int(duration_ms)),attrs)
+    except Exception:
+        pass
+
+
+def observe_lifecycle(name,outcome,duration_ns):
+    """Bounded background lifecycle measurements; no operation IDs or payloads."""
+    global _otel_lifecycle_instruments
+    if os.environ.get('TWIGGY_OTEL_ENABLED')!='1':return
+    name=name if isinstance(name,str) and name in _lifecycle_names else 'other'
+    outcome=outcome if isinstance(outcome,str) and outcome in _lifecycle_outcomes else 'unknown'
+    attrs={'twiggy.lifecycle':name,'twiggy.outcome':outcome}
+    try:
+        from opentelemetry import metrics
+        if _otel_lifecycle_instruments is None:
+            with _otel_lock:
+                if _otel_lifecycle_instruments is None:
+                    meter=metrics.get_meter('twiggy.lifecycle')
+                    _otel_lifecycle_instruments=(meter.create_counter('twiggy.lifecycle.runs',unit='{run}'),
+                                                 meter.create_histogram('twiggy.lifecycle.duration',unit='ms'))
+        _otel_lifecycle_instruments[0].add(1,attrs)
+        _otel_lifecycle_instruments[1].record(max(0,duration_ns//1_000_000),attrs)
+    except Exception:pass
 
 
 def observe(kind,name,outcome,duration_ns):

@@ -194,9 +194,14 @@ def export(path,uid,operation_id):
         if sha256(row[0].encode()).hexdigest()!=row[1] or policy[5]!=_canonical(_binding(db)):raise destination.EvidenceError('Evidence or recovery binding changed.')
         identifier=sha256(('cart-evidence-v1:'+str(uid)+':'+operation_id).encode()).hexdigest()[:32]
         payload=destination._json({'body':body,'sha256':row[1],'authenticity':'UNSIGNED'})+b'\n'
-    destination._write(policy,identifier,payload)
     reference=os.environ.get('TWIGGY_RECOVERY_REFERENCE')
     if not reference:raise destination.EvidenceError('Recovery reference unavailable; export outcome is unknown.')
+    # Prevent publication into a directory that contains signing keys, and
+    # hold the reference lock while publishing so authentication cannot be
+    # enabled concurrently between isolation validation and this write.
+    from backend import evidence_auth_v14
+    with evidence_auth_v14.publication_guard(reference,policy):
+        destination._write(policy,identifier,payload)
     with restore_lab._lock(reference,True) as ref:
         record=restore_lab._read(ref);binding=body['before']['binding']
         if (record['state']!='READY' or (record['deployment'],record['database'],record['epoch'])!=
@@ -230,11 +235,17 @@ def export(path,uid,operation_id):
         if str(row[2]) in entries and entries[str(row[2])]!=entry:
             raise destination.EvidenceError('Recovery coverage sequence conflicts.')
         entries[str(row[2])]=entry
+        auth=record.get('cart_evidence_auth_v1')
+        if auth is not None:
+            from backend import evidence_auth_v14
+            evidence_auth_v14.sign_locked(record,auth,policy,body,row[2],identifier,row[1])
+        elif os.environ.get('TWIGGY_EVIDENCE_KEY_DIRECTORY'):
+            raise destination.EvidenceError('Evidence authentication policy unavailable.')
         restore_lab._write(ref,record)
     return {'status':'EXPORTED','evidence_id':identifier}
 
 
-def inspect_coverage(reference,directory):
+def inspect_coverage(reference,directory,*,key_directory=None,require_authenticated=False):
     """Inspect bounded exported cart evidence without access to the primary.
 
     An unsigned, owner-controlled reference can describe only observed exports.
@@ -247,11 +258,18 @@ def inspect_coverage(reference,directory):
         anchors=record.get('cart_evidence_v1',{})
         if not isinstance(streams,dict) or len(streams)>16 or not isinstance(anchors,dict) or len(anchors)>1000:
             raise restore_lab.RecoveryBlocked('Recovery coverage is malformed')
+        auth=record.get('cart_evidence_auth_v1')
+        if require_authenticated and auth is None:
+            raise restore_lab.RecoveryBlocked('Authenticated evidence is unavailable')
+        if auth is not None:
+            from backend import evidence_auth_v14
+            try:evidence_auth_v14._validate_policy(auth)
+            except destination.EvidenceError:raise restore_lab.RecoveryBlocked('Evidence authentication policy is invalid') from None
         if not streams:
             return {'status':'NO_INDEXED_EXPORTS','streams':0,'unindexed_anchors':len(anchors),
                     'missing_sequences':0,'unavailable_evidence':0,'tail':'UNKNOWN',
-                    'scope':'EXPORTED_IDENTIFIED_CART_ONLY','authenticity':'UNSIGNED'}
-        verified_ids=set();missing=0;unavailable=0;observed=0
+                    'scope':'EXPORTED_IDENTIFIED_CART_ONLY','authenticity':'ED25519_ENABLED_NO_EXPORTS' if auth else 'UNSIGNED'}
+        verified_ids=set();missing=0;unavailable=0;observed=0;authenticated=0;unsigned=0;auth_invalid=0
         for stream_id,stream in streams.items():
             if not isinstance(stream_id,str) or not re.fullmatch('[0-9a-f]{32}',stream_id) or not isinstance(stream,dict):
                 raise restore_lab.RecoveryBlocked('Recovery coverage is malformed')
@@ -284,18 +302,30 @@ def inspect_coverage(reference,directory):
                         body=envelope['body'];_verify_body(body)
                         actual=sha256(('cart-evidence-v1:'+str(body['user_id'])+':'+body['operation_id']).encode()).hexdigest()[:32]
                         if (actual!=identifier or body['before']['binding']!=binding or body['before']['backup_sha256']!=backup):raise ValueError()
+                        if auth is not None or require_authenticated:
+                            from backend import evidence_auth_v14
+                            try:
+                                destination_policy=(stream_id,directory,None,device,inode,_canonical(binding))
+                                outcome=evidence_auth_v14.verify_locked(record,destination_policy,identifier,digest,seq,body,
+                                    key_directory or os.environ.get('TWIGGY_EVIDENCE_KEY_DIRECTORY'),required=require_authenticated)
+                                if outcome=='ED25519_VERIFIED':authenticated+=1
+                                else:unsigned+=1
+                            except (OSError,ValueError,TypeError,KeyError,destination.EvidenceError):auth_invalid+=1
                     except (OSError,ValueError,TypeError,KeyError,destination.EvidenceError):
                         unavailable+=1
             finally:os.close(fd)
             if sequences:missing+=max(sequences)-len(sequences)
         unindexed=len(set(anchors)-verified_ids)
-        return {'status':'GAPS_DETECTED' if missing or unavailable or unindexed else 'OBSERVED_EXPORTS_VERIFIED',
+        return {'status':'GAPS_DETECTED' if missing or unavailable or unindexed or auth_invalid else 'OBSERVED_EXPORTS_VERIFIED',
                 'streams':len(streams),'observed_exports':observed,'missing_sequences':missing,
                 'unavailable_evidence':unavailable,'unindexed_anchors':unindexed,'tail':'UNKNOWN',
-                'scope':'EXPORTED_IDENTIFIED_CART_ONLY','authenticity':'UNSIGNED'}
+                'scope':'EXPORTED_IDENTIFIED_CART_ONLY',
+                'authenticity':('UNSIGNED' if auth is None else 'AUTHENTICATION_INCOMPLETE' if auth_invalid or unavailable or unindexed
+                                else 'MIXED' if unsigned and authenticated else 'UNSIGNED_LEGACY' if unsigned else 'ED25519_VERIFIED'),
+                **({'authenticated_exports':authenticated,'unsigned_legacy_exports':unsigned,'invalid_authentication':auth_invalid} if auth is not None else {})}
 
 
-def reconstruct_fenced(database,reference,evidence_path,backup_path):
+def reconstruct_fenced(database,reference,evidence_path,backup_path,*,key_directory=None,require_authenticated=False,allow_unsigned_legacy=False):
     """Apply one evidenced cart transition only to a fenced restored database.
 
     The external reference must contain the previously anchored digest. This
@@ -325,6 +355,36 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path):
             record.get('backup_sha256')!=body['before']['backup_sha256'] or
             record.get('cart_evidence_v1',{}).get(identifier)!=envelope['sha256']):
             raise restore_lab.RecoveryBlocked('Evidence, backup or recovery epoch differs')
+        # A signed record is never downgraded to unsigned if its sidecar or
+        # key ring is unavailable. Legacy unsigned recovery remains explicitly
+        # available unless the operator requires authenticated evidence.
+        auth=record.get('cart_evidence_auth_v1')
+        authenticity='UNSIGNED'
+        if auth is None and (require_authenticated or key_directory is not None or os.environ.get('TWIGGY_EVIDENCE_KEY_DIRECTORY')):
+            raise restore_lab.RecoveryBlocked('Authenticated evidence policy is unavailable')
+        if auth is not None or require_authenticated:
+            from backend import evidence_auth_v14
+            try:
+                evidence_auth_v14._validate_policy(auth)
+                legacy=(identifier in auth['legacy_ids'] and identifier not in auth['signatures'])
+                if legacy and not require_authenticated and allow_unsigned_legacy:
+                    authenticity='UNSIGNED_LEGACY'
+                    matches=None
+                else:
+                    if legacy:raise evidence_auth_v14.AuthenticationError('Unsigned legacy evidence requires explicit authorization.')
+                    matches=[]
+                    for stream_id,stream in record.get('cart_evidence_coverage_v1',{}).items():
+                        for seq,entry in stream.get('entries',{}).items():
+                            if entry.get('evidence_id')==identifier and entry.get('sha256')==envelope['sha256']:
+                                matches.append((stream_id,stream,int(seq)))
+                    if len(matches)!=1:
+                        raise evidence_auth_v14.AuthenticationError('Evidence sequence unavailable.')
+                    stream_id,stream,seq=matches[0]
+                    policy=(stream_id,str(evidence.parent),None,stream['destination_device'],stream['destination_inode'],_canonical(binding))
+                    authenticity=evidence_auth_v14.verify_locked(record,policy,identifier,envelope['sha256'],seq,body,
+                        key_directory or os.environ.get('TWIGGY_EVIDENCE_KEY_DIRECTORY'),required=require_authenticated)
+            except (KeyError,ValueError,TypeError,OSError,destination.EvidenceError):
+                raise restore_lab.RecoveryBlocked('Evidence authentication unavailable or invalid') from None
         if restore_lab._hash(backup_path)!=record['backup_sha256']:
             raise restore_lab.RecoveryBlocked('Backup integrity differs')
         with closing(restore_lab._connect(backup_path)) as backup:
@@ -348,7 +408,7 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path):
             if prior:
                 if prior[0]!=body['request_hash'] or current!=body['after']:
                     raise restore_lab.RecoveryBlocked('Previously reconstructed state differs')
-                return {'status':'ALREADY_RECONSTRUCTED','admission':'BLOCKED'}
+                return {'status':'ALREADY_RECONSTRUCTED','admission':'BLOCKED','authenticity':authenticity}
             if current!={key:body['before'][key] for key in ('version','items')}:
                 raise restore_lab.RecoveryBlocked('Restored cart precondition differs')
             if db.execute('SELECT 1 FROM cart_operations_v1 WHERE user_id=? AND operation_id=?',(uid,op)).fetchone() or db.execute('SELECT 1 FROM cart_edit_dispatch_v1 WHERE user_id=? AND operation_id=?',(uid,op)).fetchone():
@@ -377,7 +437,7 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path):
                     'items':[list(x) for x in check.execute('SELECT dish_id,quantity FROM cart_items WHERE user_id=? ORDER BY dish_id',(uid,)).fetchall()]}
             if actual!=body['after'] or settings[:1]+settings[2:]!=baseline[:1]+baseline[2:] or check.execute('PRAGMA integrity_check').fetchone()!=('ok',):
                 raise restore_lab.RecoveryBlocked('Committed reconstruction verification failed')
-        return {'status':'RECONSTRUCTED','admission':'BLOCKED'}
+        return {'status':'RECONSTRUCTED','admission':'BLOCKED','authenticity':authenticity}
 
 
 def run_once(path,worker,*,now=None,lease_seconds=30):
@@ -424,8 +484,11 @@ def main():
     parser=argparse.ArgumentParser(description='Inspect observed cart evidence coverage; never reopens admission')
     parser.add_argument('--coverage-reference',required=True,help='Absolute recovery reference path')
     parser.add_argument('--coverage-directory',required=True,help='Configured private evidence directory')
+    parser.add_argument('--key-directory',help='Trusted local evidence public key directory')
+    parser.add_argument('--require-authenticated',action='store_true',help='Reject unsigned evidence')
     args=parser.parse_args()
-    print(json.dumps(inspect_coverage(args.coverage_reference,args.coverage_directory),sort_keys=True))
+    print(json.dumps(inspect_coverage(args.coverage_reference,args.coverage_directory,key_directory=args.key_directory,
+                                      require_authenticated=args.require_authenticated),sort_keys=True))
 
 
 if __name__=='__main__':main()
