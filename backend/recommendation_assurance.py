@@ -273,10 +273,15 @@ def verify(db_path, session, proposal, *, now=None):
                     'scope':'candidate_and_prospective_cart'} if req is not None else None),
                 'unknown_facts':unknown,'catalog_source':snap['source'],
                 'ranking_reason':'catalog result order','approval_required_for_order':True})
-    if proposal.ranking=='catalog_order' and ((preferences and any((preferences['cuisines'],preferences['preferred_spice'] is not None,preferences['preferred_budget_paise'] is not None))) or (learned and learned['frequent_dishes'])):
+    from backend import contextual_ranking
+    active_context=contextual_ranking.active_rules(session.get('context_ranking_context'),session.get('context_ranking_rules',[])) if proposal.ranking=='catalog_order' else []
+    if proposal.ranking=='catalog_order' and ((preferences and any((preferences['cuisines'],preferences['preferred_spice'] is not None,preferences['preferred_budget_paise'] is not None))) or (learned and (learned['frequent_dishes'] or learned['frequent_cuisines'] or learned['preferred_spice'] is not None or learned['median_food_subtotal_paise'] is not None)) or active_context):
         preferences=preferences or {'cuisines':[],'preferred_spice':None,'preferred_budget_paise':None}
         cuisines={c.casefold() for c in preferences['cuisines']}
         frequent={item['dish_id']:item['order_count'] for item in (learned or {}).get('frequent_dishes',[])}
+        inferred_cuisines={item['cuisine'] for item in (learned or {}).get('frequent_cuisines',[])} if not cuisines else set()
+        inferred_spice=(learned or {}).get('preferred_spice') if preferences['preferred_spice'] is None else None
+        inferred_budget=(learned or {}).get('median_food_subtotal_paise') if preferences['preferred_budget_paise'] is None else None
         def preference_score(row):
             cuisine=row.get('restaurant_cuisine')
             cuisine_penalty=0 if not cuisines or isinstance(cuisine,str) and cuisine.casefold() in cuisines else 1
@@ -285,10 +290,16 @@ def verify(db_path, session, proposal, *, now=None):
             spice_distance=abs(spice-target) if target is not None and type(spice) is int else 0
             price=row.get('food_subtotal_paise');budget=preferences['preferred_budget_paise']
             budget_penalty=0 if budget is None or type(price) is int and price<=budget else 1
-            return ({'VERIFIED':0,'CONDITIONAL':1}.get(row['status'],2),cuisine_penalty,budget_penalty,spice_unknown,spice_distance,-frequent.get(row.get('candidate_id'),0))
+            context_penalty=0 if not active_context or isinstance(cuisine,str) and any(cuisine.casefold()==rule['cuisine'] for rule in active_context) else 1
+            inferred_cuisine_penalty=0 if not inferred_cuisines or isinstance(cuisine,str) and cuisine.casefold() in inferred_cuisines else 1
+            inferred_spice_unknown=inferred_spice is not None and type(spice) is not int
+            inferred_spice_distance=abs(spice-inferred_spice) if inferred_spice is not None and type(spice) is int else 0
+            inferred_budget_penalty=0 if inferred_budget is None or type(price) is int and price<=inferred_budget else 1
+            return ({'VERIFIED':0,'CONDITIONAL':1}.get(row['status'],2),cuisine_penalty,budget_penalty,spice_unknown,spice_distance,context_penalty,inferred_cuisine_penalty,inferred_spice_unknown,inferred_spice_distance,inferred_budget_penalty,-frequent.get(row.get('candidate_id'),0))
         output.sort(key=preference_score)
         for row in output:
-            if row['status'] in ('VERIFIED','CONDITIONAL'):row['ranking_reason']='optional saved or consented order-history preferences after eligibility checks'
+            if row['status'] in ('VERIFIED','CONDITIONAL'):
+                row['ranking_reason']=('customer context cuisine rule considered with optional preferences after eligibility checks' if active_context else 'optional saved or consented order-history preferences after eligibility checks')
     elif proposal.ranking=='lowest_subtotal':
         output.sort(key=lambda x:({'VERIFIED':0,'CONDITIONAL':1}.get(x['status'],2), x.get('food_subtotal_paise',0),x['candidate_id']))
         for row in output:

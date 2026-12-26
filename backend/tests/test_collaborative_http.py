@@ -44,7 +44,12 @@ class CollaborationHTTPTest(unittest.TestCase):
                         join=client.post('/api/genie/groups/join',json={'token':token})
                         self.assertEqual(join.status_code,200);revision=join.json()['revision']
                     self.assertEqual(b.post('/api/genie/groups/join',json={'token':tokens[0]}).status_code,409)
+                    state_a=a.get('/api/genie/groups/'+gid).json()
+                    requirements={'expected_revision':state_a['revision'],'expected_requirements_revision':0,'requirements':{'allergens':['peanut'],'quantity':1}}
+                    self.assertEqual(a.post('/api/genie/groups/'+gid+'/requirements',json=requirements).status_code,200)
                     state_a=a.get('/api/genie/groups/'+gid).json();state_b=b.get('/api/genie/groups/'+gid).json()
+                    self.assertEqual(state_a['own_requirements']['values']['allergens'],['peanut'])
+                    self.assertNotIn('peanut',str(host.get('/api/genie/groups/'+gid).json()))
                     payload={'expected_revision':state_a['revision'],'expected_selection_revision':state_a['selection_revision'],'items':[{'dish_id':'d4','quantity':1,'locked':True}]}
                     first=a.post('/api/genie/groups/'+gid+'/selections',json=payload);self.assertEqual(first.status_code,200)
                     stale={'expected_revision':state_b['revision'],'expected_selection_revision':state_b['selection_revision'],'items':[{'dish_id':'d4','quantity':1,'locked':False}]}

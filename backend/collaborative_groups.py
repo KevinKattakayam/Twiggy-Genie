@@ -7,6 +7,7 @@ transaction. This module does not grant checkout authorization.
 from contextlib import closing
 from hashlib import sha256
 import re
+import json
 import secrets
 import time
 from backend import commerce
@@ -102,6 +103,7 @@ def remove_member(path,uid,group_id,member_id,expected_revision):
         if not member:raise GroupConflict('Participant unavailable.')
         # Explicitly remove selections even if database foreign keys are disabled.
         db.execute('DELETE FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))
+        db.execute('DELETE FROM collaborative_requirements_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))
         db.execute('DELETE FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))
         db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
         return {'revision':row[1]+1}
@@ -118,9 +120,74 @@ def set_budget(path,uid,group_id,expected_revision,budget_paise,*,shared=False):
         return {'revision':row[1]+1,'message':'Review the group basket against current requirements.'}
 
 
-def _snapshot(db,uid,items,budget,restaurants):
+_FIELDS={'diet','allergens','quantity','min_spice_level','max_spice_level','max_eta_minutes','cuisine'}
+
+
+def _validated_requirements(payload,revision):
+    """Turn participant-supplied constraints into the existing canonical state."""
+    from backend.request_intelligence import Requirement, RequestState
+    if not isinstance(payload,dict) or set(payload)-_FIELDS:
+        raise GroupConflict('Invalid personal requirements.')
+    values={key:value for key,value in payload.items() if value is not None and value!=[] and value!=''}
+    try:
+        requirements=[Requirement(field=key,value=value,scope='request',source='conversation',revision=revision,
+                                  review='unreviewed',hard=key!='cuisine') for key,value in values.items()]
+        state=RequestState(revision=revision,requirements=requirements)
+        if ('min_spice_level' in values and 'max_spice_level' in values and
+                values['min_spice_level']>values['max_spice_level']):raise ValueError('Invalid spice range')
+        return state, {item.field:item.value for item in state.requirements}
+    except (ValueError,TypeError):
+        raise GroupConflict('Invalid personal requirements.') from None
+
+
+def _requirements(db,uid,group_id):
+    row=db.execute('SELECT requirement_id,revision,payload FROM collaborative_requirements_v1 WHERE group_id=? AND user_id=?',
+                   (group_id,uid)).fetchone()
+    if not row:return {'requirement_id':None,'revision':0,'values':{}}
+    try:
+        state,values=_validated_requirements(json.loads(row[2]),row[1])
+    except (ValueError,TypeError,GroupConflict):raise GroupConflict('Personal requirements are unavailable.') from None
+    return {'requirement_id':row[0],'revision':row[1],'values':values}
+
+
+def set_requirements(path,uid,group_id,expected_revision,expected_requirements_revision,requirements):
+    """Replace only the authenticated participant's own scoped requirements.
+
+    Existing selections are not automatically removed when requirements change.
+    They become NEEDS_REVIEW until checked against the new state.
+    """
+    if type(expected_requirements_revision) is not int or expected_requirements_revision<0:
+        raise GroupConflict('Invalid requirements revision.')
+    state,values=_validated_requirements(requirements,expected_requirements_revision+1)
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');row=_group(db,uid,group_id,expected_revision)
+        previous=_requirements(db,uid,group_id)
+        if previous['revision']!=expected_requirements_revision:raise GroupConflict('Requirements changed. Refresh and try again.')
+        identity=previous['requirement_id'] or secrets.token_urlsafe(24)
+        db.execute('''INSERT INTO collaborative_requirements_v1 VALUES(?,?,?,?,?)
+            ON CONFLICT(group_id,user_id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload''',
+            (group_id,uid,identity,expected_requirements_revision+1,json.dumps(values,ensure_ascii=False,sort_keys=True,separators=(',',':'))))
+        db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
+        return {'revision':row[1]+1,'requirements_revision':expected_requirements_revision+1,
+                'requirement_id':identity,'status':'REVIEW_REQUIRED','checkout_authorization':'NOT_GRANTED'}
+
+
+def _snapshot(db,uid,items,budget,restaurants,group_id):
+    from backend import request_intelligence
     user=commerce.profile(db,uid);conf=commerce.settings(db,uid)
     if budget is not None:conf['budget_paise']=min(budget,conf['budget_paise'] if conf['budget_paise'] is not None else user['budget']*100)
+    owned=_requirements(db,uid,group_id)
+    if owned['revision']:
+        state,_=_validated_requirements(owned['values'],owned['revision'])
+        composed=request_intelligence.compose(user,conf,state)
+        if composed['status']!='READY':raise commerce.Rejected('Personal requirements require review.')
+        if composed['quantity'] is not None and sum(items.values())!=composed['quantity']:
+            raise commerce.Rejected('Personal portion requirement is not met.')
+        diets=composed['diet_requirements']; levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
+        if diets:conf['request_diet']=max(diets,key=lambda diet:levels[diet])
+        conf['request_allergens']=composed['allergens']
+        for field in ('budget_paise','per_item_budget_paise','min_spice_level','max_spice_level','max_eta_minutes'):
+            conf[field]=composed[field]
     return commerce.snapshot(user,conf,items,restaurants,require_items=False)
 
 
@@ -139,7 +206,7 @@ def select(path,uid,group_id,expected_revision,expected_selection_revision,items
         for dish,qty,locked in old:
             if locked and (dish not in choices or choices[dish][0]!=qty):raise GroupConflict('Unlock a protected selection before changing it.')
         restaurants=commerce.catalog(db)
-        try:_snapshot(db,uid,{dish:value[0] for dish,value in choices.items()},row[7],restaurants)
+        try:_snapshot(db,uid,{dish:value[0] for dish,value in choices.items()},row[7],restaurants,group_id)
         except commerce.Rejected:raise GroupConflict('Selections do not meet current requirements. Review them.') from None
         db.execute('DELETE FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,uid))
         db.executemany('INSERT INTO collaborative_selections_v1 VALUES(?,?,?,?,?)',[(group_id,uid,dish,qty,int(locked)) for dish,(qty,locked) in choices.items()])
@@ -157,7 +224,7 @@ def inspect(path,uid,group_id):
             selected=db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? ORDER BY dish_id',(group_id,user_id)).fetchall()
             item_map={dish:qty for dish,qty,locked in selected}
             try:
-                snap=_snapshot(db,user_id,item_map,budget,restaurants);subtotal=snap['total_paise'];total+=subtotal;status='CURRENT'
+                snap=_snapshot(db,user_id,item_map,budget,restaurants,group_id);subtotal=snap['total_paise'];total+=subtotal;status='CURRENT'
             except commerce.Rejected:
                 subtotal=None;valid=False;status='NEEDS_REVIEW'
             members.append({'member_id':member_id,'role':role,'mine':user_id==uid,'selection_revision':revision,
@@ -165,6 +232,7 @@ def inspect(path,uid,group_id):
                             'subtotal_paise':subtotal,'status':status})
         within_budget=valid and (row[2] is None or total<=row[2])
         return {'group_id':group_id,'revision':row[1],'role':row[4],'member_id':row[5],
+                'own_requirements':_requirements(db,uid,group_id),
                 'selection_revision':row[6],'personal_budget_paise':row[7], 'shared_budget_paise':row[2],
                 'members':members,'subtotal_paise':total if valid else None,
                 'budget_status':'WITHIN_LIMIT' if within_budget else 'NEEDS_REVIEW',

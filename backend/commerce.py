@@ -192,6 +192,11 @@ def snapshot(user, conf, items, restaurants, require_items=True):
             raise Rejected('Dish price exceeds the per-dish budget.')
         estimates.append(dish_eta(user, restaurant, dish))
         chosen.append({'dish_id':dish_id, 'name':dish['name'], 'restaurant_id':restaurant['id'], 'restaurant_name':restaurant['name'], 'quantity':quantity, 'unit_price_paise':dish['price_paise'], 'kind':dish['kind'], 'jain_friendly':facts.jain_friendly, 'allergens':dish['allergens'] if facts.allergens is not None else None})
+        cuisine = restaurant.get('cuisine')
+        if isinstance(cuisine, str) and 1 <= len(cuisine.strip()) <= 60:
+            # Captured alongside the order snapshot; never reconstruct historical
+            # preference evidence from a later, possibly changed catalog.
+            chosen[-1]['restaurant_cuisine'] = cuisine.strip()
         if 'availability_source' in dish:
             chosen[-1]['availability_source'] = dish['availability_source']
         if 'spice_level' in dish:

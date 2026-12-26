@@ -196,6 +196,10 @@ def view_cart(ctx: Context, operation_id: str | None = None, reconcile: bool = F
         try:
             data=(cart_lifecycle.reconcile(DB,uid,operation_id) if reconcile else
                   commerce.cart_operation_status(DB,uid,operation_id))
+            if data.get('status')=='UNKNOWN':
+                from backend import cart_edit_journal
+                data=(cart_edit_journal.reconcile(DB,uid,operation_id) if reconcile else
+                      cart_edit_journal.inspect(DB,uid,operation_id))
             return Result(status='OK',message='Owner-scoped operation evidence.',data=data)
         except (cart_lifecycle.Conflict,commerce.Rejected):
             return Result(status='REJECTED',message='Invalid operation identity.')
@@ -224,6 +228,20 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
     if operation in ('add', 'replace') and find_dish(dish_id)[1] is None:
         return Result(status='NOT_FOUND', message='Dish not found.')
     uid=user_for(ctx)['id']
+    if operation in ('set','remove') and (operation_id is not None or workflow_id is not None):
+        # Only consume an existing server-prepared journal entry with its
+        # recorded worker fence. MCP arguments never provide lease authority.
+        from backend import cart_edit_journal
+        if (replace_dish_id is not None or budget_paise is not None or request_allergens is not None or
+                max_eta_minutes is not None or reset_constraints or per_item_budget_paise is not None or
+                clear_per_item_budget or request_diet is not None or spice_required or clear_spice or
+                min_spice_level is not None or max_spice_level is not None):
+            return Result(status='REJECTED',message='Identified edit cannot change other requirements.')
+        try:
+            data=cart_edit_journal.apply(DB,uid,operation_id,workflow_id,dish_id,quantity,operation,expected_cart_version,require_lease=True)
+            return Result(status='OK',message='Simulated development commerce.',data=data)
+        except (cart_edit_journal.Conflict,commerce.Rejected):
+            return Result(status='REJECTED',message='The cart operation is unavailable or needs recovery.')
     if operation_id is not None or workflow_id is not None:
         from backend import cart_lifecycle
         if (operation!='add' or replace_dish_id is not None or budget_paise is not None or

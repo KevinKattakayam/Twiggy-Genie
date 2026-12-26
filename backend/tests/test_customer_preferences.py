@@ -66,7 +66,8 @@ class PreferenceApplicationTest(unittest.IsolatedAsyncioTestCase):
         from starlette.requests import Request
         from backend import genie
         request=Request({'type':'http','method':'POST','scheme':'http','path':'/api/genie/preferences','query_string':b'','headers':[]})
-        owner={'uid':1,'expires_at':9999999999}; other={'uid':2,'expires_at':9999999999}
+        import asyncio
+        owner={'uid':1,'expires_at':9999999999,'lock':asyncio.Lock()}; other={'uid':2,'expires_at':9999999999,'lock':asyncio.Lock()}
         with patch.object(genie,'DB',self.db),patch.object(genie,'guard'),patch.object(genie,'ensure_active'),patch.object(genie,'session_for',return_value=owner):
             saved=await genie.save_preferences({'expected_revision':0,'enabled':True,'preferred_spice':2},request,'1','owner')
             self.assertEqual(saved['revision'],1)

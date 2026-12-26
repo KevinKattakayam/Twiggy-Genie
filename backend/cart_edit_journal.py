@@ -104,7 +104,7 @@ def dispatch(path, uid, operation_id):
                    (int(time.time()), uid, operation_id))
 
 
-def apply(path, uid, operation_id, workflow, dish, quantity, operation, version):
+def apply(path, uid, operation_id, workflow, dish, quantity, operation, version, *, require_lease=False):
     cart_lifecycle.identity(operation_id)
     request_hash = _request(workflow, dish, quantity, operation, version)
     with closing(connect(path, mode='rw')) as db, db:
@@ -113,6 +113,8 @@ def apply(path, uid, operation_id, workflow, dish, quantity, operation, version)
                          'FROM cart_edit_dispatch_v1 WHERE user_id=? AND operation_id=?', (uid, operation_id)).fetchone()
         if not row or row[0] != request_hash:
             raise Conflict('Operation identity is unknown or conflicts with an earlier request.')
+        if require_lease and (row[3] is None or row[4] is None):
+            raise Conflict('Workflow lease is required for this dispatch.')
         if row[1] in ('COMMITTED', 'COMMITTED_PENDING_ACK'):
             user, conf, items = commerce.profile(db, uid), commerce.settings(db, uid), commerce.rows(db, uid)
             restaurants = commerce.catalog(db)

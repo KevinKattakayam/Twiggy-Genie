@@ -114,6 +114,103 @@ class ResumeRequest(BaseModel):
     expected_revision: int = Field(strict=True,ge=1)
 
 
+class MultilingualInterpretation(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    message: str = Field(min_length=1,max_length=4000)
+
+
+class ReviewedSearchRequirement(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    field: Literal['diet','required_kind','allergens','quantity','budget_paise','budget_scope',
+                   'min_spice_level','max_spice_level','max_eta_minutes','cuisine','restaurant']
+    value: str | int | list[str]
+
+
+class MultilingualReview(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    review_id: str = Field(min_length=16,max_length=100)
+    requirements: list[ReviewedSearchRequirement] = Field(max_length=20)
+    food_query: str = Field(default='',max_length=80)
+    restaurant_query: str = Field(default='',max_length=120)
+
+
+@router.post('/multilingual/interpret')
+async def multilingual_interpret(body: MultilingualInterpretation,request: Request,
+                                 x_twiggy_request: str | None=Header(default=None),
+                                 twiggy_session: str | None=Cookie(default=None)):
+    """Explicit, review-only provider interpretation; never dispatch commerce."""
+    from backend import multilingual_draft,provider_orchestration as orchestration,workflow_context
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s);require_resolved(s)
+        s.pop('multilingual_review',None)
+        key,model=os.environ.get('GROQ_API_KEY'),os.environ.get('GROQ_MODEL')
+        if os.environ.get('TWIGGY_PROVIDER')!='groq' or not key or not model:
+            raise HTTPException(503,'Multilingual interpretation requires a configured Groq provider.')
+        try:
+            fingerprint=proposals.clarification_fingerprint(DB,s['uid'])
+            binding=None
+            if os.environ.get('TWIGGY_RECOVERY_REFERENCE'):
+                with closing(connect(DB)) as db:binding=getattr(db,'recovery_binding',None)
+            execution=workflow_context.Workflow.start(s['uid'],recovery_binding=binding)
+            execution.journal_path=DB;execution.journal_session=twiggy_session
+            marker=workflow_context.CURRENT.set(execution)
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(15,connect=5),follow_redirects=False) as http:
+                    async def complete(messages,tools):
+                        execution.admit_provider_request({'messages':messages,'tools':tools},groq.MAX_COMPLETION_TOKENS)
+                        adapter=orchestration.Adapter('groq',model,frozenset({'structured_tools'}),
+                            lambda:resilient_groq_complete(http,key,model,messages,tools))
+                        _,_,(assistant,usage)=await orchestration.choose([adapter],frozenset({'structured_tools'}),
+                            orchestration.ExecutionState.PRE_MUTATION,execution.provider_budget)
+                        execution.record_usage(usage,'prompt_tokens','completion_tokens')
+                        execution.check_observed_token_limit()
+                        return assistant,usage
+                    draft=await multilingual_draft.interpret(body.message,1,complete)
+            finally:
+                try:execution.finish_journal()
+                finally:workflow_context.CURRENT.reset(marker)
+            review_id=secrets.token_urlsafe(24)
+            s['multilingual_review']={'id':review_id,'fingerprint':fingerprint,'created':time.monotonic(),
+                                      'unresolved':draft['state']['unresolved']}
+            return {'review_id':review_id,**draft,'expires_in_seconds':300}
+        except Exception:
+            raise HTTPException(503,'Could not interpret this request. You can type or refine it normally.') from None
+
+
+@router.post('/multilingual/review')
+async def multilingual_review(body: MultilingualReview,request: Request,
+                              x_twiggy_request: str | None=Header(default=None),
+                              twiggy_session: str | None=Cookie(default=None)):
+    """Accept a customer's explicitly edited search draft, not an order approval."""
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s);require_resolved(s)
+        review=s.get('multilingual_review')
+        if not review or not secrets.compare_digest(review['id'],body.review_id) or time.monotonic()-review['created']>=300:
+            raise HTTPException(409,'The interpretation expired. Request a new review.')
+        try:
+            if len({item.field for item in body.requirements})!=len(body.requirements):raise ValueError('Duplicate requirements')
+            requirements=[request_intelligence.Requirement(field=item.field,value=item.value,scope='request',
+                source='conversation',revision=1,review='unreviewed') for item in body.requirements]
+            unresolved=[item for item in review['unresolved'] if item!='interpretation_review']
+            fields={item.field for item in requirements}
+            if 'quantity' in fields:unresolved=[item for item in unresolved if item not in ('quantity','quantity_provenance')]
+            elif 'quantity_provenance' not in unresolved:unresolved.append('quantity_provenance')
+            if 'budget_scope' in fields:unresolved=[item for item in unresolved if item!='budget_scope']
+            if 'min_spice_level' in fields:unresolved=[item for item in unresolved if item!='qualitative_spice']
+            state=request_intelligence.RequestState(revision=1,requirements=requirements,unresolved=unresolved,
+                search=request_intelligence.SearchScope(food_query=body.food_query.strip(),restaurant_query=body.restaurant_query.strip(),
+                    spice_required='qualitative_spice' in unresolved))
+            result=request_store.create(DB,s['uid'],state,expected_fingerprint=review['fingerprint'])
+        except (ValueError,ValidationError,commerce.Rejected):
+            raise HTTPException(409,'The interpretation or account changed. Review it again.') from None
+        except Exception:
+            raise HTTPException(503,'Could not save this search request.') from None
+        s.pop('multilingual_review',None)
+        return {**result,'status':'OK','requires_fresh_search':True,'selection_authorized':False,'cart_changed':False}
+
+
 class CheckpointRequest(BaseModel):
     model_config=ConfigDict(extra='forbid')
     expected_checkpoint_revision: int = Field(strict=True,ge=1)
@@ -1037,24 +1134,36 @@ async def usual_order(twiggy_session: str | None = Cookie(default=None)):
                            'last_ordered_at': datetime.fromtimestamp(value['last_ordered_at'], timezone.utc).isoformat()}}
 
 
+from backend.contextual_ranking import ContextRule
+
+
 class ContextRequest(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True,allow_inf_nan=False)
     timezone_name: str = Field(min_length=1,max_length=80)
     weather_consent: bool = False
     latitude: float | None = Field(default=None,ge=-90,le=90)
     longitude: float | None = Field(default=None,ge=-180,le=180)
+    ranking_rules: list[ContextRule] = Field(default_factory=list,max_length=6)
 
 
 @router.post('/context')
 async def customer_context(body: ContextRequest,request: Request,x_twiggy_request: str | None=Header(default=None),
                            twiggy_session: str | None=Cookie(default=None)):
     from backend import contextual_intelligence
-    guard(request,x_twiggy_request);session=session_for(twiggy_session);ensure_active(session)
-    provider=contextual_intelligence.OpenMeteoWeather() if os.environ.get('TWIGGY_WEATHER_OPEN_METEO_ENABLED')=='1' else None
-    try:
-        return await contextual_intelligence.describe_context(timezone_name=body.timezone_name,
-            weather_consent=body.weather_consent,latitude=body.latitude,longitude=body.longitude,weather_provider=provider)
-    except ValueError:raise HTTPException(422,'Choose a valid time zone.') from None
+    guard(request,x_twiggy_request);session=session_for(twiggy_session)
+    async with session['lock']:
+        ensure_active(session)
+        # Clear earlier consent before acquiring new evidence, even if lookup fails.
+        session.pop('context_ranking_context',None);session.pop('context_ranking_rules',None)
+        provider=contextual_intelligence.OpenMeteoWeather() if os.environ.get('TWIGGY_WEATHER_OPEN_METEO_ENABLED')=='1' else None
+        try:
+            result=await contextual_intelligence.describe_context(timezone_name=body.timezone_name,
+                weather_consent=body.weather_consent,latitude=body.latitude,longitude=body.longitude,weather_provider=provider)
+        except ValueError:raise HTTPException(422,'Choose a valid time zone.') from None
+        if body.ranking_rules:
+            session['context_ranking_context']=result
+            session['context_ranking_rules']=[rule.model_dump() for rule in body.ranking_rules]
+        return {**result,'ranking_rule_count':len(body.ranking_rules),'ranking_rule_expires_seconds':900 if body.ranking_rules else 0}
 
 
 class GroupCreate(BaseModel):
@@ -1086,6 +1195,18 @@ class GroupChoice(BaseModel):
 class GroupSelections(GroupRevision):
     expected_selection_revision: int = Field(ge=0)
     items: list[GroupChoice] = Field(max_length=20)
+
+
+class GroupRequirements(GroupRevision):
+    expected_requirements_revision: int = Field(ge=0)
+    requirements: dict
+
+
+@router.post('/groups/{group_id}/requirements')
+async def group_requirements(group_id: str,body: GroupRequirements,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    guard(request,x_twiggy_request)
+    return group_call(collaborative_groups.set_requirements,group_owner(twiggy_session),group_id,body.expected_revision,body.expected_requirements_revision,body.requirements)
 
 
 class GroupBudget(GroupRevision):
@@ -2320,6 +2441,7 @@ async def execute_tool(mcp, name, arguments):
             if type(arguments['max_eta_minutes']) is not int:
                 return {'status':'REJECTED', 'message':'Invalid ETA limit.'}
             arguments['max_eta_minutes'] = min(arguments['max_eta_minutes'], constraints['max_eta_minutes'])
+    journal=None
     if name=='add_to_cart':
         from backend import workflow_context
         context=workflow_context.CURRENT.get()
@@ -2334,12 +2456,29 @@ async def execute_tool(mcp, name, arguments):
             arguments['operation_id']=context.last_operation_id
             arguments['workflow_id']=context.workflow_id
             from backend import cart_lifecycle
+            journal=cart_lifecycle
             try:
                 cart_lifecycle.prepare(DB,context.owner_id,context.last_operation_id,context.workflow_id,
                     arguments.get('dish_id'),arguments.get('quantity',1),arguments['expected_cart_version'],
                     expected_recovery_binding=context.recovery_binding,expected_lease=context.lease_identity())
                 cart_lifecycle.dispatch(DB,context.owner_id,context.last_operation_id)
             except cart_lifecycle.Conflict:
+                return {'status':'REJECTED','message':'The cart operation is unavailable or needs recovery.'}
+        elif (context is not None and context.lease_identity() is not None and
+              arguments.get('operation') in ('set','remove') and
+              type(arguments.get('expected_cart_version')) is int and
+              all(arguments.get(k) is None for k in optional) and not any(arguments.get(k) for k in flags)):
+            from backend import cart_edit_journal
+            journal=cart_edit_journal
+            context.last_operation_id=secrets.token_urlsafe(18)
+            try:
+                cart_edit_journal.prepare(DB,context.owner_id,context.last_operation_id,context.workflow_id,
+                    arguments.get('dish_id'),arguments.get('quantity',1),arguments['operation'],arguments['expected_cart_version'],
+                    expected_recovery_binding=context.recovery_binding,expected_lease=context.lease_identity())
+                cart_edit_journal.dispatch(DB,context.owner_id,context.last_operation_id)
+                arguments['operation_id']=context.last_operation_id
+                arguments['workflow_id']=context.workflow_id
+            except cart_edit_journal.Conflict:
                 return {'status':'REJECTED','message':'The cart operation is unavailable or needs recovery.'}
     try:
         if name == 'add_to_cart' and MUTATION_TRACE.get() is not None:
@@ -2352,7 +2491,7 @@ async def execute_tool(mcp, name, arguments):
                 pass
         result = await call(mcp, name, arguments)
         if (name=='add_to_cart' and arguments.get('operation_id') and result.get('status')=='OK'):
-            if cart_lifecycle.reconcile(DB,context.owner_id,context.last_operation_id)['status']!='COMMITTED':
+            if journal is None or journal.reconcile(DB,context.owner_id,context.last_operation_id)['status']!='COMMITTED':
                 raise RuntimeError('Cart outcome requires recovery.')
     except Exception:
         diagnostics.emit({'event':'mcp_failure','tool':name if name in diagnostics.TOOLS else None,

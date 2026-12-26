@@ -41,11 +41,11 @@ def change(path,uid,revision,enabled,*,now=None):
 def infer_in_transaction(db,uid,*,now=None):
     now=time.time() if now is None else now
     config=settings(db,uid)
-    result={'settings':config,'source':'owner_uncancelled_orders','window_days':90,'order_count':0,'frequent_dishes':[],'median_food_subtotal_paise':None}
+    result={'settings':config,'source':'owner_uncancelled_orders','window_days':90,'order_count':0,'frequent_dishes':[],'frequent_cuisines':[],'preferred_spice':None,'median_food_subtotal_paise':None}
     if not config['enabled']:return result
     rows=db.execute('''SELECT snapshot FROM orders WHERE user_id=? AND cancelled_at IS NULL AND placed_at>? AND placed_at<=?
         ORDER BY placed_at DESC,id DESC LIMIT ?''',(uid,max(config['since'],now-WINDOW),now,MAX_ORDERS)).fetchall()
-    counts=Counter();totals=[]
+    counts=Counter();cuisines=Counter();spices=Counter();totals=[]
     for (raw,) in rows:
         try: snapshot=json.loads(raw)
         except (TypeError,ValueError):continue
@@ -54,9 +54,19 @@ def infer_in_transaction(db,uid,*,now=None):
         if not isinstance(items,list) or len(items)>100:continue
         ids={item['dish_id'] for item in items if isinstance(item,dict) and isinstance(item.get('dish_id'),str) and 1<=len(item['dish_id'])<=120}
         counts.update(ids)
+        # Count each listed observation at most once per order. Historical
+        # snapshots lacking a field remain unknown; never fill from today's catalog.
+        cuisines.update({item['restaurant_cuisine'].strip().casefold() for item in items if isinstance(item,dict)
+                         and isinstance(item.get('restaurant_cuisine'),str) and 1<=len(item['restaurant_cuisine'].strip())<=60})
+        spices.update({item['spice_level'] for item in items if isinstance(item,dict)
+                       and type(item.get('spice_level')) is int and 1<=item['spice_level']<=5})
         if type(total) is int and 0<=total<=1_000_000_000:totals.append(total)
         result['order_count']+=1
     result['frequent_dishes']=[{'dish_id':dish,'order_count':count} for dish,count in sorted(counts.items(),key=lambda x:(-x[1],x[0])) if count>=2][:10]
+    result['frequent_cuisines']=[{'cuisine':cuisine,'order_count':count} for cuisine,count in sorted(cuisines.items(),key=lambda x:(-x[1],x[0])) if count>=2][:8]
+    if spices:
+        ranked=spices.most_common()
+        if ranked[0][1]>=2 and (len(ranked)==1 or ranked[0][1]>ranked[1][1]):result['preferred_spice']=ranked[0][0]
     if len(totals)>=2:
         totals.sort();result['median_food_subtotal_paise']=totals[(len(totals)-1)//2]
     return result

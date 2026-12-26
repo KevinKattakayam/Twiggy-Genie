@@ -1887,10 +1887,14 @@ function providerLabel(provider) {
     const lat=form.elements.latitude.value, lon=form.elements.longitude.value;
     if (weather && (lat === '' || lon === '')) { $('context-result').textContent='Enter both coordinates to request weather.'; return; }
     try {
+      const cuisine=form.elements.cuisine.value.trim();
+      if (form.elements.rank.checked && !cuisine) { $('context-result').textContent='Enter a cuisine to use the temporary ranking rule.'; return; }
       const context=await post('context',{timezone_name:form.elements.timezone.value,weather_consent:weather,
-        latitude:weather ? Number(lat) : null, longitude:weather ? Number(lon) : null});
+        latitude:weather ? Number(lat) : null, longitude:weather ? Number(lon) : null,
+        ranking_rules:form.elements.rank.checked ? [{trigger:form.elements.trigger.value,cuisine}] : []});
       let detail=`Local time: ${context.local_time}. Meal period: ${context.meal_period.replace('_',' ')}.`;
       if (weather) detail += context.weather.status === 'FRESH' ? ` Weather: ${context.weather.temperature_c}°C, provider ${context.weather.source}, reported ${context.weather.valid_at}.` : ` Weather: ${context.weather.status.toLowerCase().replaceAll('_',' ')}.`;
+      if(context.ranking_rule_count) detail+=' Your temporary cuisine rule applies only when its context is current.';
       $('context-result').textContent=detail;
     } catch (error) { $('context-result').textContent='Context is unavailable. You can continue ordering.'; }
   });
@@ -1912,6 +1916,29 @@ function providerLabel(provider) {
       if (state.role==='HOST' && !member.mine) { const remove=node('button','Remove participant','secondary'); remove.type='button'; remove.onclick=async()=>{if(!groupReady())return; try{await post(`groups/${state.group_id}/members/${member.member_id}/remove`,{expected_revision:groupState.revision});await showGroup(state.group_id);}catch(_){$('group-status').textContent='Could not remove participant. Refresh the group.';}}; box.append(remove); }
       root.append(box);
     }
+    const requirementForm=node('form',undefined,'form-grid'), savedRequirements=state.own_requirements?.values || {};
+    requirementForm.append(node('p','Your additional group requirements remain private to your account. Your account restrictions still apply. Saving changes requires the basket to be checked again.','fine'));
+    const dietLabel=node('label','Additional diet '),groupDiet=node('select');
+    for(const [value,label] of [['','None'],['veg','Vegetarian'],['jain','Jain'],['eggetarian','Eggetarian'],['nonveg','No additional diet']]){const option=node('option',label);option.value=value;groupDiet.append(option);} groupDiet.value=savedRequirements.diet||'';dietLabel.append(groupDiet);requirementForm.append(dietLabel);
+    const groupFields={};
+    for(const [key,label,type] of [['allergens','Additional allergen exclusions, comma separated','text'],['quantity','Total portions','number'],['min_spice_level','Minimum listed spice (1–5)','number'],['max_spice_level','Maximum listed spice (1–5)','number'],['max_eta_minutes','Maximum ETA in minutes','number'],['cuisine','Preferred cuisine','text']]) {
+      const wrap=node('label',label+' '),input=node('input');input.type=type;
+      input.value=Array.isArray(savedRequirements[key])?savedRequirements[key].join(', '):String(savedRequirements[key]??'');
+      input.maxLength=500;wrap.append(input);requirementForm.append(wrap);groupFields[key]=input;
+    }
+    requirementForm.append(node('button','Save my group requirements','secondary'));
+    requirementForm.onsubmit=async event=>{event.preventDefault();if(!groupReady())return;try{
+      const requirements={};if(groupDiet.value)requirements.diet=groupDiet.value;
+      for(const [key,input] of Object.entries(groupFields)){
+        const value=input.value.trim();if(!value)continue;
+        if(key==='allergens')requirements[key]=value.split(',').map(x=>x.trim()).filter(Boolean);
+        else if(input.type==='number'){if(!/^(0|[1-9]\d*)$/.test(value))throw Error('Use whole numbers.');requirements[key]=Number(value);}
+        else requirements[key]=value;
+      }
+      await post(`groups/${state.group_id}/requirements`,{expected_revision:groupState.revision,expected_requirements_revision:state.own_requirements?.revision||0,requirements});
+      await showGroup(state.group_id);$('group-status').textContent='Requirements saved. Review the basket.';
+    }catch(_){$('group-status').textContent='Requirements could not be saved. Check values and refresh the group.';}};
+    root.append(requirementForm);
     const mine=state.members.find(x=>x.mine); const form=node('form',undefined,'form-grid');
     form.append(node('p','Edit your own selections, one per line: dish ID, quantity, locked (yes or no). Unlock a protected selection in a separate save before changing it.'));
     const choices=node('textarea');choices.rows=3;choices.maxLength=4000;choices.setAttribute('aria-label','My group selections');
@@ -1946,6 +1973,54 @@ function providerLabel(provider) {
   $('group-create').onclick=async()=>{try{const g=await post('groups',{});await showGroup(g.group_id);$('group-status').textContent='Group created. Save the group reference to return.';}catch(_){$('group-status').textContent='Sign in to create a group.';}};
   $('group-load').onclick=async()=>{try{await showGroup($('group-id').value.trim());$('group-status').textContent='Group opened.';}catch(error){$('group-status').textContent=error.message;}};
   $('group-join').onclick=async()=>{try{const g=await post('groups/join',{token:$('group-token').value.trim()});$('group-token').value='';await showGroup(g.group_id);$('group-status').textContent='Joined group.';}catch(_){$('group-status').textContent='Invitation unavailable. Sign in or request another link.';}};
+  $('multilingual-form').addEventListener('submit', async event=>{
+    event.preventDefault();const scope=currentCartScope,root=$('multilingual-results'),status=$('multilingual-status');
+    if(!scope){status.textContent='Start a session first.';return;}
+    root.replaceChildren();status.textContent='Interpreting your request for review…';
+    const button=event.currentTarget.querySelector('button');button.disabled=true;
+    try {
+      const draft=await post('multilingual/interpret',{message:$('multilingual-message').value});
+      if(scope!==currentCartScope)return;
+      root.append(node('p','This is an AI interpretation, not an order. Check the original wording and edit or omit every incorrect detail.','fine'));
+      const unresolved=(draft.state.unresolved||[]).filter(x=>x!=='interpretation_review');
+      if(unresolved.length)root.append(node('p','Additional clarification remains: '+unresolved.join(', ')+'. This draft may need a new search.','fine'));
+      const form=node('form',undefined,'form-grid'),fields=[];
+      for(const item of draft.review_items){
+        const req=item.requirement,box=node('div');
+        const labelNames={diet:'diet',required_kind:'dish type',allergens:'allergen exclusions',quantity:'portions',budget_paise:'food budget in ₹',budget_scope:'budget scope (food_subtotal or per_item)',min_spice_level:'minimum spice',max_spice_level:'maximum spice',max_eta_minutes:'maximum ETA in minutes',cuisine:'cuisine',restaurant:'restaurant'};
+        box.append(node('p',`Proposed ${item.action}: ${labelNames[req.field]||req.field} · Your words: ${item.evidence}`,'fine'));
+        if(item.action!=='add'){box.append(node('p','A change or removal needs separate review; it will not be applied here.','fine'));form.append(box);continue;}
+        const selected=node('input');selected.type='checkbox';selected.checked=false;
+        const label=node('label',' Include after review ');label.append(selected);
+        const input=node('input');input.value=Array.isArray(req.value)?req.value.join(', '):req.field==='budget_paise' ? (req.value/100).toFixed(2) : String(req.value);
+        input.maxLength=500;input.setAttribute('aria-label','Reviewed '+(labelNames[req.field]||req.field));box.append(label,input);form.append(box);fields.push({field:req.field,selected,input});
+      }
+      const foodLabel=node('label','Dish or food to search (optional) '),food=node('input');food.maxLength=80;foodLabel.append(food);
+      const restaurantLabel=node('label','Restaurant to search (optional) '),restaurant=node('input');restaurant.maxLength=120;restaurantLabel.append(restaurant);
+      form.append(foodLabel,restaurantLabel,node('button','Save reviewed search draft','secondary'));
+      form.onsubmit=async saveEvent=>{
+        saveEvent.preventDefault();if(scope!==currentCartScope){status.textContent='Your session changed. Interpret again.';return;}
+        try {
+          const numeric=new Set(['quantity','min_spice_level','max_spice_level','max_eta_minutes']);
+          const requirements=fields.filter(x=>x.selected.checked).map(x=>{
+            let value=x.input.value.trim();
+            if(x.field==='allergens')value=value.split(',').map(a=>a.trim()).filter(Boolean);
+            else if(x.field==='budget_paise'){if(!/^\d+(?:\.\d{1,2})?$/.test(value))throw Error('Enter a valid food budget.');value=Math.round(Number(value)*100);}
+            else if(numeric.has(x.field)){if(!/^(0|[1-9]\d*)$/.test(value))throw Error('Enter a whole number for '+x.field+'.');value=Number(value);}
+            return {field:x.field,value};
+          });
+          const result=await post('multilingual/review',{review_id:draft.review_id,requirements,food_query:food.value,restaurant_query:restaurant.value});
+          if(scope!==currentCartScope)return;
+          try{localStorage.setItem(requestMarker(),result.request_id);}catch(_){}
+          const unsupported=requirements.some(item=>['budget_paise','budget_scope','cuisine','required_kind','restaurant'].includes(item.field));
+          root.replaceChildren();status.textContent=unsupported ? 'Search draft saved. Some details need the existing budget or search controls before continuing. No cart or order was changed.' : 'Search draft saved. It did not change your cart or authorize an order.';
+          await restoreRequestDraft(true,result.request_id);
+        }catch(error){status.textContent=error.message||'Could not save this review.';}
+      };
+      root.append(form);status.textContent='Review the interpretation and select each detail you want to keep.';
+    }catch(error){status.textContent=error.message||'Interpretation unavailable. You can use the normal text interface.';}
+    finally{button.disabled=false;}
+  });
   let learningRevision=null, learningScope=null;
   async function loadLearning() {
     learningRevision=null; learningScope=null; const scope=currentCartScope;

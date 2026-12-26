@@ -32,7 +32,7 @@ def _validated(state):
     return state
 
 
-def create(db_path, uid, state, *, now=None):
+def create(db_path, uid, state, *, now=None, expected_fingerprint=None):
     stamp = time.time() if now is None else now
     state = _validated(state)
     if state.revision != 1:
@@ -41,6 +41,13 @@ def create(db_path, uid, state, *, now=None):
         db.execute('BEGIN IMMEDIATE')
         if not db.execute('SELECT 1 FROM users WHERE id=?', (uid,)).fetchone():
             raise commerce.Rejected('Profile not found.')
+        if expected_fingerprint is not None:
+            from backend import proposals
+            user, conf, _, _, fingerprint = proposals.current(db,uid)
+            if fingerprint != expected_fingerprint:
+                raise commerce.Rejected('Account or cart changed; review again.')
+            if request_intelligence.compose(user,conf,state)['status']=='REJECTED':
+                raise commerce.Rejected('Request conflicts with current restrictions.')
         setup(db)
         db.execute("DELETE FROM commerce_requests WHERE user_id=? AND (expires_at<=? OR status='closed')", (uid, stamp))
         active = db.execute("SELECT count(*) FROM commerce_requests WHERE user_id=? AND status='active'", (uid,)).fetchone()[0]
