@@ -117,15 +117,26 @@ class DurableProviderAttemptTest(unittest.TestCase):
         with self.assertRaises(journal.AdmissionError):
             journal.admit_tool(self.path,'workflow',1,'session',None,'add_to_cart',4)
         self.assertTrue(journal.list_owner(self.path,1)[0]['cancellation_requested'])
+        self.assertEqual(journal.list_owner(self.path,1)[0]['cancellation_status'],'REQUESTED')
         self.assertEqual(journal.list_owner(self.path,2),[])
+        journal.finish(self.path,'workflow',1,'session',None)
+        self.assertEqual(journal.list_owner(self.path,1)[0]['cancellation_status'],'COMPLETED')
 
     def test_cancellation_after_admission_does_not_assert_noncommit(self):
         invocation=journal.admit_tool(self.path,'workflow',1,'session',None,'add_to_cart',4)
         journal.cancel(self.path,'workflow',1)
         journal.finish(self.path,'workflow',1,'session',None)
+        self.assertEqual(journal.list_owner(self.path,1)[0]['cancellation_status'],'RECONCILIATION_REQUIRED')
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute('SELECT state FROM provider_workflows_v1').fetchone()[0],'INTERRUPTED')
             self.assertEqual(db.execute('SELECT state,result_status FROM provider_tool_admissions_v1 WHERE invocation_id=?',(invocation,)).fetchone(),('ADMITTED',None))
+
+    def test_cancelled_workflow_with_unknown_observed_tool_remains_unresolved(self):
+        invocation=journal.admit_tool(self.path,'workflow',1,'session',None,'add_to_cart',4)
+        journal.cancel(self.path,'workflow',1)
+        journal.observe_tool(self.path,'workflow',1,'session',None,invocation,'UNKNOWN')
+        journal.finish(self.path,'workflow',1,'session',None)
+        self.assertEqual(journal.list_owner(self.path,1)[0]['cancellation_status'],'RECONCILIATION_REQUIRED')
 
     def test_tool_admission_is_owner_bound_budgeted_and_recorded_without_arguments(self):
         with self.assertRaises(journal.AdmissionError):journal.admit_tool(self.path,'workflow',2,'session',None,'view_cart',1)

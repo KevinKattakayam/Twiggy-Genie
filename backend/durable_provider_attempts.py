@@ -204,7 +204,9 @@ def finish(path,workflow_id,owner_id,session_id,recovery_binding,*,lease=None):
             if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
             _check_lease(db,workflow_id,owner_id,lease,allow_cancel=True)
             unresolved=db.execute("SELECT 1 FROM provider_attempts_v1 WHERE workflow_id=? AND state!='REPORTED' LIMIT 1",(workflow_id,)).fetchone()
-            unresolved = unresolved or db.execute("SELECT 1 FROM provider_tool_admissions_v1 WHERE workflow_id=? AND state='ADMITTED' LIMIT 1",(workflow_id,)).fetchone()
+            unresolved = unresolved or db.execute("""SELECT 1 FROM provider_tool_admissions_v1 WHERE workflow_id=? AND
+                (state='ADMITTED' OR result_status IN ('UNKNOWN','OTHER') OR
+                 (tool NOT IN ('view_cart','search_restaurants','get_menu','track_order') AND result_status!='OK')) LIMIT 1""",(workflow_id,)).fetchone()
             db.execute("UPDATE provider_workflows_v1 SET state=?,revision=revision+1 WHERE workflow_id=? AND owner_id=? AND session_digest=? AND state='ACTIVE'",
                        ('INTERRUPTED' if unresolved else 'FINISHED',workflow_id,owner_id,hashlib.sha256(session_id.encode()).hexdigest()))
             db.commit()
@@ -224,4 +226,7 @@ def list_owner(path,owner_id):
           FROM provider_workflows_v1 w WHERE w.owner_id=? ORDER BY w.created DESC LIMIT 20''',(owner_id,)).fetchall()
         return [{'workflow_id':row[0],'state':row[1],'revision':row[2],'created':row[3],
                  'attempt_count':row[4],'latest_attempt':row[5],'cancellation_requested':bool(row[6]),
+                 'cancellation_status':('NOT_REQUESTED' if not row[6] else
+                     'COMPLETED' if row[1]=='FINISHED' else
+                     'RECONCILIATION_REQUIRED' if row[1]=='INTERRUPTED' else 'REQUESTED'),
                  'continuation_available':False} for row in rows]

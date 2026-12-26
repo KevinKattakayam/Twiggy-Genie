@@ -1603,7 +1603,9 @@ function providerLabel(provider) {
       if (!data.workflows.length) root.append(node('p','No recorded assistant requests.','fine'));
       for(const workflow of data.workflows) {
         const row=node('div');
-        const label=workflow.cancellation_requested ? 'Stop requested' : workflow.state==='ACTIVE' ? 'Started; status may need checking' : workflow.state==='FINISHED' ? 'Finished' : 'Interrupted; outcome may need checking';
+        const label=workflow.cancellation_status==='COMPLETED' ? 'Stopped; check your cart and orders' :
+          workflow.cancellation_status==='RECONCILIATION_REQUIRED' ? 'Stop requested; an earlier outcome needs checking' :
+          workflow.cancellation_requested ? 'Stop requested' : workflow.state==='ACTIVE' ? 'Started; status may need checking' : workflow.state==='FINISHED' ? 'Finished' : 'Interrupted; outcome may need checking';
         row.append(node('p',label+' · '+new Date(workflow.created*1000).toLocaleString(),'fine'));
         if(workflow.state==='ACTIVE'&&!workflow.cancellation_requested){
           const stop=node('button','Stop later steps','secondary');stop.type='button';
