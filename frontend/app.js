@@ -1262,6 +1262,7 @@ function providerLabel(provider) {
       root.append(form);
     }
     const evidence=data.grounded_evidence;
+    if(evidence?.saved_review)root.append(node('p',evidence.saved_review.status==='SAVED'?'A read-only review was saved temporarily.':'This review could not be saved for later.','fine'));
     if (evidence?.request_id && currentCartScope) {
       try { localStorage.setItem(requestMarker(),evidence.request_id); } catch (_) { /* Optional recovery only. */ }
       const scope=currentCartScope, refine=node('button','Refine this search','secondary'); refine.type='button';
@@ -1272,7 +1273,7 @@ function providerLabel(provider) {
       };
       root.append(refine);
     }
-    if (evidence?.read_only && evidence.request_requirements?.review === 'restrictions_not_established_as_saved'
+    if (evidence?.read_only && !evidence.resumed_review && evidence.request_requirements?.review === 'restrictions_not_established_as_saved'
         && evidence.request_intelligence?.composition?.status === 'READY' && evidence.request_id) {
       const review=node('button','Review order requirements','secondary'); review.type='button';
       review.onclick=()=>reviewRequestRequirements(evidence); root.append(review);
@@ -1545,6 +1546,7 @@ function providerLabel(provider) {
         'Saved constraints and supported request details were checked. These results are read-only; review unknowns before proceeding.' : evidence.read_only ?
         'Catalog facts checked against saved constraints only. Other request details have not been verified.' :
         'Catalog facts checked against saved constraints. Selecting is not checkout approval.'});
+    if(evidence.resumed_review) $('recommendations').append(node('p','Saved choices were rechecked for reference. Search again and review a current selection before changing your cart.','fine'));
   }
   $('receipt-form').onsubmit=async event=>{
     event.preventDefault(); const id=$('receipt-id').value.trim(), root=$('receipt-result');
@@ -1616,6 +1618,16 @@ function providerLabel(provider) {
         }
         row.append(resume,remove);root.append(row);
       }
+      const saved=await fetch('/api/genie/recommendation-checkpoints',{cache:'no-store'});
+      if(scope!==currentCartScope)return;
+      if(!saved.ok){root.append(node('p','Saved recommendation reviews are unavailable.','fine'));return;}
+      const reviews=await saved.json();if(scope!==currentCartScope)return;
+      for(const review of reviews.reviews){const row=node('div');row.append(node('p','Saved recommendation review · expires '+new Date(review.expires_at*1000).toLocaleString(),'fine'));
+        const reopen=node('button','Recheck saved choices','secondary');reopen.type='button';reopen.onclick=async()=>{reopen.disabled=true;try{
+          const result=await post('recommendation-checkpoints/'+encodeURIComponent(review.request_id)+'/resume',{expected_review_revision:review.review_revision});
+          if(scope!==currentCartScope)return;$('preview').hidden=true;$('proposal').hidden=true;approval=null;groundedRecommendations(result);
+          announce('Saved choices rechecked. Search again and review a current selection before changing your cart.');$('checkpoint-refresh').click();
+        }catch(error){announce(error.message);reopen.disabled=false;}};row.append(reopen);root.append(row);}
     } catch(error){if(scope===currentCartScope)announce(error.message);}
   };
   $('workflow-refresh').onclick=async()=>{
@@ -1633,6 +1645,18 @@ function providerLabel(provider) {
           workflow.cancellation_status==='RECONCILIATION_REQUIRED' ? 'Stop requested; an earlier outcome needs checking' :
           workflow.cancellation_requested ? 'Stop requested' : workflow.state==='ACTIVE' ? 'Started; status may need checking' : workflow.state==='FINISHED' ? 'Finished' : 'Interrupted; outcome may need checking';
         row.append(node('p',label+' · '+new Date(workflow.created*1000).toLocaleString(),'fine'));
+        const usage=node('button','Check request usage','secondary');usage.type='button';
+        usage.onclick=async()=>{usage.disabled=true;try{
+          const response=await fetch('/api/genie/provider-workflows/'+encodeURIComponent(workflow.workflow_id)+'/usage',{cache:'no-store'});
+          if(!response.ok)throw Error('Usage evidence unavailable.');const value=await response.json();
+          if(scope!==currentCartScope)return;
+          const detail=node('div');detail.append(node('p','Estimates support admission and are not a bill or guaranteed spending limit.','fine'));
+          for(const attempt of value.attempts){const reported=attempt.usage_known?`Reported input ${attempt.reported_input}, output ${attempt.reported_output}.`:'Actual usage is unknown.';
+            detail.append(node('p',`Estimated input ${attempt.estimated_input}; reserved output ${attempt.reserved_output}. ${reported}`,'fine'));}
+          if(!value.attempts.length)detail.append(node('p','No provider attempt was recorded.','fine'));
+          if(value.unknown_usage)detail.append(node('p','An unresolved attempt is retained for safety; it is not automatically released.','fine'));
+          row.append(detail);
+        }catch(error){announce(error.message);}finally{usage.disabled=false;}};row.append(usage);
         if(workflow.state==='ACTIVE'&&!workflow.cancellation_requested){
           const stop=node('button','Stop later steps','secondary');stop.type='button';
           stop.onclick=async()=>{stop.disabled=true;try {
@@ -2086,6 +2110,19 @@ function providerLabel(provider) {
     for(const entry of data.orders){if(entry.status!=='COMMITTED'){root.append(node('p','An order needs reconciliation.','fine'));continue;}
       const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const tracked=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();const localEvent={pending:'Local order history update pending.',recorded:'Local order history recorded.',intervention_required:'Local order history needs attention.',unknown:'Local order history unavailable.'}[info.local_lifecycle_event]||'Local order history unavailable.';root.append(node('p',`Simulated order: ${info.state}. ${localEvent} No payment or delivery.`));}catch(_){announce('Group order status unavailable.');}};root.append(button);}
   }catch(error){announce(error.message||'Group order status unavailable.');}};
+  $('group-receipts').onclick=async()=>{const root=$('group-order-results'),scope=currentCartScope,groupId=$('group-id').value.trim();root.replaceChildren();
+    if(!scope || !groupId){announce('Sign in and enter a group reference.');return;}
+    try{const response=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/receipts`,{cache:'no-store'});
+      if(!response.ok)throw Error('Group evidence is unavailable.');const data=await response.json();if(scope!==currentCartScope)return;
+      root.append(node('p','Historical evidence is unsigned. Current menu and requirements are not checked; this does not approve an order.','fine'));
+      if(!data.receipts.length)root.append(node('p','No group evidence is available.','fine'));
+      for(const receipt of data.receipts){const button=node('button',receipt.event==='ORDER_PLACED'?'Inspect order evidence':'Inspect selection evidence','secondary');button.type='button';
+        button.onclick=async()=>{button.disabled=true;try{const result=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/receipts/${encodeURIComponent(receipt.receipt_id)}`,{cache:'no-store'});
+          if(!result.ok)throw Error('Group evidence is unavailable.');const evidence=await result.json();if(scope!==currentCartScope)return;
+          const message=evidence.status==='VERIFIED_AGAINST_CAPTURED_EVIDENCE'?`Captured facts checked for ${evidence.participant_count} participants; food subtotal ${money(evidence.subtotal_paise)}.`:'The captured evidence or operation could not be verified.';
+          root.append(node('p',message+' Current state and authenticity have not been established.','fine'));
+        }catch(error){announce(error.message);}finally{button.disabled=false;}};root.append(button);}
+    }catch(error){if(scope===currentCartScope)announce(error.message);}};
   $('group-join').onclick=async()=>{try{const g=await post('groups/join',{token:$('group-token').value.trim()});$('group-token').value='';await showGroup(g.group_id);$('group-status').textContent='Joined group.';}catch(_){$('group-status').textContent='Invitation unavailable. Sign in or request another link.';}};
   $('multilingual-form').addEventListener('submit', async event=>{
     event.preventDefault();const scope=currentCartScope,root=$('multilingual-results'),status=$('multilingual-status');

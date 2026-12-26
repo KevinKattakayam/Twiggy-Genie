@@ -91,9 +91,9 @@ def verify_in_transaction(db,uid,group_id,expected_revision,slots,assignment,*,c
             'authorization':'NOT_GRANTED'}
 
 
-def verify(path,uid,group_id,expected_revision,slots,assignment,*,expected_bindings=None):
+def verify(path,uid,group_id,expected_revision,slots,assignment,*,expected_bindings=None,bearer_digest=None):
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE')
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
         bindings=current_bindings(db,uid,group_id,expected_revision)
         if expected_bindings is not None and bindings!=expected_bindings:
             return {'status':'STALE','reason':'bound_revisions_changed','authorization':'NOT_GRANTED'}

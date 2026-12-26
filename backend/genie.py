@@ -97,7 +97,23 @@ async def verify_recommendations(body: recommendation_assurance.RecommendationPr
     guard(request,x_twiggy_request); s=session_for(twiggy_session)
     async with s['lock']:
         ensure_active(s); require_resolved(s)
-        return recommendation_assurance.verify(DB,s,body)
+        return save_verified_recommendation(s,recommendation_assurance.verify(DB,s,body))
+
+
+def save_verified_recommendation(session,evidence):
+    """Optionally save server-observed references after a successful check."""
+    if evidence.get('status')!='OK' or not evidence.get('request_id'):return evidence
+    from backend import recommendation_checkpoint
+    try:
+        checked=[row['candidate_id'] for row in evidence.get('candidates',[])
+                 if row.get('status') in ('VERIFIED','CONDITIONAL')]
+        saved=recommendation_checkpoint.capture(DB,session,verified_candidates=checked)
+        evidence['saved_review']={'status':'SAVED','expires_at':saved['expires_at']}
+    except Exception:
+        # Saving is optional and must not turn a successful recommendation into
+        # either a false recovery claim or a failed customer search.
+        evidence['saved_review']={'status':'NOT_SAVED'}
+    return evidence
 
 
 class QuantityClarification(BaseModel):
@@ -220,6 +236,11 @@ class CheckpointClarification(CheckpointRequest):
     batch: request_intelligence.DraftRequirementBatch
 
 
+class RecommendationReviewResume(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    expected_review_revision: int = Field(ge=1)
+
+
 @router.get('/provider-workflows')
 async def inspect_provider_workflows(twiggy_session: str | None = Cookie(default=None)):
     """Owner-only evidence; this endpoint never retries an attempt."""
@@ -247,6 +268,16 @@ async def cancel_provider_workflow(workflow_id: str, request: Request,
     except Exception:
         raise HTTPException(503,'Workflow cancellation is unavailable.') from None
     return {'status':status,'message':'Already dispatched work may still complete. Check your cart and orders.'}
+
+
+@router.get('/provider-workflows/{workflow_id}/usage')
+async def inspect_provider_usage(workflow_id: str,twiggy_session: str | None = Cookie(default=None)):
+    """Owner-only estimate and reported usage; never releases reservations."""
+    from backend import durable_provider_attempts
+    s=session_for(twiggy_session);ensure_active(s)
+    try:return durable_provider_attempts.usage_owner(DB,s['uid'],workflow_id,s['token'])
+    except durable_provider_attempts.AdmissionError:raise HTTPException(404,'Workflow unavailable.') from None
+    except Exception:raise HTTPException(503,'Usage evidence is unavailable.') from None
 
 
 @router.get('/requests/{request_id}')
@@ -319,8 +350,8 @@ async def resume_commerce_request(request_id: str, body: ResumeRequest, request:
                                                 existing_request=draft)
             if not ref['candidate_ids']:
                 return {'status':'NO_RESULTS','message':'No verified candidates were established within the available search results.'}
-            return recommendation_assurance.verify(DB,s,{'context_id':ref['context_id'],
-                'candidate_ids':ref['candidate_ids'],'quantity':intent.quantity})
+            return save_verified_recommendation(s,recommendation_assurance.verify(DB,s,{'context_id':ref['context_id'],
+                'candidate_ids':ref['candidate_ids'],'quantity':intent.quantity}))
         except (commerce.Rejected,ValueError,ValidationError,KeyError):
             raise HTTPException(409,'This request changed, expired or needs a new search.') from None
         except Exception:
@@ -333,6 +364,39 @@ async def list_request_checkpoints(twiggy_session: str | None = Cookie(default=N
     s=session_for(twiggy_session);ensure_active(s)
     try:return {'checkpoints':request_checkpoint.list_owner(DB,s['uid'])}
     except Exception:raise HTTPException(503,'Saved searches are unavailable.') from None
+
+
+@router.get('/recommendation-checkpoints')
+async def list_recommendation_checkpoints(twiggy_session: str | None = Cookie(default=None)):
+    from backend import recommendation_checkpoint
+    s=session_for(twiggy_session);ensure_active(s)
+    try:
+        return {'reviews':recommendation_checkpoint.list_owner(DB,s['uid'],bearer=s['token'])}
+    except commerce.Rejected:raise HTTPException(401,'Session unavailable.') from None
+    except Exception:raise HTTPException(503,'Saved reviews are unavailable.') from None
+
+
+@router.post('/recommendation-checkpoints/{request_id}/resume')
+async def resume_recommendation_checkpoint(request_id: str,body: RecommendationReviewResume,request: Request,
+                                           x_twiggy_request: str | None=Header(default=None),
+                                           twiggy_session: str | None=Cookie(default=None)):
+    from backend import approval_workflow_fences,recommendation_checkpoint
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s);require_resolved(s)
+        try:
+            saved=recommendation_checkpoint.list_owner(DB,s['uid'],bearer=s['token'])
+            if not any(item['request_id']==request_id and item['review_revision']==body.expected_review_revision for item in saved):
+                raise commerce.Rejected('Saved review unavailable.')
+            authority=approval_workflow_fences.start(DB,s['uid'],twiggy_session)
+            evidence=recommendation_checkpoint.resume(DB,s['uid'],request_id,body.expected_review_revision,
+                bearer=s['token'],session=twiggy_session,authority=authority)
+            s.pop('recommendation_context',None);s['proposal_ids']=set()
+            if s.get('approval') in {'AWAITING_ORDER_APPROVAL','AWAITING_HIGH_VALUE_APPROVAL'}:clear_pending(s)
+            return evidence
+        except (commerce.Rejected,ValidationError,ValueError):
+            raise HTTPException(409,'Saved review changed, expired or needs a new search.') from None
+        except Exception:raise HTTPException(503,'Saved review is unavailable.') from None
 
 
 @router.post('/request-checkpoints/purge-expired')
@@ -1263,21 +1327,21 @@ class GroupAllocationVerification(GroupRevision):
 async def group_allocation_plan(group_id: str,body: GroupAllocationRequest,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_allocation
     guard(request,x_twiggy_request)
-    return group_call(group_allocation.plan,group_owner(twiggy_session),group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],max_combinations=body.max_combinations)
+    return group_authorized_call(group_allocation.plan,twiggy_session,group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],max_combinations=body.max_combinations)
 
 
 @router.post('/groups/{group_id}/repair')
 async def group_repair_plan(group_id: str,body: GroupAllocationRequest,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_allocation
     guard(request,x_twiggy_request)
-    return group_call(group_allocation.repair,group_owner(twiggy_session),group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],max_combinations=body.max_combinations)
+    return group_authorized_call(group_allocation.repair,twiggy_session,group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],max_combinations=body.max_combinations)
 
 
 @router.post('/groups/{group_id}/allocation/verify')
 async def group_allocation_verify(group_id: str,body: GroupAllocationVerification,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_allocation_verifier
     guard(request,x_twiggy_request)
-    return group_call(group_allocation_verifier.verify,group_owner(twiggy_session),group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],body.assignment,expected_bindings=body.expected_bindings)
+    return group_authorized_call(group_allocation_verifier.verify,twiggy_session,group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],body.assignment,expected_bindings=body.expected_bindings)
 
 
 class GroupCheckoutApproval(BaseModel):
@@ -1303,23 +1367,36 @@ async def group_checkout_approve(group_id: str,checkout_id: str,body: GroupCheck
 @router.get('/groups/{group_id}/checkout/{checkout_id}')
 async def group_checkout_status(group_id: str,checkout_id: str,twiggy_session: str | None=Cookie(default=None)):
     from backend import group_checkout
-    return group_call(group_checkout.status,group_owner(twiggy_session),group_id,checkout_id)
+    return group_authorized_call(group_checkout.status,twiggy_session,group_id,checkout_id)
 
 
 @router.get('/groups/{group_id}/orders')
 async def group_orders(group_id: str,twiggy_session: str | None=Cookie(default=None)):
     from backend import group_checkout
-    return group_call(group_checkout.recent,group_owner(twiggy_session),group_id)
+    return group_authorized_call(group_checkout.recent,twiggy_session,group_id)
 
 
 @router.get('/groups/{group_id}/orders/{order_id}')
 async def group_order_track(group_id: str,order_id: str,twiggy_session: str | None=Cookie(default=None)):
     from backend import group_checkout,group_outbox,order_lifecycle_outbox
-    uid=group_owner(twiggy_session)
-    result=group_call(group_checkout.track,uid,group_id,order_id)
-    result['local_event']=group_call(group_outbox.customer_status,uid,group_id,order_id)['status']
-    result['local_lifecycle_event']=group_call(order_lifecycle_outbox.customer_status,uid,order_id)['status']
+    result=group_authorized_call(group_checkout.track,twiggy_session,group_id,order_id)
+    result['local_event']=group_authorized_call(group_outbox.customer_status,twiggy_session,group_id,order_id)['status']
+    result['local_lifecycle_event']=group_authorized_call(order_lifecycle_outbox.customer_status,twiggy_session,order_id)['status']
     return result
+
+
+@router.get('/groups/{group_id}/receipts')
+async def group_receipts(group_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_decision_receipts
+    uid=group_owner(twiggy_session);s=session_for(twiggy_session)
+    return group_call(group_decision_receipts.list_receipts,uid,s['token'],group_id)
+
+
+@router.get('/groups/{group_id}/receipts/{receipt_id}')
+async def group_receipt_inspect(group_id: str,receipt_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_decision_receipts
+    uid=group_owner(twiggy_session);s=session_for(twiggy_session)
+    return group_call(group_decision_receipts.inspect,uid,s['token'],group_id,receipt_id)
 
 
 class GroupProposalCreate(GroupAllocationVerification):
@@ -1329,13 +1406,13 @@ class GroupProposalCreate(GroupAllocationVerification):
 @router.get('/groups/{group_id}/proposals')
 async def group_proposals_list(group_id: str,twiggy_session: str | None=Cookie(default=None)):
     from backend import group_proposals
-    return group_call(group_proposals.list_active,group_owner(twiggy_session),group_id)
+    return group_authorized_call(group_proposals.list_active,twiggy_session,group_id)
 
 
 @router.get('/groups/{group_id}/proposals/{proposal_id}')
 async def group_proposal_inspect(group_id: str,proposal_id: str,twiggy_session: str | None=Cookie(default=None)):
     from backend import group_proposals
-    return group_call(group_proposals.inspect,group_owner(twiggy_session),group_id,proposal_id)
+    return group_authorized_call(group_proposals.inspect,twiggy_session,group_id,proposal_id)
 
 
 @router.post('/groups/{group_id}/proposals')
@@ -1368,7 +1445,7 @@ class GroupRequirements(GroupRevision):
 async def group_requirements(group_id: str,body: GroupRequirements,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups
     guard(request,x_twiggy_request)
-    return group_call(collaborative_groups.set_requirements,group_owner(twiggy_session),group_id,body.expected_revision,body.expected_requirements_revision,body.requirements)
+    return group_authorized_call(collaborative_groups.set_requirements,twiggy_session,group_id,body.expected_revision,body.expected_requirements_revision,body.requirements)
 
 
 class GroupBudget(GroupRevision):
@@ -1388,52 +1465,60 @@ def group_call(function,*args,**kwargs):
     except collaborative_groups.GroupConflict:raise HTTPException(409,'Group information changed or is unavailable.') from None
 
 
+def group_authorized_call(function,cookie,*args,**kwargs):
+    """Pass only the server-held credential fingerprint to the transaction."""
+    session=session_for(cookie);ensure_active(session)
+    if 'expires_at' not in session:raise HTTPException(403,'Group planning requires an account.')
+    return group_call(function,session['uid'],*args,
+                      bearer_digest=sha256(session['token'].encode()).hexdigest(),**kwargs)
+
+
 @router.post('/groups')
 async def group_create(body: GroupCreate,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups
-    guard(request,x_twiggy_request);return group_call(collaborative_groups.create,group_owner(twiggy_session),body.shared_budget_paise)
+    guard(request,x_twiggy_request);return group_authorized_call(collaborative_groups.create,twiggy_session,body.shared_budget_paise)
 
 
 @router.post('/groups/join')
 async def group_join(body: GroupJoin,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups
-    guard(request,x_twiggy_request);return group_call(collaborative_groups.join,group_owner(twiggy_session),body.token)
+    guard(request,x_twiggy_request);return group_authorized_call(collaborative_groups.join,twiggy_session,body.token)
 
 
 @router.get('/groups/{group_id}')
 async def group_inspect(group_id: str,twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups
-    return group_call(collaborative_groups.inspect,group_owner(twiggy_session),group_id)
+    return group_authorized_call(collaborative_groups.inspect,twiggy_session,group_id)
 
 
 @router.post('/groups/{group_id}/invitations')
 async def group_invite(group_id: str,body: GroupInvite,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups
-    guard(request,x_twiggy_request);return group_call(collaborative_groups.invite,group_owner(twiggy_session),group_id,body.expected_revision,body.ttl_seconds)
+    guard(request,x_twiggy_request);return group_authorized_call(collaborative_groups.invite,twiggy_session,group_id,body.expected_revision,body.ttl_seconds)
 
 
 @router.post('/groups/{group_id}/invitations/{invite_id}/revoke')
 async def group_revoke(group_id: str,invite_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups
-    guard(request,x_twiggy_request);return group_call(collaborative_groups.revoke,group_owner(twiggy_session),group_id,invite_id,body.expected_revision)
+    guard(request,x_twiggy_request);return group_authorized_call(collaborative_groups.revoke,twiggy_session,group_id,invite_id,body.expected_revision)
 
 
 @router.post('/groups/{group_id}/members/{member_id}/remove')
 async def group_remove_member(group_id: str,member_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups
-    guard(request,x_twiggy_request);return group_call(collaborative_groups.remove_member,group_owner(twiggy_session),group_id,member_id,body.expected_revision)
+    guard(request,x_twiggy_request);return group_authorized_call(collaborative_groups.remove_member,twiggy_session,group_id,member_id,body.expected_revision)
 
 
 @router.post('/groups/{group_id}/budget')
 async def group_budget(group_id: str,body: GroupBudget,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups
-    guard(request,x_twiggy_request);return group_call(collaborative_groups.set_budget,group_owner(twiggy_session),group_id,body.expected_revision,body.budget_paise,shared=body.shared)
+    guard(request,x_twiggy_request);return group_authorized_call(collaborative_groups.set_budget,twiggy_session,group_id,body.expected_revision,body.budget_paise,shared=body.shared)
 
 
 @router.post('/groups/{group_id}/selections')
 async def group_select(group_id: str,body: GroupSelections,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups
-    guard(request,x_twiggy_request);return group_call(collaborative_groups.select,group_owner(twiggy_session),group_id,body.expected_revision,body.expected_selection_revision,[item.model_dump() for item in body.items])
+    guard(request,x_twiggy_request);return group_authorized_call(collaborative_groups.select,twiggy_session,group_id,body.expected_revision,body.expected_selection_revision,[item.model_dump() for item in body.items])
 
 
 class LearningRequest(BaseModel):
@@ -3634,6 +3719,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                     except (ValueError,TypeError,ValidationError):
                         verified={'status':'REJECTED','reason':'invalid_proposal','candidates':[]}
                     if verified.get('status')=='OK':
+                        verified=save_verified_recommendation(s,verified)
                         yield ('grounded_recommendations',verified)
                         yield ('text',{'text':'Review the catalog choices and their stated limitations before selecting.'})
                     else:
@@ -4033,6 +4119,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                 evidence=recommendation_assurance.verify(DB,s,{'context_id':ref['context_id'],
                                     'candidate_ids':ref['candidate_ids'],'quantity':constrained_browse.quantity})
                                 if evidence.get('status') != 'OK': raise ValueError('State changed')
+                                evidence=save_verified_recommendation(s,evidence)
                                 yield event('recommendations',grounded_recommendation_event(evidence,found['data'].get('source')))
                             else:
                                 yield event('recommendations',{'restaurants':[],'read_only':True,'allow_alternatives':False,
@@ -4214,6 +4301,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                         if evidence.get('status')!='OK':
                                             yield event('grounded_recommendations',evidence)
                                             continue
+                                        evidence=save_verified_recommendation(s,evidence)
                                         yield event('recommendations',grounded_recommendation_event(evidence,data.get('source')))
                                         yield event('text',{'text':'Review the catalog choices and their stated limitations before selecting.'})
                                         grounded_browse_emitted=True

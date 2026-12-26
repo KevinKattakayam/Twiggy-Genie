@@ -33,15 +33,17 @@ def fixture():
     with closing(connect(DB)) as db:
         return commerce.catalog(db)
 
-def catalog_source():
-    with closing(connect(DB)) as db:
-        table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_provenance'").fetchone()
-        if table:
-            row = db.execute('SELECT source FROM catalog_provenance').fetchone()
-            if not row or not isinstance(row[0], str) or not row[0]:
-                raise RuntimeError('Catalog provenance is invalid')
-            return row[0]
+def catalog_source_in(db):
+    table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_provenance'").fetchone()
+    if table:
+        row = db.execute('SELECT source FROM catalog_provenance').fetchone()
+        if not row or not isinstance(row[0], str) or not row[0]:
+            raise RuntimeError('Catalog provenance is invalid')
+        return row[0]
     return 'synthetic-development-only'
+
+def catalog_source():
+    with closing(connect(DB)) as db:return catalog_source_in(db)
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
 class ProfileIn(BaseModel):
@@ -98,6 +100,14 @@ def public_dish(dish):
 def find_dish(dish_id):
     return next(((r, d) for r in fixture() for d in r['dishes'] if d['id'] == dish_id), (None, None))
 
+def authorized_dish_exists(uid,bearer_digest,dish_id):
+    """Linearize the NOT_FOUND response with the bearer check in one read snapshot."""
+    from backend import transaction_authority
+    with closing(connect(DB)) as db:
+        db.execute('BEGIN')
+        if not transaction_authority.valid(db,uid,bearer_digest):raise commerce.Rejected('Authorization expired or revoked.')
+        return any(d['id']==dish_id for restaurant in commerce.catalog(db) for d in restaurant['dishes'])
+
 
 def configured_list(name):
     return [item.strip() for item in os.environ.get(name, '').split(',') if item.strip()]
@@ -116,18 +126,28 @@ mcp = FastMCP('Twiggy Genie', stateless_http=True, json_response=True, transport
 def user_for(ctx: Context):
     return ctx.request_context.request.scope['state']['twiggy_user']
 
+def authority_for(ctx: Context):
+    # This server-owned state is never populated from tool arguments. Missing
+    # authority fails closed at the transaction boundary.
+    return ctx.request_context.request.scope['state'].get('twiggy_bearer_digest','')
+
 @mcp.tool()
 def search_restaurants(ctx: Context, query: str = '', cuisine: str = '', max_price_paise: int | None = None, min_rating: float | None = None, max_eta_minutes: Annotated[int, Field(ge=0, le=1440)] | None = None, food_query: Annotated[str, Field(max_length=200)] = '', restaurant_query: Annotated[str, Field(max_length=120)] = '', min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None, max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None) -> Result:
     """Search the user's city; food_query and restaurant_query are separate literal name filters."""
     user = user_for(ctx)
-    with closing(connect(DB)) as db:
+    with closing(connect(DB)) as db,db:
+        db.execute('BEGIN IMMEDIATE')
+        from backend import transaction_authority
+        if not transaction_authority.valid(db,user['id'],authority_for(ctx)):
+            return Result(status='REJECTED',message='Authorization expired or revoked.')
         user = commerce.profile(db, user['id'])
         conf = commerce.settings(db, user['id'])
+        restaurants=commerce.catalog(db);source=catalog_source_in(db)
         item_cap = conf['per_item_budget_paise']
     if conf['spice_required']:
-        return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurants':[], 'source':catalog_source()})
+        return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurants':[], 'source':source})
     matches = []
-    for r in fixture():
+    for r in restaurants:
         if r['city'].casefold() != user['city'].casefold() or r.get('open') is not True or (restaurant_query and restaurant_query.casefold() not in r['name'].casefold()) or (cuisine and cuisine.casefold() not in r['cuisine'].casefold()) or (min_rating is not None and r['rating'] < min_rating):
             continue
         dishes = [d for d in r['dishes'] if allowed(user, d) and evaluate(user['diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed and (not conf['request_diet'] or evaluate(conf['request_diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed) and (item_cap is None or d['price_paise'] <= item_cap) and (not food_query or food_query.casefold() in d['name'].casefold()) and (max_price_paise is None or d['price_paise'] <= max_price_paise) and query_match(query, r['name'], d['name']) is not None]
@@ -146,7 +166,6 @@ def search_restaurants(ctx: Context, query: str = '', cuisine: str = '', max_pri
             dishes = [d for d in dishes if d['eta_minutes'] is not None and d['eta_minutes'] <= min(eta_limits)]
         if dishes:
             matches.append({'id': r['id'], 'name': r['name'], 'city': r['city'], 'cuisine': r['cuisine'], 'rating': r['rating'], 'matching_dishes': dishes})
-    source = catalog_source()
     message = (f'{source} catalog; availability may be simulated, not live stock. Cross-contact cannot be ruled out.'
                if matches else f'{source} catalog: no orderable results; availability or metadata may be unknown.')
     return Result(status='OK', message=message, data={'restaurants': matches, 'source': source})
@@ -155,13 +174,18 @@ def search_restaurants(ctx: Context, query: str = '', cuisine: str = '', max_pri
 def get_menu(restaurant_id: str, ctx: Context, min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None, max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None) -> Result:
     """Return eligible synthetic menu items for one restaurant."""
     user = user_for(ctx)
-    with closing(connect(DB)) as db:
+    with closing(connect(DB)) as db,db:
+        db.execute('BEGIN IMMEDIATE')
+        from backend import transaction_authority
+        if not transaction_authority.valid(db,user['id'],authority_for(ctx)):
+            return Result(status='REJECTED',message='Authorization expired or revoked.')
         user = commerce.profile(db, user['id'])
         conf = commerce.settings(db, user['id'])
+        restaurants=commerce.catalog(db);source=catalog_source_in(db)
         item_cap = conf['per_item_budget_paise']
     if conf['spice_required']:
-        return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurant_id':restaurant_id, 'dishes':[], 'source':catalog_source()})
-    restaurant = next((r for r in fixture() if r['id'] == restaurant_id and r['city'].casefold() == user['city'].casefold()), None)
+        return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurant_id':restaurant_id, 'dishes':[], 'source':source})
+    restaurant = next((r for r in restaurants if r['id'] == restaurant_id and r['city'].casefold() == user['city'].casefold()), None)
     if not restaurant or restaurant.get('open') is not True:
         return Result(status='NOT_FOUND', message='Restaurant not found')
     dishes = [{**public_dish(d), 'eta_minutes': dish_eta(user, restaurant, d)}
@@ -176,35 +200,34 @@ def get_menu(restaurant_id: str, ctx: Context, min_spice_level: Annotated[int, F
                   and (maximum is None or d['spice_level'] <= maximum)]
     if conf['max_eta_minutes'] is not None:
         dishes = [d for d in dishes if d['eta_minutes'] is not None and d['eta_minutes'] <= conf['max_eta_minutes']]
-    source = catalog_source()
     message = (f'{source} catalog; availability may be simulated, not live stock. Cross-contact cannot be ruled out.'
                if dishes else f'{source} catalog: no orderable items; availability or metadata may be unknown.')
     return Result(status='OK', message=message, data={'restaurant_id': restaurant_id, 'dishes': dishes, 'source': source})
 
-def result_call(fn, *args):
+def result_call(fn, *args, **kwargs):
     try:
-        return Result(status='OK', message='Simulated development commerce.', data=fn(*args))
+        return Result(status='OK', message='Simulated development commerce.', data=fn(*args,**kwargs))
     except commerce.Rejected as exc:
         return Result(status='REJECTED', message=str(exc))
 
 @mcp.tool()
 def view_cart(ctx: Context, operation_id: str | None = None, reconcile: bool = False) -> Result:
     """View the cart; an owner may explicitly reconcile an identified cart operation."""
-    uid=user_for(ctx)['id']
+    uid=user_for(ctx)['id'];authority=authority_for(ctx)
     if operation_id is not None or reconcile:
         if not operation_id:return Result(status='REJECTED',message='Operation identity is required.')
         from backend import cart_lifecycle
         try:
-            data=(cart_lifecycle.reconcile(DB,uid,operation_id) if reconcile else
-                  commerce.cart_operation_status(DB,uid,operation_id))
+            data=(cart_lifecycle.reconcile(DB,uid,operation_id,bearer_digest=authority) if reconcile else
+                  commerce.cart_operation_status(DB,uid,operation_id,bearer_digest=authority))
             if data.get('status')=='UNKNOWN':
                 from backend import cart_edit_journal
-                data=(cart_edit_journal.reconcile(DB,uid,operation_id) if reconcile else
-                      cart_edit_journal.inspect(DB,uid,operation_id))
+                data=(cart_edit_journal.reconcile(DB,uid,operation_id,bearer_digest=authority) if reconcile else
+                      cart_edit_journal.inspect(DB,uid,operation_id,bearer_digest=authority))
             return Result(status='OK',message='Owner-scoped operation evidence.',data=data)
         except (cart_lifecycle.Conflict,commerce.Rejected):
             return Result(status='REJECTED',message='Invalid operation identity.')
-    return result_call(commerce.view, DB, uid, fixture())
+    return result_call(commerce.view, DB, uid, fixture(),bearer_digest=authority)
 
 @mcp.tool()
 def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
@@ -225,10 +248,12 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
             return Result(status='REJECTED', message='Operation identity is unsupported for proposals.')
         if not proposal_id or len(proposal_id) > 120:
             return Result(status='REJECTED', message='Invalid proposal.')
-        return result_call(proposals.apply, DB, user_for(ctx)['id'], proposal_id)
-    if operation in ('add', 'replace') and find_dish(dish_id)[1] is None:
-        return Result(status='NOT_FOUND', message='Dish not found.')
-    uid=user_for(ctx)['id']
+        return result_call(proposals.apply, DB, user_for(ctx)['id'], proposal_id,bearer_digest=authority_for(ctx))
+    uid=user_for(ctx)['id'];authority=authority_for(ctx)
+    if operation in ('add', 'replace'):
+        try:exists=authorized_dish_exists(uid,authority,dish_id)
+        except commerce.Rejected:return Result(status='REJECTED',message='Authorization expired or revoked.')
+        if not exists:return Result(status='NOT_FOUND', message='Dish not found.')
     if operation in ('set','remove') and (operation_id is not None or workflow_id is not None):
         # Only consume an existing server-prepared journal entry with its
         # recorded worker fence. MCP arguments never provide lease authority.
@@ -239,7 +264,7 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
                 min_spice_level is not None or max_spice_level is not None):
             return Result(status='REJECTED',message='Identified edit cannot change other requirements.')
         try:
-            data=cart_edit_journal.apply(DB,uid,operation_id,workflow_id,dish_id,quantity,operation,expected_cart_version,require_lease=True)
+            data=cart_edit_journal.apply(DB,uid,operation_id,workflow_id,dish_id,quantity,operation,expected_cart_version,require_lease=True,bearer_digest=authority)
             return Result(status='OK',message='Simulated development commerce.',data=data)
         except (cart_edit_journal.Conflict,commerce.Rejected):
             return Result(status='REJECTED',message='The cart operation is unavailable or needs recovery.')
@@ -251,43 +276,44 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
             spice_required or clear_spice or min_spice_level is not None or max_spice_level is not None):
             return Result(status='REJECTED',message='Operation identity supports only version-bound cart additions.')
         try:
-            prepared=cart_lifecycle.prepare(DB,uid,operation_id,workflow_id,dish_id,quantity,expected_cart_version)
-            if prepared!='COMMITTED':cart_lifecycle.dispatch(DB,uid,operation_id)
+            prepared=cart_lifecycle.prepare(DB,uid,operation_id,workflow_id,dish_id,quantity,expected_cart_version,bearer_digest=authority)
+            if prepared!='COMMITTED':cart_lifecycle.dispatch(DB,uid,operation_id,bearer_digest=authority)
         except cart_lifecycle.Conflict as error:
             return Result(status='REJECTED',message=str(error))
-    return result_call(commerce.update_cart, DB, uid, fixture(), dish_id, quantity, operation, replace_dish_id, budget_paise, request_allergens, max_eta_minutes, reset_constraints, expected_cart_version, per_item_budget_paise, clear_per_item_budget, request_diet, spice_required, clear_spice, min_spice_level, max_spice_level, operation_id, workflow_id)
+    return result_call(commerce.update_cart, DB, uid, fixture(), dish_id, quantity, operation, replace_dish_id, budget_paise, request_allergens, max_eta_minutes, reset_constraints, expected_cart_version, per_item_budget_paise, clear_per_item_budget, request_diet, spice_required, clear_spice, min_spice_level, max_spice_level, operation_id, workflow_id,bearer_digest=authority)
 
 @mcp.tool()
 def preview_order(ctx: Context) -> Result:
     """Validate the live cart and issue an expiring, single-use confirmation."""
-    return result_call(commerce.preview, DB, user_for(ctx)['id'], fixture())
+    return result_call(commerce.preview, DB, user_for(ctx)['id'], fixture(),bearer_digest=authority_for(ctx))
 
 @mcp.tool()
 def place_order(confirmation_id: str, ctx: Context, high_value_acknowledged_total_paise: int | None = None) -> Result:
     """Place a previewed simulated order; totals above 200000 paise require exact-total acknowledgement."""
-    return result_call(commerce.place, DB, user_for(ctx)['id'], fixture(), confirmation_id, high_value_acknowledged_total_paise)
+    return result_call(commerce.place, DB, user_for(ctx)['id'], fixture(), confirmation_id, high_value_acknowledged_total_paise,bearer_digest=authority_for(ctx))
 
 @mcp.tool()
 def track_order(ctx: Context, order_id: str | None = None, confirmation_id: str | None = None) -> Result:
     """Return the owner's persistent, simulated order timeline."""
     if confirmation_id and not order_id:
-        found = commerce.find_order_by_confirmation(DB, user_for(ctx)['id'], confirmation_id)
+        try:found = commerce.find_order_by_confirmation(DB, user_for(ctx)['id'], confirmation_id,bearer_digest=authority_for(ctx))
+        except commerce.Rejected:return Result(status='REJECTED',message='Authorization expired or revoked.')
         return Result(status='OK', message='Simulated order found.', data=found) if found else Result(status='NOT_FOUND', message='No order found yet; the outcome may still be unknown.')
     if not order_id or confirmation_id:
         return Result(status='REJECTED', message='Provide one order ID or confirmation ID.')
-    return result_call(commerce.track, DB, user_for(ctx)['id'], order_id)
+    return result_call(commerce.track, DB, user_for(ctx)['id'], order_id,bearer_digest=authority_for(ctx))
 
 @mcp.tool()
 def cancel_order(order_id: str, ctx: Context, operation_id: str | None = None, workflow_id: str | None = None) -> Result:
     """Cancel the owner's simulated order while it is PLACED."""
-    uid=user_for(ctx)['id']
+    uid=user_for(ctx)['id'];authority=authority_for(ctx)
     if operation_id is not None or workflow_id is not None:
         # IDs are references only: an existing server-prepared lease-bound
         # admission is required; model-supplied values grant no authority.
         from backend import order_cancel_journal
-        try:return Result(status='OK',message='Simulated order cancelled.',data=order_cancel_journal.apply(DB,uid,operation_id,workflow_id,order_id))
+        try:return Result(status='OK',message='Simulated order cancelled.',data=order_cancel_journal.apply(DB,uid,operation_id,workflow_id,order_id,bearer_digest=authority))
         except (order_cancel_journal.Conflict,commerce.Rejected):return Result(status='REJECTED',message='Cancellation unavailable or requires recovery.')
-    return result_call(commerce.track, DB, uid, order_id, None, True)
+    return result_call(commerce.track, DB, uid, order_id, None, True,bearer_digest=authority)
 
 mcp_app = mcp.streamable_http_app()
 
@@ -298,12 +324,14 @@ class AuthenticateMCP:
         if scope['type'] == 'http':
             headers = dict(scope['headers'])
             try:
-                profile = profile_for_token(headers.get(b'authorization', b'').decode('latin-1'))
+                authorization=headers.get(b'authorization', b'').decode('latin-1')
+                profile = profile_for_token(authorization)
             except restore_lab.RecoveryBlocked:
                 return await JSONResponse({'error':'Recovery admission unavailable'},status_code=503)(scope,receive,send)
             if not profile:
                 return await JSONResponse({'error': 'Unauthorized'}, status_code=401, headers={'WWW-Authenticate': 'Bearer'})(scope, receive, send)
             scope.setdefault('state', {})['twiggy_user'] = profile
+            scope['state']['twiggy_bearer_digest']=sha256(authorization[7:].encode()).hexdigest()
         await self.app(scope, receive, send)
 
 @asynccontextmanager

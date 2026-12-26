@@ -60,7 +60,10 @@ def issue(db_path, session, results, *, allow_selection=False, requirements=None
             if isinstance(dish,dict) and isinstance(dish.get('id'),str) and dish['id'] not in seen:
                 found.append(dish['id']); seen.add(dish['id']); restaurant_ids[dish['id']]=restaurant['id']
     with closing(connect(db_path)) as db, db:
-        db.execute('BEGIN')
+        # settings() may lazily insert a row. Acquire the write reservation
+        # before reading so competing updates cannot cause a read-to-write
+        # upgrade failure halfway through recommendation verification.
+        db.execute('BEGIN IMMEDIATE')
         user, conf, _, _, fingerprint, revision = _state(db, session['uid'])
         if ((expected_fingerprint is not None and fingerprint != expected_fingerprint)
                 or (expected_intent_revision is not None and revision != expected_intent_revision)):
@@ -170,7 +173,9 @@ def verify(db_path, session, proposal, *, now=None):
     if req is not None and proposal.quantity != req.quantity:
         return {'status':'REJECTED','reason':'request_quantity_mismatch','candidates':[]}
     with closing(connect(db_path)) as db, db:
-        db.execute('BEGIN')
+        # The independently verified snapshot includes lazily initialized
+        # settings, so take the write reservation before any reads.
+        db.execute('BEGIN IMMEDIATE')
         user,conf,items,catalog,fingerprint,revision = _state(db,session['uid'])
         if fingerprint!=ctx['fingerprint'] or revision!=ctx['intent_revision']:
             return {'status':'STALE','reason':'state_changed','candidates':[]}

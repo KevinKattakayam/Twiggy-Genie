@@ -103,7 +103,10 @@ def approve(path,uid,bearer,session,group_id,checkout_id,stage,acknowledgement=N
         if not row:raise groups.GroupConflict('Checkout unavailable.')
         if row[9]=='COMMITTED':
             if not _committed(db,group_id,checkout_id,row[11],uid,row[6]):raise groups.GroupConflict('Committed outcome needs reconciliation.')
-            return {'status':'COMMITTED','order_id':row[11],'replayed':True,'simulated':True}
+            from backend import group_decision_receipts
+            return {'status':'COMMITTED','order_id':row[11],
+                    'receipt_id':group_decision_receipts.find(db,group_id,'ORDER_PLACED',checkout_id),
+                    'replayed':True,'simulated':True}
         if now>=row[10] or row[7]!=_digest(session) or row[8]!=_digest(bearer):raise groups.GroupConflict('Checkout expired or session changed.')
         if (row[9],stage) not in (('REVIEW','order'),('HIGH_VALUE','high_value')):raise groups.GroupConflict('Approval stage changed.')
         try:
@@ -118,6 +121,9 @@ def approve(path,uid,bearer,session,group_id,checkout_id,stage,acknowledgement=N
             return {'status':'HIGH_VALUE_APPROVAL_REQUIRED','checkout_id':checkout_id,'total_paise':total,'simulated':True}
         if stage=='high_value' and (total<=commerce.HIGH_VALUE_PAISE or type(acknowledgement) is not int or acknowledgement!=total):
             raise groups.GroupConflict('Confirm the exact high-value total.')
+        from backend import group_decision_receipts
+        evidence=group_decision_receipts.capture(db,uid,group_id,row[0],slots,assignment,event='ORDER_PLACED',operation_ref=checkout_id,
+            approvals=[{'type':'HOST_EXPLICIT_APPROVAL','high_value':total>commerce.HIGH_VALUE_PAISE}])
         order_id=secrets.token_urlsafe(18)
         db.execute('INSERT INTO orders(id,user_id,confirmation_hash,snapshot,placed_at) VALUES(?,?,?,?,?)',(order_id,uid,row[6],row[5],now))
         if db.execute('UPDATE confirmations SET consumed=1 WHERE token_hash=? AND user_id=? AND consumed=0',(row[6],uid)).rowcount!=1:
@@ -129,12 +135,14 @@ def approve(path,uid,bearer,session,group_id,checkout_id,stage,acknowledgement=N
             raise groups.GroupConflict('Group changed.')
         if db.execute("UPDATE group_checkouts_v1 SET state='COMMITTED',order_id=? WHERE checkout_id=? AND state=?",(order_id,checkout_id,row[9])).rowcount!=1:
             raise groups.GroupConflict('Checkout changed.')
-        return {'status':'COMMITTED','order_id':order_id,'replayed':False,'simulated':True}
+        receipt=group_decision_receipts.store(db,evidence)
+        return {'status':'COMMITTED','order_id':order_id,'receipt_id':receipt,'replayed':False,'simulated':True}
 
 
-def status(path,uid,group_id,checkout_id):
+def status(path,uid,group_id,checkout_id,*,bearer_digest=None):
     """Read committed evidence only; absence never establishes noncommit."""
     with closing(connect(path,mode='ro')) as db:
+        db.execute('BEGIN');groups._authority(db,uid,bearer_digest)
         row=db.execute('''SELECT c.state,c.order_id,c.host_user_id,c.confirmation_hash FROM group_checkouts_v1 c
             JOIN collaborative_members_v1 m ON m.group_id=c.group_id AND m.user_id=?
             WHERE c.group_id=? AND c.checkout_id=?''',(uid,group_id,checkout_id)).fetchone()
@@ -144,8 +152,9 @@ def status(path,uid,group_id,checkout_id):
         return {'status':'COMMITTED','order_id':row[1],'simulated':True}
 
 
-def recent(path,uid,group_id):
+def recent(path,uid,group_id,*,bearer_digest=None):
     with closing(connect(path,mode='ro')) as db:
+        db.execute('BEGIN');groups._authority(db,uid,bearer_digest)
         if not db.execute('SELECT 1 FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',(group_id,uid)).fetchone():raise groups.GroupConflict('Group unavailable.')
         rows=db.execute('''SELECT c.checkout_id,c.order_id,c.host_user_id,c.confirmation_hash FROM group_checkouts_v1 c
             JOIN group_order_members_v1 m ON m.order_id=c.order_id AND m.user_id=?
@@ -154,8 +163,9 @@ def recent(path,uid,group_id):
                           else {'checkout_id':checkout,'status':'UNKNOWN'} for checkout,order,host,confirmation in rows]}
 
 
-def track(path,uid,group_id,order_id,*,now=None):
+def track(path,uid,group_id,order_id,*,now=None,bearer_digest=None):
     with closing(connect(path,mode='ro')) as db:
+        db.execute('BEGIN');groups._authority(db,uid,bearer_digest)
         row=db.execute('''SELECT o.id,o.snapshot,o.placed_at,o.cancelled_at,c.checkout_id,c.host_user_id,c.confirmation_hash FROM orders o
             JOIN group_order_members_v1 g ON g.order_id=o.id JOIN collaborative_members_v1 m ON m.group_id=g.group_id AND m.user_id=g.user_id
             JOIN group_checkouts_v1 c ON c.order_id=o.id AND c.group_id=g.group_id

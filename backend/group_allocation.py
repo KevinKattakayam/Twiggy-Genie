@@ -33,7 +33,7 @@ def _bounded_assignment(selected,indexes,slots):
     return tuple(positions)
 
 
-def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repair=False):
+def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repair=False,bearer_digest=None):
     if (not isinstance(slots,list) or not slots or len(slots)>20 or type(max_combinations) is not int
             or not 1<=max_combinations<=1000):raise groups.GroupConflict('Invalid group allocation request.')
     for slot in slots:
@@ -43,7 +43,7 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repa
                 or any(not isinstance(x,str) or not 1<=len(x)<=120 for x in slot['candidates'])):
             raise groups.GroupConflict('Invalid group allocation request.')
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');group=groups._group(db,uid,group_id,expected_revision,host=True)
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest);group=groups._group(db,uid,group_id,expected_revision,host=True)
         members=db.execute('SELECT user_id,member_id FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall()
         ids=[s['member_id'] for s in slots]
         if set(ids)!={m[1] for m in members}:
@@ -170,11 +170,11 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repa
         return output
 
 
-def repair(path,uid,group_id,expected_revision,slots,*,max_combinations=1000):
+def repair(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,bearer_digest=None):
     """Read-only repair review using the bounded solver and current-state verifier.
 
     At least one explicit slot per member; supports up to 20 slots and portions.
     Captured bindings must be reverified before any later consequential action.
     This function does not apply choices or grant participant/checkout approval.
     """
-    return plan(path,uid,group_id,expected_revision,slots,max_combinations=max_combinations,_repair=True)
+    return plan(path,uid,group_id,expected_revision,slots,max_combinations=max_combinations,_repair=True,bearer_digest=bearer_digest)

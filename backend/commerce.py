@@ -264,9 +264,12 @@ def cart_for_review(user, conf, items, restaurants, reason):
     }
 
 
-def update_cart(db_path, uid, restaurants, dish_id, quantity, operation, replace_dish_id, budget_paise, request_allergens, max_eta_minutes, reset_constraints, expected_cart_version=None, per_item_budget_paise=None, clear_per_item_budget=False, request_diet=None, spice_required=False, clear_spice=False, min_spice_level=None, max_spice_level=None, operation_id=None, workflow_id=None):
+def update_cart(db_path, uid, restaurants, dish_id, quantity, operation, replace_dish_id, budget_paise, request_allergens, max_eta_minutes, reset_constraints, expected_cart_version=None, per_item_budget_paise=None, clear_per_item_budget=False, request_diet=None, spice_required=False, clear_spice=False, min_spice_level=None, max_spice_level=None, operation_id=None, workflow_id=None, *, bearer_digest=None):
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Rejected('Authorization expired or revoked.')
         journal_hash=None
         if operation_id is not None or workflow_id is not None:
             import re
@@ -443,20 +446,28 @@ def update_cart(db_path, uid, restaurants, dish_id, quantity, operation, replace
                     'result_cart_version':conf['version'],'replayed':False}}
         return result
 
-def cart_operation_status(db_path,uid,operation_id):
+def cart_operation_status(db_path,uid,operation_id,*,bearer_digest=None):
     """Owner-scoped committed evidence; absence never proves noncommitment."""
     import re
     if not isinstance(operation_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id):
         raise Rejected('Invalid operation identity.')
     with closing(connect(db_path)) as db:
+        if bearer_digest is not None:
+            db.execute('BEGIN')
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Rejected('Authorization expired or revoked.')
         row=db.execute('SELECT result_version FROM cart_operations_v1 WHERE user_id=? AND operation_id=?',
                        (uid,operation_id)).fetchone()
         if not row:return {'status':'UNKNOWN'}
         return {'status':'COMMITTED','operation_id':operation_id,'result_cart_version':row[0]}
 
 
-def view(db_path, uid, restaurants):
+def view(db_path, uid, restaurants, *, bearer_digest=None):
     with closing(connect(db_path)) as db, db:
+        if bearer_digest is not None:
+            db.execute('BEGIN IMMEDIATE')
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Rejected('Authorization expired or revoked.')
         user, conf, items, restaurants = profile(db, uid), settings(db, uid), rows(db, uid), catalog(db)
         try:
             return snapshot(user, conf, items, restaurants, require_items=False)
@@ -471,9 +482,12 @@ def assert_meal_allocation_current(db, uid):
     if state['status'] not in ('NONE', 'CONSISTENT'):
         raise Rejected('The accepted meal allocation needs reconciliation before checkout.')
 
-def preview(db_path, uid, restaurants, now=None):
+def preview(db_path, uid, restaurants, now=None, *, bearer_digest=None):
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Rejected('Authorization expired or revoked.')
         try:
             contract_recovery.assert_clear(db, uid)
         except contract_recovery.Pending as error:
@@ -494,10 +508,13 @@ def preview(db_path, uid, restaurants, now=None):
             db.execute('INSERT INTO confirmation_recovery_bindings VALUES(?,?,?,?)', (sha256(token.encode()).hexdigest(),recovery_binding['deployment'],recovery_binding['database'],recovery_binding['epoch']))
         return {'confirmation_id':token, 'expires_at':timestamp(expiry), 'preview':snap, 'high_value_acknowledgement_required':snap['total_paise'] > HIGH_VALUE_PAISE, 'warnings':['Synthetic development data; fees and taxes are not modelled.', 'Menu data cannot rule out cross-contact.', 'A preview does not prove human approval.']}
 
-def place(db_path, uid, restaurants, confirmation_id, acknowledgement=None, now=None, *, workflow_authority=None):
+def place(db_path, uid, restaurants, confirmation_id, acknowledgement=None, now=None, *, workflow_authority=None, bearer_digest=None):
     digest = sha256(confirmation_id.encode()).hexdigest()
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Rejected('Authorization expired or revoked.')
         try:
             contract_recovery.assert_clear(db, uid)
         except contract_recovery.Pending as error:
@@ -559,10 +576,15 @@ def order_status(row, now):
         state = 'CANCELLED'
     return {'order_id':order_id, 'state':state, 'timeline':timeline, 'snapshot':json.loads(stored), 'simulated':True}
 
-def track(db_path, uid, order_id, now=None, cancel=False):
+def track(db_path, uid, order_id, now=None, cancel=False, *, bearer_digest=None):
     with closing(connect(db_path)) as db, db:
         if cancel:
             db.execute('BEGIN IMMEDIATE')
+        elif bearer_digest is not None:
+            db.execute('BEGIN')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Rejected('Authorization expired or revoked.')
         now = time.time() if now is None else now
         row = db.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE id=? AND user_id=?', (order_id,uid)).fetchone()
         if not row:
@@ -582,9 +604,13 @@ def track(db_path, uid, order_id, now=None, cancel=False):
         current['local_event_delivery']=order_lifecycle_outbox.status_in_transaction(db,uid,order_id)['status']
         return current
 
-def find_order_by_confirmation(db_path, uid, confirmation_id):
+def find_order_by_confirmation(db_path, uid, confirmation_id, *, bearer_digest=None):
     """Read-only recovery: absence does not establish that placement cannot still commit."""
     digest = sha256(confirmation_id.encode()).hexdigest()
     with closing(connect(db_path)) as db:
+        if bearer_digest is not None:
+            db.execute('BEGIN')
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Rejected('Authorization expired or revoked.')
         row = db.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE confirmation_hash=? AND user_id=?', (digest, uid)).fetchone()
         return order_status(row, time.time()) if row else None

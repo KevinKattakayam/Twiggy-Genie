@@ -60,10 +60,13 @@ def dispatch(path,uid,operation_id):
         db.execute("UPDATE order_cancellation_operations_v1 SET state='DISPATCH_PENDING',updated_at=? WHERE user_id=? AND operation_id=?",(time.time(),uid,operation_id))
 
 
-def apply(path,uid,operation_id,workflow,order_id):
+def apply(path,uid,operation_id,workflow,order_id,*,bearer_digest=None):
     cart_lifecycle.identity(operation_id);digest=_fingerprint(workflow,order_id)
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Conflict('Authorization expired or revoked.')
         row=db.execute('SELECT request_hash,recovery_binding,worker_digest,fence,bearer_digest,state,cancelled_at FROM order_cancellation_operations_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone()
         if not row or row[0]!=digest or row[1]!=_binding(db):raise Conflict('Cancellation identity unavailable or stale.')
         order=db.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE id=? AND user_id=?',(order_id,uid)).fetchone()

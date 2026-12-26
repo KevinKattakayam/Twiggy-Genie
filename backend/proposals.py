@@ -554,10 +554,13 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                 'candidate_combinations':result.get('candidate_combinations')}
 
 
-def apply(db_path, uid, token, *, now=None, workflow_authority=None):
+def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_digest=None):
     digest = sha256(token.encode()).hexdigest()
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise commerce.Rejected('Authorization expired or revoked.')
         from backend import approval_workflow_fences
         try:workflow_authority=approval_workflow_fences.validate(db,uid,'proposal',digest,workflow_authority)
         except approval_workflow_fences.FenceConflict:raise commerce.Rejected('Workflow lease is stale or cancelled.') from None

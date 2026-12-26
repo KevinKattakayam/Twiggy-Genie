@@ -104,11 +104,14 @@ def dispatch(path, uid, operation_id):
                    (int(time.time()), uid, operation_id))
 
 
-def apply(path, uid, operation_id, workflow, dish, quantity, operation, version, *, require_lease=False):
+def apply(path, uid, operation_id, workflow, dish, quantity, operation, version, *, require_lease=False, bearer_digest=None):
     cart_lifecycle.identity(operation_id)
     request_hash = _request(workflow, dish, quantity, operation, version)
     with closing(connect(path, mode='rw')) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Conflict('Authorization expired or revoked.')
         row = db.execute('SELECT request_hash,state,recovery_binding,worker_digest,fence,result_version,result_quantity '
                          'FROM cart_edit_dispatch_v1 WHERE user_id=? AND operation_id=?', (uid, operation_id)).fetchone()
         if not row or row[0] != request_hash:
@@ -164,10 +167,14 @@ def apply(path, uid, operation_id, workflow, dish, quantity, operation, version,
                                       'replayed': False}}
 
 
-def inspect(path, uid, operation_id):
+def inspect(path, uid, operation_id, *, bearer_digest=None):
     """Read owner-bound committed evidence; absence is not proof of noncommit."""
     cart_lifecycle.identity(operation_id)
     with closing(connect(path, mode='ro')) as db:
+        if bearer_digest is not None:
+            db.execute('BEGIN')
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Conflict('Authorization expired or revoked.')
         row = db.execute('SELECT state,result_version,result_quantity FROM cart_edit_dispatch_v1 WHERE user_id=? AND operation_id=?',
                          (uid, operation_id)).fetchone()
         if not row or row[0] not in ('COMMITTED_PENDING_ACK', 'COMMITTED'):
@@ -176,11 +183,14 @@ def inspect(path, uid, operation_id):
                 'result_cart_version': row[1], 'result_quantity': row[2]}
 
 
-def reconcile(path, uid, operation_id):
+def reconcile(path, uid, operation_id, *, bearer_digest=None):
     """Close an identity under the same SQLite write lock as its mutation."""
     cart_lifecycle.identity(operation_id)
     with closing(connect(path, mode='rw')) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Conflict('Authorization expired or revoked.')
         row = db.execute('SELECT state,recovery_binding,result_version,result_quantity FROM cart_edit_dispatch_v1 '
                          'WHERE user_id=? AND operation_id=?', (uid, operation_id)).fetchone()
         if not row:

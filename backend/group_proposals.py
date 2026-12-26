@@ -88,9 +88,9 @@ def create(path,uid,bearer,group_id,revision,slots,assignment,expected_bindings,
                    (proposal_id,group_id,uid,group[1],_canonical(bindings),_fingerprint(db,group_id),_canonical(slots),_canonical(assignment),digest,'PREPARED',None,stamp+TTL,stamp))
         return {'proposal_id':proposal_id,'status':'PREPARED','expires_at':stamp+TTL,'affected_members':len(changes),'subtotal_paise':checked['subtotal_paise'],'checkout_authorization':'NOT_GRANTED'}
 
-def inspect(path,uid,group_id,proposal_id,*,now=None):
+def inspect(path,uid,group_id,proposal_id,*,now=None,bearer_digest=None):
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');row=_state(db,uid,group_id,proposal_id,now=now)
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest);row=_state(db,uid,group_id,proposal_id,now=now)
         if row[7]=='COMMITTED':return {'proposal_id':proposal_id,'status':'COMMITTED','result_revision':row[8],'checkout_authorization':'NOT_GRANTED'}
         slots,assignment,checked=_validate(db,uid,group_id,row);changes=_changes(db,group_id,slots,assignment)
         approved={x[0] for x in db.execute('SELECT user_id FROM group_proposal_approvals_v1 WHERE proposal_id=?',(proposal_id,)).fetchall()}
@@ -99,9 +99,9 @@ def inspect(path,uid,group_id,proposal_id,*,now=None):
                 'approval_required':any(item['user_id']==uid and uid not in approved for item in changes),
                 'all_approved':all(item['user_id'] in approved for item in changes),'expires_at':row[9],'checkout_authorization':'NOT_GRANTED'}
 
-def list_active(path,uid,group_id):
+def list_active(path,uid,group_id,*,bearer_digest=None):
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');groups._id(group_id)
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest);groups._id(group_id)
         if not db.execute('SELECT 1 FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',(group_id,uid)).fetchone():raise groups.GroupConflict('Group unavailable.')
         rows=db.execute("SELECT proposal_id FROM group_proposals_v1 WHERE group_id=? AND (state='COMMITTED' OR (state='PREPARED' AND expires_at>? AND EXISTS(SELECT 1 FROM collaborative_groups_v1 g WHERE g.group_id=group_proposals_v1.group_id AND g.state='ACTIVE'))) ORDER BY created_at DESC LIMIT 10",(group_id,time.time())).fetchall()
     return {'proposal_ids':[row[0] for row in rows]}
@@ -121,10 +121,17 @@ def apply(path,uid,bearer,group_id,proposal_id,*,now=None):
     stamp=time.time() if now is None else now
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE');_actor(db,uid,bearer);row=_state(db,uid,group_id,proposal_id,host=True,now=stamp)
-        if row[7]=='COMMITTED':return {'status':'COMMITTED','proposal_id':proposal_id,'result_revision':row[8],'replayed':True,'checkout_authorization':'NOT_GRANTED'}
+        if row[7]=='COMMITTED':
+            from backend import group_decision_receipts
+            return {'status':'COMMITTED','proposal_id':proposal_id,'result_revision':row[8],
+                    'receipt_id':group_decision_receipts.find(db,group_id,'PROPOSAL_APPLIED',proposal_id),
+                    'replayed':True,'checkout_authorization':'NOT_GRANTED'}
         slots,assignment,_=_validate(db,uid,group_id,row);changes=_changes(db,group_id,slots,assignment)
         approvals=dict(db.execute('SELECT user_id,selection_revision FROM group_proposal_approvals_v1 WHERE proposal_id=?',(proposal_id,)).fetchall())
         if any(approvals.get(item['user_id'])!=item['selection_revision'] for item in changes):raise groups.GroupConflict('Each affected participant must approve.')
+        from backend import group_decision_receipts
+        approval_refs=[{'member_id':item['member_id'],'user_id':item['user_id'],'selection_revision':item['selection_revision']} for item in changes]
+        evidence=group_decision_receipts.capture(db,uid,group_id,row[1],slots,assignment,event='PROPOSAL_APPLIED',operation_ref=proposal_id,approvals=approval_refs)
         for item in changes:
             db.execute('DELETE FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,item['user_id']))
             db.executemany('INSERT INTO collaborative_selections_v1 VALUES(?,?,?,?,?)',[(group_id,item['user_id'],choice['dish_id'],choice['quantity'],int(choice['locked'])) for choice in item['after_items']])
@@ -132,4 +139,5 @@ def apply(path,uid,bearer,group_id,proposal_id,*,now=None):
         db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
         result=row[1]+1
         db.execute("UPDATE group_proposals_v1 SET state='COMMITTED',result_revision=? WHERE proposal_id=? AND state='PREPARED'",(result,proposal_id))
-        return {'status':'COMMITTED','proposal_id':proposal_id,'result_revision':result,'replayed':False,'checkout_authorization':'NOT_GRANTED'}
+        receipt=group_decision_receipts.store(db,evidence)
+        return {'status':'COMMITTED','proposal_id':proposal_id,'result_revision':result,'receipt_id':receipt,'replayed':False,'checkout_authorization':'NOT_GRANTED'}

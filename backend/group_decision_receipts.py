@@ -1,0 +1,225 @@
+"""Private, unsigned captured-state group evidence; never grants authority.
+
+Every capture and its operation share a SQLite transaction. Independent
+verification uses the allocation verifier and captured facts, not solver
+flags. Member policy and location are not returned to any group participant.
+Hashes detect inconsistencies but do not establish authenticity or signatures.
+"""
+from collections import Counter
+from contextlib import closing
+from hashlib import sha256
+import json
+import secrets
+import time
+from backend import allocation_verifier, collaborative_groups as groups, commerce, group_allocation_verifier, request_intelligence
+from backend.dev_api import connect
+
+MAX_BYTES=4000000
+_RESTAURANT=('id','city','open','latitude','longitude')
+_DISH=('id','available','kind','jain_friendly','allergens','price_paise','spice_level','prep_minutes')
+
+
+def _canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False)
+def _digest(value):return sha256(_canonical(value).encode()).hexdigest()
+
+
+def capture(db,uid,group_id,revision,slots,assignment,*,event,operation_ref,approvals=None):
+    """Construct bounded private evidence while the caller holds its write lock."""
+    from backend.recovery_admission import require_admitted
+    require_admitted(db)
+    if not db.in_transaction or event not in ('PROPOSAL_APPLIED','ORDER_PLACED'):
+        raise groups.GroupConflict('Group evidence unavailable.')
+    check=group_allocation_verifier.verify_in_transaction(db,uid,group_id,revision,slots,assignment)
+    if check['status']!='VERIFIED':raise groups.GroupConflict('Group evidence cannot be verified.')
+    group=groups._group(db,uid,group_id,revision,host=True)
+    binding=group_allocation_verifier.current_bindings(db,uid,group_id,revision)
+    all_catalog=commerce.catalog(db);selected=set(assignment);catalog=[]
+    counts=Counter(d['id'] for r in all_catalog for d in r['dishes'])
+    if any(counts.get(d)!=1 for d in selected):raise groups.GroupConflict('Group evidence is ambiguous.')
+    for restaurant in all_catalog:
+        dishes=[{k:d[k] for k in _DISH if k in d} for d in restaurant['dishes'] if d['id'] in selected]
+        if dishes:catalog.append({**{k:restaurant[k] for k in _RESTAURANT if k in restaurant},'dishes':dishes})
+    participants=[]
+    for member_uid,member_id,budget in db.execute('SELECT user_id,member_id,budget_paise FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall():
+        pairs=[(s,d) for s,d in zip(slots,assignment) if s['member_id']==member_id]
+        user=commerce.profile(db,member_uid);conf=commerce.settings(db,member_uid)
+        if budget is not None:conf['budget_paise']=min(budget,conf['budget_paise'] if conf['budget_paise'] is not None else user['budget']*100)
+        requirements=groups._requirements(db,member_uid,group_id)
+        expected_quantity=None
+        if requirements['revision']:
+            state,_=groups._validated_requirements(requirements['values'],requirements['revision'])
+            effective=request_intelligence.compose(user,conf,state)
+            if effective['status']!='READY':raise groups.GroupConflict('Group evidence needs review.')
+            expected_quantity=effective['quantity']
+            levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
+            if effective['diet_requirements']:conf['request_diet']=max(effective['diet_requirements'],key=lambda x:levels[x])
+            conf['request_allergens']=effective['allergens']
+            for field in ('budget_paise','per_item_budget_paise','min_spice_level','max_spice_level','max_eta_minutes'):
+                conf[field]=effective[field]
+        # Coordinates are needed only when an explicit time constraint must be rechecked.
+        safe_user={k:user.get(k) for k in ('diet','allergens','budget','city')}
+        safe_user.update({k:user.get(k) if conf.get('max_eta_minutes') is not None else None for k in ('latitude','longitude')})
+        before=[{'dish_id':dish,'quantity':quantity,'locked':bool(locked)} for dish,quantity,locked in db.execute(
+            'SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? ORDER BY dish_id',(group_id,member_uid)).fetchall()]
+        locks=[{'dish_id':item['dish_id'],'quantity':item['quantity']} for item in before if item['locked']]
+        participants.append({'member_id':member_id,'user_id':member_uid,'policy':safe_user,'constraints':conf,
+          'slots':[{'quantity':s['quantity'],'requirements':{}} for s,_ in pairs],
+          'assignment':[d for _,d in pairs],'before':before,'locked':locks,'expected_quantity':expected_quantity})
+    from backend import group_proposals
+    payload={'version':1,'event':event,'group_id':group_id,'operation_ref':operation_ref,
+             'group_revision':revision,'bindings':binding,'shared_budget_paise':group[2],
+             'account_fingerprint':group_proposals._fingerprint(db,group_id),
+             'participants':participants,'catalog':catalog,'subtotal_paise':check['subtotal_paise'],
+             'approval_references':approvals or [],'solver_status':'NOT_CAPTURED',
+             'authorization':'NOT_GRANTED','authenticity':'NOT_ESTABLISHED',
+             'evidence_scope':'CAPTURED_SELECTED_FACTS_ONLY','created_at':time.time()}
+    if _verify(payload)!='VERIFIED':raise groups.GroupConflict('Group evidence failed independent verification.')
+    return payload
+
+
+def _verify(payload):
+    """Recompute participant and shared constraints from captured facts."""
+    try:
+        if payload['version']!=1 or payload['event'] not in ('PROPOSAL_APPLIED','ORDER_PLACED'):
+            return 'UNSUPPORTED'
+        members=payload['participants'];catalog=payload['catalog']
+        if not isinstance(members,list) or not 1<=len(members)<=20:return 'INVALID'
+        if len({m['member_id'] for m in members})!=len(members):return 'INVALID'
+        if any(type(m['user_id']) is not int for m in members) or len({m['user_id'] for m in members})!=len(members):return 'INVALID'
+        if sum(sum(s['quantity'] for s in m['slots']) for m in members)>20:return 'INVALID'
+        prices=Counter(d['id'] for r in catalog for d in r['dishes']);total=0;restaurant_ids=set()
+        restaurants={d['id']:r['id'] for r in catalog for d in r['dishes']}
+        for m in members:
+            choices=m['assignment'];slots=m['slots']
+            if len(choices)!=len(slots) or not choices or len(set(choices))!=len(choices):return 'INVALID'
+            if any(prices.get(d)!=1 for d in choices):return 'INVALID'
+            restaurant_ids.update(restaurants[d] for d in choices)
+            chosen={d:s['quantity'] for s,d in zip(slots,choices)}
+            if sorted((x['dish_id'],x['quantity']) for x in m['locked'])!=sorted((x['dish_id'],x['quantity']) for x in m['before'] if x['locked']):return 'INVALID'
+            if any(chosen.get(lock['dish_id'])!=lock['quantity'] for lock in m['locked']):return 'INVALID'
+            if m['expected_quantity'] is not None and sum(chosen.values())!=m['expected_quantity']:return 'INVALID'
+            result=allocation_verifier.verify(m['policy'],m['constraints'],catalog,slots,choices)
+            if result['status']!='VERIFIED' or type(result['subtotal_paise']) is not int:return 'INVALID'
+            total+=result['subtotal_paise']
+        if len(restaurant_ids)!=1 or total!=payload['subtotal_paise']:return 'INVALID'
+        if payload['shared_budget_paise'] is not None and total>payload['shared_budget_paise']:return 'INVALID'
+        approvals=payload['approval_references']
+        if not isinstance(approvals,list):return 'INVALID'
+        if payload['event']=='ORDER_PLACED':
+            if approvals!=[{'type':'HOST_EXPLICIT_APPROVAL','high_value':total>commerce.HIGH_VALUE_PAISE}]:return 'INVALID'
+            if any(sorted((i['dish_id'],i['quantity']) for i in m['before'])!=sorted(zip(m['assignment'],(s['quantity'] for s in m['slots']))) for m in members):return 'INVALID'
+        else:
+            known={m['member_id'] for m in members}
+            if not approvals or any(set(a)!={'member_id','user_id','selection_revision'} or a['member_id'] not in known
+                                    or type(a['user_id']) is not int or type(a['selection_revision']) is not int for a in approvals):return 'INVALID'
+            if len({a['member_id'] for a in approvals})!=len(approvals) or len({a['user_id'] for a in approvals})!=len(approvals):return 'INVALID'
+            prior={b['member_id']:b for b in payload['bindings']['members']}
+            required={(m['member_id'],m['user_id'],prior[m['member_id']]['selection_revision']) for m in members
+                      if sorted((i['dish_id'],i['quantity']) for i in m['before'])!=sorted(zip(m['assignment'],(s['quantity'] for s in m['slots'])))}
+            if required!={(a['member_id'],a['user_id'],a['selection_revision']) for a in approvals}:return 'INVALID'
+        return 'VERIFIED'
+    except (KeyError,TypeError,ValueError,OverflowError):return 'INVALID'
+
+
+def store(db,payload):
+    """Persist in the existing operation transaction; do not expose private facts."""
+    if not db.in_transaction or _verify(payload)!='VERIFIED':raise groups.GroupConflict('Group evidence unavailable.')
+    raw=_canonical(payload)
+    if len(raw.encode())>MAX_BYTES:raise groups.GroupConflict('Group evidence is too large.')
+    prior=db.execute('SELECT receipt_id,payload_sha256 FROM group_decision_receipts_v1 WHERE group_id=? AND event_type=? AND operation_ref=?',
+                     (payload['group_id'],payload['event'],payload['operation_ref'])).fetchone()
+    if prior:
+        if prior[1]!=_digest(payload):raise groups.GroupConflict('Group evidence conflicts with an existing operation.')
+        return prior[0]
+    rid=secrets.token_urlsafe(24)
+    db.execute('INSERT INTO group_decision_receipts_v1 VALUES(?,?,?,?,?,?,?)',
+               (rid,payload['group_id'],payload['event'],payload['operation_ref'],raw,_digest(payload),payload['created_at']))
+    db.executemany('INSERT INTO group_receipt_members_v1 VALUES(?,?,?)',
+                   [(rid,m['user_id'],m['member_id']) for m in payload['participants']])
+    return rid
+
+
+def _member(db,uid,group_id):
+    groups._id(group_id)
+    if not db.execute('SELECT 1 FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',(group_id,uid)).fetchone():
+        raise groups.GroupConflict('Group evidence unavailable.')
+
+
+def _authorize(db,uid,bearer,group_id):
+    from backend import approval_workflow_fences
+    if not isinstance(bearer,str) or not bearer or not approval_workflow_fences._bearer_current(db,uid,sha256(bearer.encode()).hexdigest()):
+        raise groups.GroupConflict('Group evidence unavailable.')
+    _member(db,uid,group_id)
+
+
+def list_receipts(path,uid,bearer,group_id):
+    with closing(connect(path,mode='ro')) as db:
+        db.execute('BEGIN');_authorize(db,uid,bearer,group_id)
+        rows=db.execute('SELECT receipt_id,event_type,created_at FROM group_decision_receipts_v1 WHERE group_id=? ORDER BY created_at DESC LIMIT 50',(group_id,)).fetchall()
+        return {'receipts':[{'receipt_id':r[0],'event':r[1],'created_at':r[2]} for r in rows]}
+
+
+def find(db,group_id,event,operation_ref):
+    row=db.execute('SELECT receipt_id FROM group_decision_receipts_v1 WHERE group_id=? AND event_type=? AND operation_ref=?',
+                   (group_id,event,operation_ref)).fetchone()
+    return row[0] if row else None
+
+
+def _captured_assignment(payload):
+    return sorted((m['member_id'],s['quantity'],dish) for m in payload['participants']
+                  for s,dish in zip(m['slots'],m['assignment']))
+
+
+def _operation_link(db,payload,receipt_id):
+    """Match private captured facts to the authoritative committed operation."""
+    try:
+        group_id=payload['group_id'];ref=payload['operation_ref'];event=payload['event']
+        membership={(r[0],r[1]) for r in db.execute('SELECT user_id,member_id FROM group_receipt_members_v1 WHERE receipt_id=?',(receipt_id,)).fetchall()}
+        if membership!={(m['user_id'],m['member_id']) for m in payload['participants']}:return False
+        if event=='PROPOSAL_APPLIED':
+            row=db.execute("SELECT slots,assignment,bindings,group_revision FROM group_proposals_v1 WHERE group_id=? AND proposal_id=? AND state='COMMITTED'",(group_id,ref)).fetchone()
+            if not row:return False
+            slots=json.loads(row[0]);assignment=json.loads(row[1]);bindings=json.loads(row[2])
+            if len(slots)!=len(assignment) or row[3]!=payload['group_revision'] or bindings!=payload['bindings']:return False
+            if sorted((slot['member_id'],slot['quantity'],dish) for slot,dish in zip(slots,assignment))!=_captured_assignment(payload):return False
+            for approval in payload['approval_references']:
+                found=db.execute('SELECT selection_revision FROM group_proposal_approvals_v1 WHERE proposal_id=? AND user_id=?',(ref,approval['user_id'])).fetchone()
+                if found!=(approval['selection_revision'],):return False
+            return True
+        from backend import group_checkout
+        row=db.execute("SELECT order_id,host_user_id,confirmation_hash,slots,assignment,bindings,group_revision,snapshot FROM group_checkouts_v1 WHERE group_id=? AND checkout_id=? AND state='COMMITTED'",(group_id,ref)).fetchone()
+        if not row or not group_checkout._committed(db,group_id,ref,*row[:3]):return False
+        slots=json.loads(row[3]);assignment=json.loads(row[4]);bindings=json.loads(row[5]);snapshot=json.loads(row[7])
+        bindings.pop('_recovery_binding',None)
+        if len(slots)!=len(assignment) or row[6]!=payload['group_revision'] or bindings!=payload['bindings']:return False
+        if sorted((slot['member_id'],slot['quantity'],dish) for slot,dish in zip(slots,assignment))!=_captured_assignment(payload):return False
+        quantities=Counter()
+        for _,quantity,dish in _captured_assignment(payload):quantities[dish]+=quantity
+        items=snapshot['items']
+        if len(items)!=len(quantities) or {item['dish_id']:item['quantity'] for item in items}!=dict(quantities):return False
+        prices={d['id']:d['price_paise'] for r in payload['catalog'] for d in r['dishes']}
+        if any(item['unit_price_paise']!=prices.get(item['dish_id']) for item in items):return False
+        return snapshot['total_paise']==snapshot['subtotal_paise']==payload['subtotal_paise']
+    except (KeyError,TypeError,ValueError,OverflowError,json.JSONDecodeError):return False
+
+
+def inspect(path,uid,bearer,group_id,receipt_id):
+    """Return only an aggregate; private participant policy stays server-side."""
+    with closing(connect(path,mode='ro')) as db:
+        db.execute('BEGIN');_authorize(db,uid,bearer,group_id)
+        row=db.execute('SELECT event_type,operation_ref,payload,payload_sha256 FROM group_decision_receipts_v1 WHERE group_id=? AND receipt_id=?',(group_id,receipt_id)).fetchone()
+        if not row:raise groups.GroupConflict('Group evidence unavailable.')
+        try:
+            if len(row[2].encode())>MAX_BYTES:raise ValueError()
+            payload=json.loads(row[2])
+            if _digest(payload)!=row[3] or payload['event']!=row[0] or payload['operation_ref']!=row[1] or payload['group_id']!=group_id:raise ValueError()
+            valid=_verify(payload)
+        except (ValueError,TypeError,KeyError,json.JSONDecodeError):return {'status':'INCONSISTENT_EVIDENCE','authorization':'NOT_GRANTED'}
+        if valid!='VERIFIED':return {'status':'INCONSISTENT_EVIDENCE','authorization':'NOT_GRANTED'}
+        linked=_operation_link(db,payload,receipt_id)
+        return {'receipt_id':receipt_id,'event':row[0],
+                'status':'VERIFIED_AGAINST_CAPTURED_EVIDENCE' if linked else 'OPERATION_EVIDENCE_MISSING',
+                'subtotal_paise':payload['subtotal_paise'],'participant_count':len(payload['participants']),
+                'catalog_revision':payload['bindings']['catalog_revision'],
+                'historical_scope':'SELECTED_FACTS_ONLY','current_state':'NOT_CHECKED',
+                'authenticity':'NOT_ESTABLISHED','authorization':'NOT_GRANTED'}

@@ -32,6 +32,14 @@ def _budget(value):
     return value
 
 
+def _authority(db,uid,bearer_digest):
+    """Check request authority under the same lock as the group operation."""
+    if bearer_digest is not None:
+        from backend import transaction_authority
+        if not transaction_authority.valid(db,uid,bearer_digest):
+            raise GroupConflict('Authorization expired or revoked.')
+
+
 def _group(db,uid,group_id,expected=None,host=False):
     _id(group_id)
     row=db.execute('''SELECT g.host_user_id,g.revision,g.shared_budget_paise,g.state,m.role,m.member_id,m.selection_revision,m.budget_paise
@@ -42,10 +50,11 @@ def _group(db,uid,group_id,expected=None,host=False):
     return row
 
 
-def create(path,uid,shared_budget_paise=None):
+def create(path,uid,shared_budget_paise=None,*,bearer_digest=None):
     budget=_budget(shared_budget_paise)
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE')
+        _authority(db,uid,bearer_digest)
         if not db.execute('SELECT 1 FROM users WHERE id=?',(uid,)).fetchone():raise GroupConflict('Account unavailable.')
         group_id=secrets.token_urlsafe(24);member_id=secrets.token_urlsafe(24)
         db.execute("INSERT INTO collaborative_groups_v1 VALUES(?,?,1,?,'ACTIVE',?)",(group_id,uid,budget,time.time()))
@@ -53,10 +62,10 @@ def create(path,uid,shared_budget_paise=None):
         return {'group_id':group_id,'member_id':member_id,'revision':1,'role':'HOST','checkout_authorization':'NOT_GRANTED'}
 
 
-def invite(path,uid,group_id,expected_revision,ttl_seconds=3600):
+def invite(path,uid,group_id,expected_revision,ttl_seconds=3600,*,bearer_digest=None):
     if type(ttl_seconds) is not int or not 60<=ttl_seconds<=604800:raise GroupConflict('Invalid invitation expiry.')
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');row=_group(db,uid,group_id,expected_revision,host=True)
+        db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);row=_group(db,uid,group_id,expected_revision,host=True)
         if db.execute('SELECT count(*) FROM collaborative_invites_v1 WHERE group_id=? AND revoked=0 AND used_by IS NULL AND expires_at>?',(group_id,time.time())).fetchone()[0]>=20:raise GroupConflict('Invitation limit reached.')
         token=secrets.token_urlsafe(32);invite_id=secrets.token_urlsafe(24);now=time.time()
         db.execute('INSERT INTO collaborative_invites_v1 VALUES(?,?,?,?,0,NULL,?)',(invite_id,group_id,sha256(token.encode()).hexdigest(),now+ttl_seconds,now))
@@ -64,11 +73,12 @@ def invite(path,uid,group_id,expected_revision,ttl_seconds=3600):
         return {'invite_id':invite_id,'token':token,'expires_at':now+ttl_seconds,'revision':row[1]+1}
 
 
-def join(path,uid,token):
+def join(path,uid,token,*,bearer_digest=None):
     if not isinstance(token,str) or not _ID.fullmatch(token):raise GroupConflict('Invitation unavailable.')
     digest=sha256(token.encode()).hexdigest()
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE')
+        _authority(db,uid,bearer_digest)
         if not db.execute('SELECT 1 FROM users WHERE id=?',(uid,)).fetchone():raise GroupConflict('Account unavailable.')
         row=db.execute('''SELECT i.group_id,i.expires_at,i.revoked,i.used_by,g.state,g.revision
             FROM collaborative_invites_v1 i JOIN collaborative_groups_v1 g ON g.group_id=i.group_id WHERE i.token_hash=?''',(digest,)).fetchone()
@@ -86,19 +96,19 @@ def join(path,uid,token):
         return {'group_id':row[0],'member_id':member_id,'role':'PARTICIPANT','revision':row[5]+1}
 
 
-def revoke(path,uid,group_id,invite_id,expected_revision):
+def revoke(path,uid,group_id,invite_id,expected_revision,*,bearer_digest=None):
     _id(invite_id)
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');row=_group(db,uid,group_id,expected_revision,host=True)
+        db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);row=_group(db,uid,group_id,expected_revision,host=True)
         if db.execute('UPDATE collaborative_invites_v1 SET revoked=1 WHERE group_id=? AND invite_id=? AND revoked=0',(group_id,invite_id)).rowcount!=1:raise GroupConflict('Invitation unavailable.')
         db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
         return {'revision':row[1]+1}
 
 
-def remove_member(path,uid,group_id,member_id,expected_revision):
+def remove_member(path,uid,group_id,member_id,expected_revision,*,bearer_digest=None):
     _id(member_id)
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');row=_group(db,uid,group_id,expected_revision,host=True)
+        db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);row=_group(db,uid,group_id,expected_revision,host=True)
         member=db.execute("SELECT user_id FROM collaborative_members_v1 WHERE group_id=? AND member_id=? AND role='PARTICIPANT'",(group_id,member_id)).fetchone()
         if not member:raise GroupConflict('Participant unavailable.')
         # Explicitly remove selections even if database foreign keys are disabled.
@@ -109,11 +119,11 @@ def remove_member(path,uid,group_id,member_id,expected_revision):
         return {'revision':row[1]+1}
 
 
-def set_budget(path,uid,group_id,expected_revision,budget_paise,*,shared=False):
+def set_budget(path,uid,group_id,expected_revision,budget_paise,*,shared=False,bearer_digest=None):
     _budget(budget_paise)
     if type(shared) is not bool:raise GroupConflict('Invalid budget scope.')
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');row=_group(db,uid,group_id,expected_revision,host=shared)
+        db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);row=_group(db,uid,group_id,expected_revision,host=shared)
         if shared:db.execute('UPDATE collaborative_groups_v1 SET shared_budget_paise=? WHERE group_id=?',(budget_paise,group_id))
         else:db.execute('UPDATE collaborative_members_v1 SET budget_paise=? WHERE group_id=? AND user_id=?',(budget_paise,group_id,uid))
         db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
@@ -150,7 +160,7 @@ def _requirements(db,uid,group_id):
     return {'requirement_id':row[0],'revision':row[1],'values':values}
 
 
-def set_requirements(path,uid,group_id,expected_revision,expected_requirements_revision,requirements):
+def set_requirements(path,uid,group_id,expected_revision,expected_requirements_revision,requirements,*,bearer_digest=None):
     """Replace only the authenticated participant's own scoped requirements.
 
     Existing selections are not automatically removed when requirements change.
@@ -160,7 +170,7 @@ def set_requirements(path,uid,group_id,expected_revision,expected_requirements_r
         raise GroupConflict('Invalid requirements revision.')
     state,values=_validated_requirements(requirements,expected_requirements_revision+1)
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');row=_group(db,uid,group_id,expected_revision)
+        db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);row=_group(db,uid,group_id,expected_revision)
         previous=_requirements(db,uid,group_id)
         if previous['revision']!=expected_requirements_revision:raise GroupConflict('Requirements changed. Refresh and try again.')
         identity=previous['requirement_id'] or secrets.token_urlsafe(24)
@@ -191,7 +201,7 @@ def _snapshot(db,uid,items,budget,restaurants,group_id):
     return commerce.snapshot(user,conf,items,restaurants,require_items=False)
 
 
-def select(path,uid,group_id,expected_revision,expected_selection_revision,items):
+def select(path,uid,group_id,expected_revision,expected_selection_revision,items,*,bearer_digest=None):
     if not isinstance(items,list) or len(items)>20:raise GroupConflict('Invalid selections.')
     choices={}
     for item in items:
@@ -200,7 +210,7 @@ def select(path,uid,group_id,expected_revision,expected_selection_revision,items
         if not isinstance(dish,str) or not 1<=len(dish)<=120 or dish in choices or type(qty) is not int or not 1<=qty<=20 or type(locked) is not bool:raise GroupConflict('Invalid selections.')
         choices[dish]=(qty,locked)
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');row=_group(db,uid,group_id,expected_revision)
+        db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);row=_group(db,uid,group_id,expected_revision)
         if type(expected_selection_revision) is not int or expected_selection_revision!=row[6]:raise GroupConflict('Selections changed. Refresh and try again.')
         old=db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,uid)).fetchall()
         for dish,qty,locked in old:
@@ -215,10 +225,10 @@ def select(path,uid,group_id,expected_revision,expected_selection_revision,items
         return {'revision':row[1]+1,'selection_revision':row[6]+1,'checkout_authorization':'NOT_GRANTED'}
 
 
-def inspect(path,uid,group_id):
+def inspect(path,uid,group_id,*,bearer_digest=None):
     # Write lock because existing commerce.settings lazily creates a settings row.
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');row=_group(db,uid,group_id)
+        db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);row=_group(db,uid,group_id)
         restaurants=commerce.catalog(db);members=[];total=0;valid=True
         for user_id,member_id,role,revision,budget in db.execute('SELECT user_id,member_id,role,selection_revision,budget_paise FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall():
             selected=db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? ORDER BY dish_id',(group_id,user_id)).fetchall()

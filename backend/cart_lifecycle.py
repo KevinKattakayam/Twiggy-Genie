@@ -85,13 +85,17 @@ def list_pending(path,uid,*,limit=20):
                 'has_more':len(rows)>limit}
 
 
-def prepare(path,uid,operation_id,workflow_id,dish_id,quantity,version,*,expected_recovery_binding=None,expected_lease=None):
+def prepare(path,uid,operation_id,workflow_id,dish_id,quantity,version,*,expected_recovery_binding=None,expected_lease=None,bearer_digest=None):
     identity(operation_id);identity(workflow_id)
     if not isinstance(dish_id,str) or not dish_id or len(dish_id)>120 or type(quantity) is not int or not 1<=quantity<=20 or type(version) is not int or version<0:
         raise Conflict('Invalid cart operation.')
     digest=fingerprint(workflow_id,dish_id,quantity,version);now=int(time.time())
     with closing(connect(path)) as db,db:
-        db.execute('BEGIN IMMEDIATE');setup(db)
+        db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Conflict('Authorization expired or revoked.')
+        setup(db)
         if expected_recovery_binding is not None and getattr(db,'recovery_binding',None)!=expected_recovery_binding:
             raise Conflict('Workflow recovery generation changed.')
         if not db.execute('SELECT 1 FROM users WHERE id=?',(uid,)).fetchone():raise Conflict('Account unavailable.')
@@ -129,21 +133,29 @@ def prepare(path,uid,operation_id,workflow_id,dish_id,quantity,version,*,expecte
         return 'PREPARED'
 
 
-def dispatch(path,uid,operation_id):
+def dispatch(path,uid,operation_id,*,bearer_digest=None):
     identity(operation_id)
     with closing(connect(path)) as db,db:
-        db.execute('BEGIN IMMEDIATE');setup(db)
+        db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Conflict('Authorization expired or revoked.')
+        setup(db)
         row=db.execute('SELECT state,workflow_id FROM cart_dispatch_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone()
         if not row or row[0] not in ('PREPARED','DISPATCH_PENDING') or not binding_matches(db,uid,operation_id) or not workflow_binding_matches(db,uid,operation_id,row[1]):
             raise Conflict('Operation cannot be dispatched.')
         db.execute("UPDATE cart_dispatch_v1 SET state='DISPATCH_PENDING',updated_at=? WHERE user_id=? AND operation_id=?",(int(time.time()),uid,operation_id))
 
 
-def reconcile(path,uid,operation_id):
+def reconcile(path,uid,operation_id,*,bearer_digest=None):
     """Atomically close a known pending identity; late dispatch is then rejected."""
     identity(operation_id)
     with closing(connect(path)) as db,db:
-        db.execute('BEGIN IMMEDIATE');setup(db)
+        db.execute('BEGIN IMMEDIATE')
+        if bearer_digest is not None:
+            from backend import transaction_authority
+            if not transaction_authority.valid(db,uid,bearer_digest):raise Conflict('Authorization expired or revoked.')
+        setup(db)
         row=db.execute('SELECT state FROM cart_dispatch_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone()
         if not row:return {'status':'UNKNOWN'}
         commit=db.execute('SELECT result_version FROM cart_operations_v1 WHERE user_id=? AND operation_id=?',(uid,operation_id)).fetchone()

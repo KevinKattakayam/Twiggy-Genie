@@ -92,9 +92,11 @@ def acknowledge(path,event,worker,fence,*,now=None):
         return {'event_id':event,'status':'DONE'}
 
 
-def customer_status(path,uid,group_id,order_id):
+def customer_status(path,uid,group_id,order_id,*,bearer_digest=None):
     """Expose only bounded local projection status to a current order member."""
     with closing(connect(path,mode='ro')) as db:
+        from backend import collaborative_groups as groups
+        db.execute('BEGIN');groups._authority(db,uid,bearer_digest)
         row=db.execute('''SELECT o.event_id,d.state,e.order_id,e.kind,e.schema_version,o.state
             FROM group_order_members_v1 gm
             JOIN collaborative_members_v1 m ON m.group_id=gm.group_id AND m.user_id=gm.user_id

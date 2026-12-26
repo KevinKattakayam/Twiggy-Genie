@@ -140,8 +140,10 @@ def status_in_transaction(db,uid,order_id):
     return {'status':'recorded'}
 
 
-def customer_status(path,uid,order_id):
+def customer_status(path,uid,order_id,*,bearer_digest=None):
     with closing(connect(path,mode='ro')) as db:
+        from backend import collaborative_groups as groups
+        db.execute('BEGIN');groups._authority(db,uid,bearer_digest)
         return status_in_transaction(db,uid,order_id)
 
 

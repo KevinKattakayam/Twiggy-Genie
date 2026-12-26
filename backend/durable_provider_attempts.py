@@ -277,3 +277,37 @@ def list_owner(path,owner_id):
                      'COMPLETED' if row[1]=='FINISHED' else
                      'RECONCILIATION_REQUIRED' if row[1]=='INTERRUPTED' else 'REQUESTED'),
                  'continuation_available':False} for row in rows]
+
+
+def usage_owner(path,owner_id,workflow_id,bearer):
+    """Read this owner's accounting evidence, never release a reservation.
+
+    Estimates are admission estimates, not a provider invoice or billing cap.
+    Unknown outcomes remain unknown even if a workflow has ended.
+    """
+    if (type(owner_id) is not int or owner_id<1 or not isinstance(workflow_id,str)
+            or not re.fullmatch(r'[A-Za-z0-9_-]{16,100}',workflow_id)
+            or not isinstance(bearer,str) or not bearer):
+        raise AdmissionError('Workflow unavailable')
+    with closing(recovery_admission.connect(path,mode='ro')) as db:
+        from backend.approval_workflow_fences import _bearer_current
+        db.execute('BEGIN')
+        if not _bearer_current(db,owner_id,hashlib.sha256(bearer.encode()).hexdigest()):
+            raise AdmissionError('Workflow unavailable')
+        if not db.execute('SELECT 1 FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=?',(workflow_id,owner_id)).fetchone():
+            raise AdmissionError('Workflow unavailable')
+        rows=db.execute('''SELECT provider,state,estimated_input,reserved_output,reported_input,reported_output
+                           FROM provider_attempts_v1 WHERE workflow_id=? ORDER BY created,attempt_id LIMIT 11''',(workflow_id,)).fetchall()
+        attempts=[]
+        for provider,state,estimated,reserved,reported_in,reported_out in rows[:10]:
+            if (provider not in ('groq','openai') or state not in ('DISPATCH_POSSIBLE','RESPONSE_RECEIVED','REPORTED','USAGE_UNKNOWN')
+                    or type(estimated) is not int or estimated<0 or type(reserved) is not int or reserved<1):
+                raise AdmissionError('Usage evidence unavailable')
+            reported=(type(reported_in) is int and type(reported_out) is int and min(reported_in,reported_out)>=0)
+            attempts.append({'provider':provider,'state':state,'estimated_input':estimated,'reserved_output':reserved,
+                             'reported_input':reported_in if state=='REPORTED' and reported else None,
+                             'reported_output':reported_out if state=='REPORTED' and reported else None,
+                             'usage_known':state=='REPORTED' and reported})
+        return {'attempts':attempts,'truncated':len(rows)>10,
+                'unknown_usage':len(rows)>10 or any(not attempt['usage_known'] for attempt in attempts),
+                'estimate_is_billing_limit':False,'automatic_release':False}

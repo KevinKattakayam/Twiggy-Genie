@@ -86,6 +86,11 @@ class CollaborationHTTPTest(unittest.TestCase):
                         self.assertEqual(member.post('/api/genie/groups/'+gid+'/proposals/'+pid+'/approve',json={}).status_code,200)
                     applied=host.post('/api/genie/groups/'+gid+'/proposals/'+pid+'/apply',json={})
                     self.assertEqual(applied.status_code,200);self.assertEqual(applied.json()['status'],'COMMITTED')
+                    proposal_receipt=applied.json()['receipt_id']
+                    first_receipt=a.get('/api/genie/groups/'+gid+'/receipts/'+proposal_receipt)
+                    self.assertEqual(first_receipt.status_code,200)
+                    self.assertEqual(first_receipt.json()['status'],'VERIFIED_AGAINST_CAPTURED_EVIDENCE')
+                    self.assertNotIn('peanut',first_receipt.text)
                     self.assertTrue(host.post('/api/genie/groups/'+gid+'/proposals/'+pid+'/apply',json={}).json()['replayed'])
                     self.assertEqual(host.post('/api/genie/groups/'+gid+'/allocation/verify',json=verification).status_code,409)
                     with sqlite3.connect(db) as sql:
@@ -145,7 +150,17 @@ class CollaborationHTTPTest(unittest.TestCase):
                     for client,credentials in zip(clients,credentials_list):self.assertEqual(client.post('/api/genie/login',json=credentials).status_code,200)
                     recovered=host.get('/api/genie/groups/'+gid+'/checkout/'+cid).json()
                     self.assertEqual(recovered['status'],'COMMITTED');order_group=recovered['order_id']
-                    self.assertTrue(host.post('/api/genie/groups/'+gid+'/checkout/'+cid+'/approve',json={'stage':'order'}).json()['replayed'])
+                    retry=host.post('/api/genie/groups/'+gid+'/checkout/'+cid+'/approve',json={'stage':'order'}).json()
+                    self.assertTrue(retry['replayed']);checkout_receipt=retry['receipt_id']
+                    receipt=b.get('/api/genie/groups/'+gid+'/receipts/'+checkout_receipt)
+                    self.assertEqual(receipt.status_code,200);self.assertEqual(receipt.json()['status'],'VERIFIED_AGAINST_CAPTURED_EVIDENCE')
+                    self.assertEqual(receipt.json()['current_state'],'NOT_CHECKED');self.assertNotIn('peanut',receipt.text)
+                    self.assertEqual(len(a.get('/api/genie/groups/'+gid+'/receipts').json()['receipts']),3)
+                    with httpx.Client(base_url=base,headers={'X-Twiggy-Request':'1'},timeout=20) as outsider:
+                        credentials={'username':'group_outsider','password':'synthetic-password-only'}
+                        self.assertEqual(outsider.post('/api/genie/signup',json={**credentials,'profile':profile}).status_code,202)
+                        self.assertEqual(outsider.post('/api/genie/login',json=credentials).status_code,200)
+                        self.assertEqual(outsider.get('/api/genie/groups/'+gid+'/receipts/'+checkout_receipt).status_code,409)
                     self.assertEqual(b.get('/api/genie/groups/'+gid+'/checkout/'+cid).json()['order_id'],order_group)
                     first_tracking=a.get('/api/genie/groups/'+gid+'/orders/'+order_group).json()
                     self.assertEqual(first_tracking['state'],'PLACED');self.assertEqual(first_tracking['local_event'],'pending')
@@ -169,6 +184,8 @@ class CollaborationHTTPTest(unittest.TestCase):
                     op=recent[0]['operation_id']
                     self.assertEqual(host.post('/api/genie/orders/cancellations/'+op+'/reconcile',json={}).json()['status'],'COMMITTED')
                     self.assertEqual(b.post('/api/genie/orders/cancellations/'+op+'/reconcile',json={}).json()['status'],'UNKNOWN')
+                    self.assertEqual(b.post('/api/genie/logout',json={}).status_code,200)
+                    self.assertEqual(b.get('/api/genie/groups/'+gid+'/receipts/'+checkout_receipt).status_code,401)
                 finally:
                     for client in clients:client.close()
             finally:
