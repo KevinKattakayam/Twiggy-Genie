@@ -1273,8 +1273,11 @@ async def group_orders(group_id: str,twiggy_session: str | None=Cookie(default=N
 
 @router.get('/groups/{group_id}/orders/{order_id}')
 async def group_order_track(group_id: str,order_id: str,twiggy_session: str | None=Cookie(default=None)):
-    from backend import group_checkout
-    return group_call(group_checkout.track,group_owner(twiggy_session),group_id,order_id)
+    from backend import group_checkout,group_outbox
+    uid=group_owner(twiggy_session)
+    result=group_call(group_checkout.track,uid,group_id,order_id)
+    result['local_event']=group_call(group_outbox.customer_status,uid,group_id,order_id)['status']
+    return result
 
 
 class GroupProposalCreate(GroupAllocationVerification):

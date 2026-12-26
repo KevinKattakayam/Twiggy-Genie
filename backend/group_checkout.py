@@ -31,8 +31,11 @@ def _current(db,uid,group_id,revision):
     slots=[];assignment=[]
     for member_uid,member_id in members:
         items=db.execute('SELECT dish_id,quantity FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? ORDER BY dish_id',(group_id,member_uid)).fetchall()
-        if len(items)!=1:raise groups.GroupConflict('Each participant needs one reviewed selection; multiple selections are not yet supported.')
-        dish,qty=items[0];slots.append({'member_id':member_id,'quantity':qty,'candidates':[dish]});assignment.append(dish)
+        if not items:raise groups.GroupConflict('Each participant needs a reviewed selection.')
+        for dish,qty in items:
+            slots.append({'member_id':member_id,'quantity':qty,'candidates':[dish]});assignment.append(dish)
+    if len(slots)>4 or sum(slot['quantity'] for slot in slots)>20:
+        raise groups.GroupConflict('Checkout currently supports at most four selections and 20 portions; reduce the review to continue.')
     checked=verifier.verify_in_transaction(db,uid,group_id,revision,slots,assignment)
     if checked['status']!='VERIFIED':raise groups.GroupConflict('The shared basket needs current review.')
     catalog=commerce.catalog(db);indexed={d['id']:(r,d) for r in catalog for d in r['dishes']}
@@ -83,7 +86,7 @@ def _committed(db,group_id,checkout_id,order_id,host_uid,confirmation_hash):
         slots=json.loads(row[0]); slot_members={slot['member_id'] for slot in slots}
         members=db.execute('SELECT user_id,member_id FROM collaborative_members_v1 WHERE group_id=?',(group_id,)).fetchall()
         mapped={row[0] for row in db.execute('SELECT user_id FROM group_order_members_v1 WHERE group_id=? AND order_id=?',(group_id,order_id)).fetchall()}
-        return bool(slots) and len(slot_members)==len(slots)==len(members) and slot_members=={member[1] for member in members} and mapped=={member[0] for member in members}
+        return bool(slots) and len(slot_members)==len(members) and slot_members=={member[1] for member in members} and mapped=={member[0] for member in members}
     except (TypeError,ValueError,KeyError):return False
 
 

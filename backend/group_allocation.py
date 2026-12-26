@@ -21,23 +21,34 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repa
         db.execute('BEGIN IMMEDIATE');group=groups._group(db,uid,group_id,expected_revision,host=True)
         members=db.execute('SELECT user_id,member_id FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall()
         ids=[s['member_id'] for s in slots]
-        if len(ids)!=len(members) or len(set(ids))!=len(ids) or set(ids)!={m[1] for m in members}:
-            raise groups.GroupConflict('Every current member needs exactly one allocation slot.')
+        if set(ids)!={m[1] for m in members}:
+            raise groups.GroupConflict('Every current member needs at least one allocation slot.')
         if len(slots)>4 or sum(s['quantity'] for s in slots)>20:
             return {'status':'UNSUPPORTED','reason':'existing_solver_capacity','authorization':'NOT_GRANTED','group_revision':group[1]}
-        original={};original_assignment=[];original_quantities=[];all_have_one=True;previous={}
+        from itertools import permutations
+        original={};original_assignment=[None]*len(slots);original_quantities=[s['quantity'] for s in slots];all_have_one=True;previous={}
         users_by_member={m[1]:m[0] for m in members}
-        for slot in slots:
-            selected=db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,users_by_member[slot['member_id']])).fetchall()
-            if len(selected)>1:return {'status':'UNSUPPORTED','reason':'multiple_selections_per_member','authorization':'NOT_GRANTED','group_revision':group[1]}
+        for member_id,member_uid in users_by_member.items():
+            indexes=[i for i,slot in enumerate(slots) if slot['member_id']==member_id]
+            selected=db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? ORDER BY dish_id',(group_id,member_uid)).fetchall()
+            if len(selected)>len(indexes):return {'status':'UNSUPPORTED','reason':'multiple_selections_per_member','authorization':'NOT_GRANTED','group_revision':group[1]}
+            if len(selected)!=len(indexes):all_have_one=False
+            for dish,quantity,_ in selected:original[dish]=original.get(dish,0)+quantity
+            # Match existing locked choices to compatible slots before scoring
+            # preservation. Never infer that an unmatched lock may be removed.
+            possible=[]
+            for positions in permutations(indexes,len(selected)):
+                if any(locked and (dish not in slots[i]['candidates'] or slots[i]['quantity']!=quantity)
+                       for (dish,quantity,locked),i in zip(selected,positions)):continue
+                score=sum(dish in slots[i]['candidates'] and slots[i]['quantity']==quantity for (dish,quantity,_),i in zip(selected,positions))
+                possible.append((score,positions))
+            if selected and not possible:
+                return {'status':'NO_VERIFIED_ALLOCATION','reason':'locked_selection','authorization':'NOT_GRANTED','group_revision':group[1]}
             if selected:
-                dish,quantity,locked=selected[0];original[dish]=original.get(dish,0)+quantity
-                previous[slot['member_id']]={'dish_id':dish,'quantity':quantity,'locked':bool(locked)}
-                original_assignment.append(dish);original_quantities.append(quantity)
-                if locked and (dish not in slot['candidates'] or slot['quantity']!=quantity):
-                    return {'status':'NO_VERIFIED_ALLOCATION','reason':'locked_selection','authorization':'NOT_GRANTED','group_revision':group[1]}
-            else:
-                all_have_one=False;original_assignment.append(None);original_quantities.append(slot['quantity'])
+                _,positions=max(possible,key=lambda x:(x[0],tuple(-i for i in x[1])))
+                for (dish,quantity,locked),index in zip(selected,positions):
+                    previous[index]={'dish_id':dish,'quantity':quantity,'locked':bool(locked)}
+                    original_assignment[index]=dish;original_quantities[index]=quantity
         if _repair and not previous:
             return {'status':'NO_PRIOR_SELECTIONS','authorization':'NOT_GRANTED','group_revision':group[1]}
         # The host's restrictions apply to their own slot via the independent
@@ -104,8 +115,8 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repa
                         before_total=None;break
                     before_total+=dish['price_paise']*old['quantity']
                 changes=[]
-                for slot,dish_id in zip(slots,result['slot_assignments']):
-                    before=previous.get(slot['member_id'])
+                for index,(slot,dish_id) in enumerate(zip(slots,result['slot_assignments'])):
+                    before=previous.get(index)
                     after={'dish_id':dish_id,'quantity':slot['quantity']}
                     preserved=bool(before and before['dish_id']==dish_id and before['quantity']==slot['quantity'])
                     changes.append({'member_id':slot['member_id'],'before':before,'after':after,
@@ -125,7 +136,7 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repa
 def repair(path,uid,group_id,expected_revision,slots,*,max_combinations=1000):
     """Read-only repair review using the bounded solver and current-state verifier.
 
-    One explicit slot per current member; supports an unselected new member.
+    At least one explicit slot per current member; supports multiple selections within the four-slot bound.
     Captured bindings must be reverified before any later consequential action.
     This function does not apply choices or grant participant/checkout approval.
     """

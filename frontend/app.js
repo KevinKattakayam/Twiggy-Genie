@@ -1931,7 +1931,7 @@ function providerLabel(provider) {
     const state=await response.json(); if (!scope || scope!==currentCartScope) throw Error('Your session changed. Open the group again.');
     groupState=state; groupScope=scope; $('group-id').value=state.group_id;
     const root=$('group-details'); root.replaceChildren();
-    root.append(node('p',`Group ${state.role.toLowerCase()} · Basket ${state.budget_status.toLowerCase().replaceAll('_',' ')} · Checkout unavailable`));
+    root.append(node('p',`Group ${state.role.toLowerCase()} · Basket ${state.budget_status.toLowerCase().replaceAll('_',' ')} · Checkout requires host review`));
     for (const member of state.members) {
       const box=node('div'); box.append(node('p',(member.mine?'Your selections':'Participant')+' · '+member.status.toLowerCase().replaceAll('_',' ')));
       for (const item of member.items) box.append(node('p',`${item.dish_id} × ${item.quantity}${item.locked?' (locked)':''}`,'fine'));
@@ -1992,7 +1992,8 @@ function providerLabel(provider) {
       const response=await fetch(`/api/genie/groups/${encodeURIComponent(state.group_id)}/proposals/${encodeURIComponent(proposalId)}`,{cache:'no-store'});
       if(!response.ok)throw Error('Review unavailable or stale.');const data=await response.json();
       reviews.replaceChildren(node('p',`Review ${data.status}. ${data.status==='COMMITTED'?'Already applied; no checkout was authorized.':'Changes require each affected participant’s approval.'}`));
-      for(const change of data.changes||[])reviews.append(node('p',`${change.mine?'Your selection':'Participant'}: ${change.before?change.before.dish_id+' × '+change.before.quantity:'none'} → ${change.after.dish_id} × ${change.after.quantity}${change.approved?' · approved':''}`,'fine'));
+      const describeItems=items=>items.length?items.map(item=>`${item.dish_id} × ${item.quantity}${item.locked?' (locked)':''}`).join(', '):'none';
+      for(const change of data.changes||[]){const before=change.before_items||[change.before].filter(Boolean),after=change.after_items||[change.after].filter(Boolean);reviews.append(node('p',`${change.mine?'Your selections':'Participant'}: ${describeItems(before)} → ${describeItems(after)}${change.approved?' · approved':''}`,'fine'));}
       if(data.approval_required){const approve=node('button','Approve my selection change','secondary');approve.type='button';approve.onclick=async()=>{try{await post(`groups/${state.group_id}/proposals/${proposalId}/approve`);await showReview(proposalId);}catch(_){$('group-status').textContent='Review expired or changed. Refresh the group.';}};reviews.append(approve);}
       if(state.role==='HOST' && data.all_approved){const apply=node('button','Apply approved group changes','secondary');apply.type='button';apply.onclick=async()=>{try{const outcome=await post(`groups/${state.group_id}/proposals/${proposalId}/apply`);await showGroup(state.group_id);$('group-status').textContent=outcome.replayed?'Changes were already applied.':'Approved group selections applied. No order was placed.';}catch(_){$('group-status').textContent='Outcome is unavailable or review changed. Check the review before retrying.';}};reviews.append(apply);}
     }
@@ -2000,17 +2001,16 @@ function providerLabel(provider) {
     root.append(listReviews,reviews);
     if (state.role==='HOST') {
       const allocation=node('form',undefined,'form-grid'), rows=[];
-      allocation.append(node('h3','Compare a group basket'),node('p','Enter candidate dish IDs and a quantity for every member. This bounded check supports up to four members with one dish per member. It does not change anyone’s selections or authorize checkout.','fine'));
+      allocation.append(node('h3','Compare a group basket'),node('p','For every participant, enter one meal slot per line: quantity, followed by candidate dish IDs separated by commas. This bounded check supports four slots and 20 portions in total. It does not change selections or authorize checkout.','fine'));
       for(const [index,member] of state.members.entries()){
-        const label=node('label',`${member.mine?'You':'Participant '+(index+1)} candidate dish IDs, comma separated `), candidates=node('input');
-        candidates.value=member.items.map(item=>item.dish_id).join(', ');candidates.maxLength=1000;label.append(candidates);
-        const qtyLabel=node('label','Portions '),quantity=node('input');quantity.type='number';quantity.min='1';quantity.max='20';quantity.value=String(member.items.length===1?member.items[0].quantity:1);qtyLabel.append(quantity);
-        allocation.append(label,qtyLabel);rows.push({member,candidates,quantity});
+        const label=node('label',`${member.mine?'You':'Participant '+(index+1)} meal slots `), candidates=node('textarea');
+        candidates.value=member.items.map(item=>`${item.quantity}, ${item.dish_id}`).join('\n')||'1, ';candidates.maxLength=1000;candidates.rows=2;label.append(candidates);
+        allocation.append(label);rows.push({member,candidates});
       }
       const resultArea=node('div');resultArea.setAttribute('aria-live','polite');
       const planButton=node('button','Check allocation','secondary');planButton.value='allocation';const repairButton=node('button','Check repair','secondary');repairButton.value='repair';allocation.append(planButton,repairButton,resultArea);
       allocation.onsubmit=async event=>{event.preventDefault();if(!groupReady())return;try{
-        const slots=rows.map(({member,candidates,quantity})=>({member_id:member.member_id,quantity:Number(quantity.value),candidates:candidates.value.split(',').map(x=>x.trim()).filter(Boolean)}));
+        const slots=rows.flatMap(({member,candidates})=>{const lines=candidates.value.split('\n').map(x=>x.trim()).filter(Boolean);if(!lines.length)throw Error('Include every participant.');return lines.map(line=>{const [quantity,...choices]=line.split(',').map(x=>x.trim());if(!/^[1-9]\d*$/.test(quantity)||!choices.length||choices.some(x=>!x))throw Error('Invalid meal slot.');return {member_id:member.member_id,quantity:Number(quantity),candidates:choices};});});
         const mode=event.submitter?.value==='repair'?'repair':'allocation';
         const result=await post(`groups/${state.group_id}/${mode}`,{expected_revision:groupState.revision,slots,max_combinations:1000});
         resultArea.replaceChildren(node('p',`Allocation: ${result.status}. ${result.reason||''}`));
@@ -2076,7 +2076,7 @@ function providerLabel(provider) {
     const response=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders`,{cache:'no-store'});if(!response.ok)throw Error('Group orders unavailable.');
     const data=await response.json();if(!data.orders.length)root.append(node('p','No committed group order is available.','fine'));
     for(const entry of data.orders){if(entry.status!=='COMMITTED'){root.append(node('p','An order needs reconciliation.','fine'));continue;}
-      const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const tracked=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();root.append(node('p',`Simulated order: ${info.state}. No payment or delivery.`));}catch(_){announce('Group order status unavailable.');}};root.append(button);}
+      const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const tracked=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();const localEvent={pending:'Local order update pending.',recorded:'Local order update recorded.',intervention_required:'Local order update needs attention.',unknown:'Local order update unavailable.'}[info.local_event]||'Local order update unavailable.';root.append(node('p',`Simulated order: ${info.state}. ${localEvent} No payment or delivery.`));}catch(_){announce('Group order status unavailable.');}};root.append(button);}
   }catch(error){announce(error.message||'Group order status unavailable.');}};
   $('group-join').onclick=async()=>{try{const g=await post('groups/join',{token:$('group-token').value.trim()});$('group-token').value='';await showGroup(g.group_id);$('group-status').textContent='Joined group.';}catch(_){$('group-status').textContent='Invitation unavailable. Sign in or request another link.';}};
   $('multilingual-form').addEventListener('submit', async event=>{

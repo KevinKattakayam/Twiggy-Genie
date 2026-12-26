@@ -52,16 +52,21 @@ def _validate(db,uid,group_id,row):
 
 def _changes(db,group_id,slots,assignment):
     changes=[]
-    for slot,dish in zip(slots,assignment):
-        member=db.execute('SELECT user_id,selection_revision FROM collaborative_members_v1 WHERE group_id=? AND member_id=?',(group_id,slot['member_id'])).fetchone()
+    member_ids=list(dict.fromkeys(slot['member_id'] for slot in slots))
+    for member_id in member_ids:
+        member=db.execute('SELECT user_id,selection_revision FROM collaborative_members_v1 WHERE group_id=? AND member_id=?',(group_id,member_id)).fetchone()
         if not member:raise groups.GroupConflict('Group changed.')
         old=db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? ORDER BY dish_id',(group_id,member[0])).fetchall()
-        if len(old)>1:raise groups.GroupConflict('Multiple selections need separate review.')
-        if old and old[0][2] and (old[0][0]!=dish or old[0][1]!=slot['quantity']):raise groups.GroupConflict('Unlock protected selections first.')
-        if not old or old[0][0]!=dish or old[0][1]!=slot['quantity']:
-            changes.append({'user_id':member[0],'member_id':slot['member_id'],'selection_revision':member[1],
-                            'before':{'dish_id':old[0][0],'quantity':old[0][1]} if old else None,
-                            'after':{'dish_id':dish,'quantity':slot['quantity']}})
+        desired=sorted((dish,slot['quantity']) for slot,dish in zip(slots,assignment) if slot['member_id']==member_id)
+        if len({dish for dish,_ in desired})!=len(desired):raise groups.GroupConflict('Duplicate participant selection.')
+        if any(locked and (dish,qty) not in desired for dish,qty,locked in old):raise groups.GroupConflict('Unlock protected selections first.')
+        if [(dish,qty) for dish,qty,_ in old]!=desired:
+            locked_ids={dish for dish,_,locked in old if locked}
+            before=[{'dish_id':dish,'quantity':qty,'locked':bool(locked)} for dish,qty,locked in old]
+            after=[{'dish_id':dish,'quantity':qty,'locked':dish in locked_ids} for dish,qty in desired]
+            changes.append({'user_id':member[0],'member_id':member_id,'selection_revision':member[1],
+                            'before':before[0] if len(before)==1 else None,'after':after[0],
+                            'before_items':before,'after_items':after})
     return changes
 
 def create(path,uid,bearer,group_id,revision,slots,assignment,expected_bindings,*,now=None):
@@ -90,7 +95,7 @@ def inspect(path,uid,group_id,proposal_id,*,now=None):
         slots,assignment,checked=_validate(db,uid,group_id,row);changes=_changes(db,group_id,slots,assignment)
         approved={x[0] for x in db.execute('SELECT user_id FROM group_proposal_approvals_v1 WHERE proposal_id=?',(proposal_id,)).fetchall()}
         return {'proposal_id':proposal_id,'status':'PREPARED','subtotal_paise':checked['subtotal_paise'],
-                'changes':[{'member_id':item['member_id'],'mine':item['user_id']==uid,'before':item['before'],'after':item['after'],'approved':item['user_id'] in approved} for item in changes],
+                'changes':[{'member_id':item['member_id'],'mine':item['user_id']==uid,'before':item['before'],'after':item['after'], 'before_items':item['before_items'],'after_items':item['after_items'],'approved':item['user_id'] in approved} for item in changes],
                 'approval_required':any(item['user_id']==uid and uid not in approved for item in changes),
                 'all_approved':all(item['user_id'] in approved for item in changes),'expires_at':row[9],'checkout_authorization':'NOT_GRANTED'}
 
@@ -122,7 +127,7 @@ def apply(path,uid,bearer,group_id,proposal_id,*,now=None):
         if any(approvals.get(item['user_id'])!=item['selection_revision'] for item in changes):raise groups.GroupConflict('Each affected participant must approve.')
         for item in changes:
             db.execute('DELETE FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,item['user_id']))
-            db.execute('INSERT INTO collaborative_selections_v1 VALUES(?,?,?,?,0)',(group_id,item['user_id'],item['after']['dish_id'],item['after']['quantity']))
+            db.executemany('INSERT INTO collaborative_selections_v1 VALUES(?,?,?,?,?)',[(group_id,item['user_id'],choice['dish_id'],choice['quantity'],int(choice['locked'])) for choice in item['after_items']])
             db.execute('UPDATE collaborative_members_v1 SET selection_revision=selection_revision+1 WHERE group_id=? AND user_id=?',(group_id,item['user_id']))
         db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
         result=row[1]+1

@@ -39,7 +39,7 @@ class CollaborationHTTPTest(unittest.TestCase):
                         self.assertEqual(client.post('/api/genie/signup',json={**credentials,'profile':profile}).status_code,202)
                         self.assertEqual(client.post('/api/genie/login',json=credentials).status_code,200)
                     host,a,b=clients
-                    created=host.post('/api/genie/groups',json={'shared_budget_paise':100000})
+                    created=host.post('/api/genie/groups',json={'shared_budget_paise':150000})
                     self.assertEqual(created.status_code,200);gid=created.json()['group_id'];revision=created.json()['revision']
                     self.assertEqual(a.get('/api/genie/groups/'+gid).status_code,409)
                     tokens=[]
@@ -64,7 +64,12 @@ class CollaborationHTTPTest(unittest.TestCase):
                     view=host.get('/api/genie/groups/'+gid).json()
                     self.assertEqual(len(view['members']),3);self.assertFalse(view['checkout_available'])
                     self.assertEqual(view['checkout_authorization'],'NOT_GRANTED')
-                    slots=[{'member_id':member['member_id'],'quantity':2 if member['member_id']==state_b['member_id'] else 1,'candidates':['d1' if member['member_id']==state_b['member_id'] else 'd4']} for member in view['members']]
+                    slots=[]
+                    for member in view['members']:
+                        if member['member_id']==state_b['member_id']:
+                            slots.extend([{'member_id':member['member_id'],'quantity':2,'candidates':['d1']},
+                                          {'member_id':member['member_id'],'quantity':1,'candidates':['d2']}])
+                        else:slots.append({'member_id':member['member_id'],'quantity':1,'candidates':['d4']})
                     allocation={'expected_revision':view['revision'],'slots':slots}
                     self.assertEqual(a.post('/api/genie/groups/'+gid+'/allocation',json=allocation).status_code,409)
                     planned=host.post('/api/genie/groups/'+gid+'/allocation',json=allocation)
@@ -86,7 +91,7 @@ class CollaborationHTTPTest(unittest.TestCase):
                     with sqlite3.connect(db) as sql:
                         stored=str(sql.execute('SELECT * FROM collaborative_invites_v1').fetchall())
                         self.assertTrue(all(token not in stored for token in tokens))
-                        self.assertEqual(sql.execute('SELECT count(*) FROM collaborative_selections_v1').fetchone()[0],3)
+                        self.assertEqual(sql.execute('SELECT count(*) FROM collaborative_selections_v1').fetchone()[0],4)
                         self.assertEqual(sql.execute('SELECT count(*) FROM group_proposals_v1 WHERE state="COMMITTED"').fetchone()[0],1)
                         self.assertEqual(sql.execute('SELECT count(*) FROM orders').fetchone()[0],0)
                     # Synthetic catalog disruption: only the unlocked participant's dish disappears.
@@ -97,7 +102,12 @@ class CollaborationHTTPTest(unittest.TestCase):
                                 if dish['id']=='d1':dish['available']=False
                         sql.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
                     current=host.get('/api/genie/groups/'+gid).json()
-                    repair_slots=[{'member_id':member['member_id'],'quantity':2 if member['member_id']==state_b['member_id'] else 1,'candidates':['d4']} for member in current['members']]
+                    repair_slots=[]
+                    for member in current['members']:
+                        if member['member_id']==state_b['member_id']:
+                            repair_slots.extend([{'member_id':member['member_id'],'quantity':2,'candidates':['d3']},
+                                                 {'member_id':member['member_id'],'quantity':1,'candidates':['d2']}])
+                        else:repair_slots.append({'member_id':member['member_id'],'quantity':1,'candidates':['d4']})
                     repaired=host.post('/api/genie/groups/'+gid+'/repair',json={'expected_revision':current['revision'],'slots':repair_slots})
                     self.assertEqual(repaired.status_code,200);repair=repaired.json()
                     self.assertEqual(repair['status'],'FEASIBLE');self.assertEqual(repair['independent_verification'],'VERIFIED')
@@ -114,7 +124,7 @@ class CollaborationHTTPTest(unittest.TestCase):
                     stale_preview=host.post('/api/genie/groups/'+gid+'/checkout',json={'expected_revision':current['revision']})
                     self.assertEqual(stale_preview.status_code,200);stale_id=stale_preview.json()['checkout_id']
                     own=b.get('/api/genie/groups/'+gid).json()
-                    changed={'expected_revision':own['revision'],'expected_requirements_revision':own['own_requirements']['revision'],'requirements':{'quantity':2}}
+                    changed={'expected_revision':own['revision'],'expected_requirements_revision':own['own_requirements']['revision'],'requirements':{'quantity':3}}
                     self.assertEqual(b.post('/api/genie/groups/'+gid+'/requirements',json=changed).status_code,200)
                     self.assertEqual(host.post('/api/genie/groups/'+gid+'/checkout/'+stale_id+'/approve',json={'stage':'order'}).status_code,409)
                     fresh=host.get('/api/genie/groups/'+gid).json()
@@ -137,7 +147,11 @@ class CollaborationHTTPTest(unittest.TestCase):
                     self.assertEqual(recovered['status'],'COMMITTED');order_group=recovered['order_id']
                     self.assertTrue(host.post('/api/genie/groups/'+gid+'/checkout/'+cid+'/approve',json={'stage':'order'}).json()['replayed'])
                     self.assertEqual(b.get('/api/genie/groups/'+gid+'/checkout/'+cid).json()['order_id'],order_group)
-                    self.assertEqual(a.get('/api/genie/groups/'+gid+'/orders/'+order_group).json()['state'],'PLACED')
+                    first_tracking=a.get('/api/genie/groups/'+gid+'/orders/'+order_group).json()
+                    self.assertEqual(first_tracking['state'],'PLACED');self.assertEqual(first_tracking['local_event'],'pending')
+                    from backend import group_outbox
+                    self.assertEqual(group_outbox.run_once(db)['status'],'DONE')
+                    self.assertEqual(a.get('/api/genie/groups/'+gid+'/orders/'+order_group).json()['local_event'],'recorded')
                     self.assertEqual(b.get('/api/genie/groups/'+gid+'/orders/'+order_group).json()['state'],'PLACED')
                     with sqlite3.connect(db) as sql:
                         self.assertEqual(sql.execute('SELECT count(*) FROM orders').fetchone()[0],1)

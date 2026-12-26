@@ -22,6 +22,7 @@ from backend.eta import dish_eta
 from backend.search import query_match
 from backend.policy import catalog_facts, evaluate, valid_price
 from backend import accounts, commerce, proposals, recovery, restore_lab
+from backend.http_observability import HTTPMetrics
 from backend.genie import router as genie_router
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -334,6 +335,7 @@ class PrivateAPIResponses:
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(PrivateAPIResponses)
+app.add_middleware(HTTPMetrics)
 web_hosts = configured_list('TWIGGY_WEB_HOSTS')
 if web_hosts:
     if '*' in web_hosts:
