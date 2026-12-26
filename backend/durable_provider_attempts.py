@@ -6,6 +6,7 @@ this module. This is not a durable conversation or independent recovery journal.
 """
 from contextlib import closing
 import hashlib
+import os
 import re
 import secrets
 import time
@@ -57,6 +58,8 @@ def create(path, workflow_id, owner_id, session_id, recovery_binding, deadline, 
         try:
             if getattr(db,'recovery_binding',None)!=recovery_binding:
                 raise AdmissionError('Recovery generation changed')
+            # Persist optional policies before any network-attempt reservation.
+            for provider in ('groq','openai'):_shared_policy(db,provider)
             db.execute('INSERT INTO provider_workflows_v1 VALUES (?,?,?,?,?,0,?,?,?,?)',
                        (workflow_id,owner_id,digest,epoch,'ACTIVE',deadline,attempts,token_limit,time.time()))
             db.commit()
@@ -75,6 +78,49 @@ def _check_lease(db, workflow_id, owner_id, lease, *, allow_cancel=False):
         from backend import workflow_lease
         try:workflow_lease.assert_current(db,workflow_id,owner_id,*lease,allow_cancel=allow_cancel)
         except workflow_lease.LeaseConflict as error:raise AdmissionError(str(error)) from None
+
+
+def _shared_policy(db,provider):
+    raw=os.environ.get('TWIGGY_'+provider.upper()+'_SHARED_TOKEN_LIMIT')
+    configured=None
+    if raw is not None:
+        if not raw.isascii() or not raw.isdecimal() or len(raw)>10 or not 1<=int(raw)<=1_000_000_000:
+            raise AdmissionError('Invalid shared provider budget')
+        configured=int(raw)
+    exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_shared_budgets_v1'").fetchone()
+    if not exists:
+        if configured is not None:raise AdmissionError('Shared provider budget migration unavailable')
+        return None
+    row=db.execute('SELECT token_limit FROM provider_shared_budgets_v1 WHERE provider=?',(provider,)).fetchone()
+    if row is None and configured is not None:
+        db.execute('INSERT INTO provider_shared_budgets_v1 VALUES(?,?,?)',(provider,configured,time.time()))
+        row=(configured,)
+    if row is None:return None
+    if configured is not None and configured!=row[0]:raise AdmissionError('Shared provider budget configuration differs')
+    return row[0]
+
+
+def _shared_admission(db,provider,estimated_input,reserved_output):
+    """Enforce a persistent provider-wide estimate under the write lock.
+
+    A stored policy survives environment removal; conflicting settings fail
+    closed. Unknown reported usage quarantines subsequent shared admissions.
+    The heuristic is not a tokenizer or an external billing cap.
+    """
+    limit=_shared_policy(db,provider)
+    if limit is None:return
+    rows=db.execute('SELECT state,estimated_input,reserved_output,reported_input,reported_output FROM provider_attempts_v1 WHERE provider=?',(provider,)).fetchall()
+    consumed=0
+    for state,estimate,reserved,reported_in,reported_out in rows:
+        if state=='USAGE_UNKNOWN':raise AdmissionError('Shared provider usage is unknown')
+        if state=='REPORTED':
+            if type(reported_in) is not int or type(reported_out) is not int or min(reported_in,reported_out)<0:
+                raise AdmissionError('Shared provider usage is unknown')
+            consumed+=reported_in+reported_out
+        elif state in ('DISPATCH_POSSIBLE','RESPONSE_RECEIVED'):
+            consumed+=estimate+reserved
+        else:raise AdmissionError('Shared provider usage is unknown')
+    if consumed+estimated_input+reserved_output>limit:raise AdmissionError('Shared provider estimate budget exhausted')
 
 
 def reserve(path, workflow_id, owner_id, session_id, recovery_binding, provider, model, estimated_input, reserved_output, *, lease=None):
@@ -100,6 +146,7 @@ def reserve(path, workflow_id, owner_id, session_id, recovery_binding, provider,
                 if any(a[0]!='REPORTED' for a in attempts):raise AdmissionError('Prior provider usage unknown')
                 consumed=sum(a[3]+a[4] for a in attempts)
                 if consumed+estimated_input+reserved_output>row[3]:raise AdmissionError('Provider estimate budget exhausted')
+            _shared_admission(db,provider,estimated_input,reserved_output)
             attempt_id=secrets.token_urlsafe(18)
             db.execute('INSERT INTO provider_attempts_v1 VALUES (?,?,?,?,?,?,?,?,?,?)',
                        (attempt_id,workflow_id,provider,model,'DISPATCH_POSSIBLE',estimated_input,reserved_output,None,None,time.time()))

@@ -300,6 +300,9 @@ async def resume_commerce_request(request_id: str, body: ResumeRequest, request:
             draft=request_store.read(DB,s['uid'],request_id)
             if draft['revision'] != body.expected_revision: raise commerce.Rejected('Request changed.')
             state=request_intelligence.RequestState.model_validate(draft['state'])
+            fields={item.field:item.value for item in state.requirements}
+            if 'budget_paise' in fields and fields.get('budget_scope') not in ('food_subtotal','per_item'):
+                return {'status':'CLARIFY','message':'Does that budget apply to the whole order or each dish?','reason':'budget_scope','selection_authorized':False}
             intent=request_intelligence.continuation_from_state(state)
             with closing(connect(DB)) as db:
                 if not food_continuation.unambiguous(intent,commerce.profile(db,s['uid']),commerce.catalog(db)):
@@ -1197,6 +1200,38 @@ class GroupSelections(GroupRevision):
     items: list[GroupChoice] = Field(max_length=20)
 
 
+class GroupAllocationSlot(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    member_id: str = Field(min_length=20,max_length=80)
+    quantity: int = Field(ge=1,le=20)
+    candidates: list[str] = Field(min_length=1,max_length=20)
+
+
+class GroupAllocationRequest(GroupRevision):
+    slots: list[GroupAllocationSlot] = Field(min_length=1,max_length=20)
+    max_combinations: int = Field(default=1000,ge=1,le=1000)
+
+
+class GroupAllocationVerification(GroupRevision):
+    slots: list[GroupAllocationSlot] = Field(min_length=1,max_length=20)
+    assignment: list[str] = Field(min_length=1,max_length=20)
+    expected_bindings: dict
+
+
+@router.post('/groups/{group_id}/allocation')
+async def group_allocation_plan(group_id: str,body: GroupAllocationRequest,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_allocation
+    guard(request,x_twiggy_request)
+    return group_call(group_allocation.plan,group_owner(twiggy_session),group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],max_combinations=body.max_combinations)
+
+
+@router.post('/groups/{group_id}/allocation/verify')
+async def group_allocation_verify(group_id: str,body: GroupAllocationVerification,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_allocation_verifier
+    guard(request,x_twiggy_request)
+    return group_call(group_allocation_verifier.verify,group_owner(twiggy_session),group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],body.assignment,expected_bindings=body.expected_bindings)
+
+
 class GroupRequirements(GroupRevision):
     expected_requirements_revision: int = Field(ge=0)
     requirements: dict
@@ -1934,7 +1969,9 @@ async def search_continuation(mcp, intent, cart, uid, expected):
         for item in cart['items'])
     if intent.max_eta_minutes is not None and cart['items']:
         existing_ok = existing_ok and cart['eta_minutes'] is not None and cart['eta_minutes'] <= intent.max_eta_minutes
+    if intent.budget_scope=='unknown':raise ValueError('Clarify the budget scope before searching.')
     args = {'food_query':intent.food_query, 'restaurant_query':intent.restaurant_query}
+    if intent.cuisine and intent.cuisine_hard:args['cuisine']=intent.cuisine
     if intent.max_eta_minutes is not None:
         args['max_eta_minutes'] = intent.max_eta_minutes
     if intent.min_spice_level is not None:
@@ -1950,6 +1987,8 @@ async def search_continuation(mcp, intent, cart, uid, expected):
         raise ValueError('search unavailable or state changed')
     restaurants = []
     for restaurant in found['data']['restaurants']:
+        if intent.cuisine and intent.cuisine_hard and intent.cuisine.casefold() not in str(restaurant.get('cuisine','')).casefold():continue
+        if intent.restaurant_requirement and intent.restaurant_hard and intent.restaurant_requirement.casefold() not in str(restaurant.get('name','')).casefold():continue
         dishes = []
         for dish in restaurant['matching_dishes']:
             eta = dish.get('eta_minutes')
@@ -1957,6 +1996,10 @@ async def search_continuation(mcp, intent, cart, uid, expected):
                 continue
             if cart['total_paise'] + intent.quantity * dish['price_paise'] > constraints['budget_paise']:
                 continue
+            if intent.budget_paise is not None:
+                if intent.budget_scope=='food_subtotal' and cart['total_paise']+intent.quantity*dish['price_paise']>intent.budget_paise:continue
+                if intent.budget_scope=='per_item' and dish['price_paise']>intent.budget_paise:continue
+            if intent.required_kind is not None and dish.get('kind')!=intent.required_kind:continue
             if sum(item['quantity'] for item in cart['items']) + intent.quantity > 20:
                 continue
             if intent.max_eta_minutes is not None and (eta is None or eta > intent.max_eta_minutes):
@@ -1982,7 +2025,10 @@ async def search_continuation(mcp, intent, cart, uid, expected):
     saved_allergens = {normalize_allergen(a) for a in constraints['profile_allergens'] + constraints['request_allergens']}
     saved_eta = constraints['max_eta_minutes']
     order_diet = constraints.get('request_diet')
-    found['data']['read_only'] = bool(intent.quantity != 1 or not set(intent.request_allergens).issubset(saved_allergens)
+    found['data']['read_only'] = bool(intent.quantity != 1 or intent.required_kind or intent.cuisine or intent.restaurant_requirement
+        or (intent.budget_paise is not None and (intent.budget_scope=='food_subtotal' and intent.budget_paise < constraints['budget_paise']
+            or intent.budget_scope=='per_item' and (constraints.get('per_item_budget_paise') is None or intent.budget_paise < constraints['per_item_budget_paise'])))
+        or not set(intent.request_allergens).issubset(saved_allergens)
         or (intent.max_eta_minutes is not None and (saved_eta is None or saved_eta > intent.max_eta_minutes))
         or (intent.min_spice_level is not None and (constraints.get('min_spice_level') is None or constraints['min_spice_level'] < intent.min_spice_level))
         or (intent.max_spice_level is not None and (constraints.get('max_spice_level') is None or constraints['max_spice_level'] > intent.max_spice_level))
@@ -2057,7 +2103,9 @@ async def decide_spice(body: SpiceDecision, request: Request,
             review = proposals.create(DB, s['uid'], 'clear_spice', scope=pending['scope'],
                 expected_state_hash=pending['state_hash'], expected_scope_revision=pending['revision'])
             proposal = review['proposals'][0]['proposal_id']
-            contract_recovery.reserve(DB, s['uid'], proposal, s['token'])
+            from backend import approval_workflow_fences
+            authority=approval_workflow_fences.start(DB,s['uid'],twiggy_session)
+            contract_recovery.reserve(DB,s['uid'],proposal,s['token'],workflow_authority=authority,workflow_session=twiggy_session)
         except Exception:
             return {'status':'REJECTED', 'message':'The spice review is no longer current. No change was attempted.'}
         try:
@@ -2098,7 +2146,9 @@ async def approve_proposal(body: ProposalApproval, request: Request,
         continuation = stored['intent'] if stored and stored['proposal_id'] == body.proposal_id else None
         clear_pending(s)
         try:
-            contract_recovery.reserve(DB, s['uid'], body.proposal_id, s['token'])
+            from backend import approval_workflow_fences
+            authority=approval_workflow_fences.start(DB,s['uid'],twiggy_session)
+            contract_recovery.reserve(DB,s['uid'],body.proposal_id,s['token'],workflow_authority=authority,workflow_session=twiggy_session)
         except Exception:
             return {'status':'REJECTED', 'message':'Could not reserve the review. No change was attempted.'}
         try:
@@ -2241,8 +2291,10 @@ async def approve(body: Approval, request: Request, x_twiggy_request: str | None
         args = {'confirmation_id':pending['confirmation_id']}
         if s['approval'] == 'AWAITING_HIGH_VALUE_APPROVAL': args['high_value_acknowledged_total_paise'] = pending['preview']['total_paise']
         try:
+            from backend import approval_workflow_fences
+            authority=approval_workflow_fences.start(DB,s['uid'],twiggy_session)
             recovery.save(DB, twiggy_session, s['uid'], pending['confirmation_id'], s['token'],
-                          review_id=body.review_id,review_stage=body.stage)
+                          review_id=body.review_id,review_stage=body.stage,workflow_authority=authority)
         except recovery.PlacementPending as pending_placement:
             return {'status':'BLOCKED', 'recovery_expires_at':pending_placement.expires_at,
                     'message':'An earlier placement for this account is unresolved. Check its outcome in the original browser or review your order history before continuing.'}

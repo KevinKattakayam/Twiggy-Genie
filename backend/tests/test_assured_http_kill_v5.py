@@ -79,6 +79,8 @@ class CommitBeforeHTTPResponseTest(unittest.TestCase):
                         self.assertEqual(foreign['committed_evidence']['status'],'UNKNOWN')
                         with sqlite3.connect(db) as sql:
                             self.assertEqual(sql.execute('SELECT count(*) FROM proposal_operation_outcomes_v1').fetchone()[0],1)
+                            self.assertEqual(sql.execute("SELECT count(*) FROM proposal_operation_outcomes_v1 WHERE workflow_id IS NOT NULL AND fencing_token>0").fetchone()[0],1)
+                            self.assertEqual(sql.execute("SELECT count(*) FROM approval_workflow_fences_v1 WHERE operation_kind='proposal'").fetchone()[0],1)
                             self.assertIsNone(sql.execute('SELECT max_eta_minutes FROM cart_settings WHERE user_id=?',(uid,)).fetchone()[0])
                             self.assertEqual(sql.execute('SELECT count(*) FROM orders').fetchone()[0],0)
                     else:
@@ -90,6 +92,7 @@ class CommitBeforeHTTPResponseTest(unittest.TestCase):
                         self.assertEqual(owner.get('/api/genie/orders').json()['orders'][0]['order_id'],order_id)
                         with sqlite3.connect(db) as sql:
                             self.assertEqual(sql.execute('SELECT count(*) FROM orders').fetchone()[0],1)
+                            self.assertEqual(sql.execute("SELECT count(*) FROM approval_workflow_fences_v1 WHERE operation_kind='checkout'").fetchone()[0],1)
                             self.assertEqual(sql.execute('SELECT count(*) FROM cart_items WHERE user_id=?',(uid,)).fetchone()[0],0)
             finally:
                 if process.poll() is None:process.kill();process.wait(timeout=10)

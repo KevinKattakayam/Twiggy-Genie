@@ -156,9 +156,13 @@ def from_food_continuation(intent, revision: int) -> RequestState:
     """Describe existing server-interpreted continuation without inventing provenance."""
     fields = {'diet': intent.requested_diet, 'allergens': intent.request_allergens or None,
               'quantity': intent.quantity, 'min_spice_level': intent.min_spice_level,
-              'max_spice_level': intent.max_spice_level, 'max_eta_minutes': intent.max_eta_minutes}
+              'max_spice_level': intent.max_spice_level, 'max_eta_minutes': intent.max_eta_minutes,
+              'required_kind':intent.required_kind, 'budget_paise':intent.budget_paise,
+              'budget_scope':intent.budget_scope, 'cuisine':intent.cuisine,
+              'restaurant':intent.restaurant_requirement}
     requirements = [Requirement(field=k, value=v, scope='request', source='conversation',
-                                revision=revision, review='unreviewed')
+                                revision=revision, review='unreviewed',
+                                hard=(intent.cuisine_hard if k=='cuisine' else intent.restaurant_hard if k=='restaurant' else True))
                     for k, v in fields.items() if v is not None]
     unresolved = ['quantity_provenance']
     if intent.spice_required: unresolved.append('qualitative_spice')
@@ -175,12 +179,16 @@ def continuation_from_state(state: RequestState):
         raise ValueError('Original search details are unavailable.')
     mapping={'diet':'requested_diet','allergens':'request_allergens','quantity':'quantity',
              'min_spice_level':'min_spice_level','max_spice_level':'max_spice_level',
-             'max_eta_minutes':'max_eta_minutes'}
+             'max_eta_minutes':'max_eta_minutes','required_kind':'required_kind',
+             'budget_paise':'budget_paise','budget_scope':'budget_scope','cuisine':'cuisine',
+             'restaurant':'restaurant_requirement'}
     values=state.search.model_dump(); seen=set()
     for item in state.requirements:
-        if not item.hard or item.field not in mapping or item.field in seen:
+        if item.field not in mapping or item.field in seen or (not item.hard and item.field not in ('cuisine','restaurant')):
             raise ValueError('This request needs a new search.')
         seen.add(item.field); values[mapping[item.field]]=item.value
+        if item.field=='cuisine':values['cuisine_hard']=item.hard
+        if item.field=='restaurant':values['restaurant_hard']=item.hard
     if 'quantity' not in seen:
         raise ValueError('Portion information is unavailable.')
     return FoodContinuation.model_validate(values)
@@ -213,7 +221,7 @@ class DraftRequirementEdit(BaseModel):
     """Explicit edits to a temporary search draft; never order authorization."""
     model_config = ConfigDict(extra='forbid', frozen=True)
     operation: Literal['add', 'replace', 'remove']
-    field: Literal['diet', 'allergens', 'quantity', 'min_spice_level', 'max_spice_level', 'max_eta_minutes']
+    field: Literal['diet', 'allergens', 'quantity', 'min_spice_level', 'max_spice_level', 'max_eta_minutes', 'budget_paise', 'budget_scope', 'required_kind', 'cuisine', 'restaurant']
     value: str | int | list[str] | None = None
 
     @model_validator(mode='before')
@@ -224,7 +232,7 @@ class DraftRequirementEdit(BaseModel):
             raise ValueError('Remove edits must not include a value')
         if raw.get('operation') in {'add','replace'} and ('value' not in raw or raw['value'] is None):
             raise ValueError('An explicit requirement value is required')
-        if raw.get('field') in {'quantity','min_spice_level','max_spice_level','max_eta_minutes'} and raw.get('operation') != 'remove' and type(raw.get('value')) is not int:
+        if raw.get('field') in {'quantity','min_spice_level','max_spice_level','max_eta_minutes','budget_paise'} and raw.get('operation') != 'remove' and type(raw.get('value')) is not int:
             raise ValueError('Numeric values must be integers')
         return raw
 
@@ -232,7 +240,7 @@ class DraftRequirementEdit(BaseModel):
 class DraftRequirementBatch(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
     expected_revision: int = Field(strict=True,ge=1)
-    edits: list[DraftRequirementEdit] = Field(min_length=1,max_length=6)
+    edits: list[DraftRequirementEdit] = Field(min_length=1,max_length=12)
 
     @model_validator(mode='after')
     def unique_fields(self):
@@ -256,7 +264,7 @@ def apply_draft_edits(state: RequestState, batch: DraftRequirementBatch) -> Requ
         if matches: requirements.remove(matches[0])
         if edit.operation!='remove':
             requirements.append(Requirement(field=edit.field,value=edit.value,scope='request',
-                source='conversation',revision=next_revision,review='unreviewed'))
+                source='conversation',revision=next_revision,review='unreviewed',hard=matches[0].hard if matches else True))
         if edit.field=='quantity':
             unresolved=[x for x in unresolved if x!='quantity_provenance']
             if edit.operation=='remove': unresolved.append('quantity_provenance')
@@ -267,4 +275,9 @@ def apply_draft_edits(state: RequestState, batch: DraftRequirementBatch) -> Requ
                 and search is not None and search.spice_required):
             search=search.model_copy(update={'spice_required':False})
             unresolved=[x for x in unresolved if x!='qualitative_spice']
+    if any(edit.field in ('budget_paise','budget_scope') for edit in batch.edits):
+        values={item.field:item.value for item in requirements}
+        unresolved=[item for item in unresolved if item!='budget_scope']
+        if 'budget_paise' in values and values.get('budget_scope') not in ('food_subtotal','per_item'):
+            unresolved.append('budget_scope')
     return RequestState(revision=next_revision,requirements=requirements,unresolved=unresolved,search=search)

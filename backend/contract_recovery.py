@@ -62,7 +62,7 @@ def status(path, uid):
         return 'UNAVAILABLE'
 
 
-def reserve(path, uid, proposal, bearer):
+def reserve(path, uid, proposal, bearer, *, workflow_authority=None, workflow_session=None):
     with closing(connect(path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         setup(db)
@@ -73,6 +73,9 @@ def reserve(path, uid, proposal, bearer):
         row = db.execute('SELECT expires_at,consumed FROM cart_proposals WHERE token_hash=? AND user_id=?', (digest, uid)).fetchone()
         if not row or row[1] or row[0] <= time.time():
             raise ValueError('Proposal is no longer current')
+        if workflow_authority is not None:
+            from backend import approval_workflow_fences
+            approval_workflow_fences.bind(db,uid,'proposal',digest,token_hash(bearer),workflow_authority,workflow_session)
         db.execute('INSERT INTO contract_attempts VALUES(?,?,?,NULL) ON CONFLICT(user_id) DO UPDATE SET proposal_hash=excluded.proposal_hash,expires_at=excluded.expires_at,outcome=NULL', (uid, digest, row[0]))
 
 

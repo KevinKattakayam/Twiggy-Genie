@@ -61,13 +61,14 @@ def issue(db_path, session, results, *, allow_selection=False, requirements=None
                 found.append(dish['id']); seen.add(dish['id']); restaurant_ids[dish['id']]=restaurant['id']
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN')
-        _, conf, _, _, fingerprint, revision = _state(db, session['uid'])
+        user, conf, _, _, fingerprint, revision = _state(db, session['uid'])
         if ((expected_fingerprint is not None and fingerprint != expected_fingerprint)
                 or (expected_intent_revision is not None and revision != expected_intent_revision)):
             raise commerce.Rejected('Recommendation state changed; search again.')
         try:
             requirements_saved = (requirements is not None and
-                proposals.narrow_order_constraints(conf, requirements.model_dump()) == conf)
+                not (requirements.required_kind or requirements.cuisine or requirements.restaurant_requirement) and
+                proposals.narrow_order_constraints(conf, requirements.model_dump(),user=user) == conf)
         except commerce.Rejected:
             requirements_saved = False
     request_revision = session.get('recommendation_request_revision', 0) + 1
@@ -225,6 +226,16 @@ def verify(db_path, session, proposal, *, now=None):
             slot={'required_kind':proposal.required_kind}
             request_conf=dict(conf)
             if req is not None:
+                if req.budget_scope=='unknown':
+                    output.append({'candidate_id':candidate,'status':'UNKNOWN','reasons':['budget_scope_unresolved']}); continue
+                if req.required_kind and proposal.required_kind and req.required_kind!=proposal.required_kind:
+                    output.append({'candidate_id':candidate,'status':'REJECTED','reasons':['incompatible_dish_classes']}); continue
+                if req.cuisine and req.cuisine_hard and req.cuisine.casefold() not in str(restaurant.get('cuisine','')).casefold():
+                    output.append({'candidate_id':candidate,'status':'REJECTED','reasons':['requested_cuisine']}); continue
+                if req.restaurant_requirement and req.restaurant_hard and req.restaurant_requirement.casefold() not in str(restaurant.get('name','')).casefold():
+                    output.append({'candidate_id':candidate,'status':'REJECTED','reasons':['requested_restaurant']}); continue
+                if req.required_kind:slot['required_kind']=req.required_kind
+                request_conf=proposals.narrow_order_constraints(conf,req.model_dump(),user=user)
                 slot.update(diet=req.requested_diet,allergens=req.request_allergens,
                             min_spice_level=req.min_spice_level,max_spice_level=req.max_spice_level)
                 if req.spice_required:
@@ -275,7 +286,8 @@ def verify(db_path, session, proposal, *, now=None):
                 'ranking_reason':'catalog result order','approval_required_for_order':True})
     from backend import contextual_ranking
     active_context=contextual_ranking.active_rules(session.get('context_ranking_context'),session.get('context_ranking_rules',[])) if proposal.ranking=='catalog_order' else []
-    if proposal.ranking=='catalog_order' and ((preferences and any((preferences['cuisines'],preferences['preferred_spice'] is not None,preferences['preferred_budget_paise'] is not None))) or (learned and (learned['frequent_dishes'] or learned['frequent_cuisines'] or learned['preferred_spice'] is not None or learned['median_food_subtotal_paise'] is not None)) or active_context):
+    explicit_soft=bool(req and ((req.cuisine and not req.cuisine_hard) or (req.restaurant_requirement and not req.restaurant_hard)))
+    if proposal.ranking=='catalog_order' and ((preferences and any((preferences['cuisines'],preferences['preferred_spice'] is not None,preferences['preferred_budget_paise'] is not None))) or (learned and (learned['frequent_dishes'] or learned['frequent_cuisines'] or learned['preferred_spice'] is not None or learned['median_food_subtotal_paise'] is not None)) or active_context or explicit_soft):
         preferences=preferences or {'cuisines':[],'preferred_spice':None,'preferred_budget_paise':None}
         cuisines={c.casefold() for c in preferences['cuisines']}
         frequent={item['dish_id']:item['order_count'] for item in (learned or {}).get('frequent_dishes',[])}
@@ -284,6 +296,9 @@ def verify(db_path, session, proposal, *, now=None):
         inferred_budget=(learned or {}).get('median_food_subtotal_paise') if preferences['preferred_budget_paise'] is None else None
         def preference_score(row):
             cuisine=row.get('restaurant_cuisine')
+            restaurant_name=row.get('restaurant_name')
+            request_cuisine_penalty=0 if not req or not req.cuisine or req.cuisine_hard or isinstance(cuisine,str) and req.cuisine.casefold() in cuisine.casefold() else 1
+            request_restaurant_penalty=0 if not req or not req.restaurant_requirement or req.restaurant_hard or isinstance(restaurant_name,str) and req.restaurant_requirement.casefold() in restaurant_name.casefold() else 1
             cuisine_penalty=0 if not cuisines or isinstance(cuisine,str) and cuisine.casefold() in cuisines else 1
             spice=row.get('spice_level');target=preferences['preferred_spice']
             spice_unknown=target is not None and type(spice) is not int
@@ -295,11 +310,11 @@ def verify(db_path, session, proposal, *, now=None):
             inferred_spice_unknown=inferred_spice is not None and type(spice) is not int
             inferred_spice_distance=abs(spice-inferred_spice) if inferred_spice is not None and type(spice) is int else 0
             inferred_budget_penalty=0 if inferred_budget is None or type(price) is int and price<=inferred_budget else 1
-            return ({'VERIFIED':0,'CONDITIONAL':1}.get(row['status'],2),cuisine_penalty,budget_penalty,spice_unknown,spice_distance,context_penalty,inferred_cuisine_penalty,inferred_spice_unknown,inferred_spice_distance,inferred_budget_penalty,-frequent.get(row.get('candidate_id'),0))
+            return ({'VERIFIED':0,'CONDITIONAL':1}.get(row['status'],2),request_cuisine_penalty,request_restaurant_penalty,cuisine_penalty,budget_penalty,spice_unknown,spice_distance,context_penalty,inferred_cuisine_penalty,inferred_spice_unknown,inferred_spice_distance,inferred_budget_penalty,-frequent.get(row.get('candidate_id'),0))
         output.sort(key=preference_score)
         for row in output:
             if row['status'] in ('VERIFIED','CONDITIONAL'):
-                row['ranking_reason']=('customer context cuisine rule considered with optional preferences after eligibility checks' if active_context else 'optional saved or consented order-history preferences after eligibility checks')
+                row['ranking_reason']=('reviewed request, context or saved preferences considered after eligibility checks' if active_context or explicit_soft else 'optional saved or consented order-history preferences after eligibility checks')
     elif proposal.ranking=='lowest_subtotal':
         output.sort(key=lambda x:({'VERIFIED':0,'CONDITIONAL':1}.get(x['status'],2), x.get('food_subtotal_paise',0),x['candidate_id']))
         for row in output:

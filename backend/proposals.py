@@ -162,7 +162,7 @@ def _request_fields(state):
     return sorted((item.field,commerce.canonical(item.value),item.hard) for item in state.requirements)
 
 
-def narrow_order_constraints(conf, raw):
+def narrow_order_constraints(conf, raw, *, user=None):
     """Combine validated user-request restrictions without weakening existing ones."""
     if raw is None:
         return dict(conf)
@@ -172,6 +172,16 @@ def narrow_order_constraints(conf, raw):
     if ranks[intent.requested_diet] > ranks[result.get('request_diet')]:
         result['request_diet'] = intent.requested_diet
     result['request_allergens'] = sorted({normalize_allergen(a) for a in result['request_allergens'] + intent.request_allergens})
+    if intent.budget_paise is not None:
+        if intent.budget_scope == 'unknown':
+            raise commerce.Rejected('Clarify the requested budget scope.')
+        field = 'budget_paise' if intent.budget_scope == 'food_subtotal' else 'per_item_budget_paise'
+        old = result.get(field)
+        if field == 'budget_paise' and old is None:
+            if not isinstance(user,dict) or type(user.get('budget')) is not int or user['budget']<0:
+                raise commerce.Rejected('Account budget is unavailable.')
+            old=user['budget']*100
+        result[field] = min(old, intent.budget_paise) if old is not None else intent.budget_paise
     if intent.max_eta_minutes is not None:
         old = result['max_eta_minutes']
         result['max_eta_minutes'] = min(old, intent.max_eta_minutes) if old is not None else intent.max_eta_minutes
@@ -183,7 +193,7 @@ def narrow_order_constraints(conf, raw):
             and result['min_spice_level'] > result['max_spice_level']):
         raise commerce.Rejected('The requested spice range conflicts with the current-order spice requirement.')
     result['spice_required'] = bool(result.get('spice_required') or intent.spice_required)
-    if intent.min_spice_level is not None or intent.max_spice_level is not None:
+    if intent.min_spice_level is not None:
         result['spice_required'] = False
     return result
 
@@ -227,7 +237,7 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                     or type(clear) is not bool or any(value is not None and
                        (type(value) is not int or not 0 <= value <= 1_000_000_000) for value in (whole, per_item))):
                 raise commerce.Rejected('Invalid budget change.')
-            trial = narrow_order_constraints(conf, order_restrictions)
+            trial = narrow_order_constraints(conf, order_restrictions,user=user)
             if whole is not None: trial['budget_paise'] = whole
             if clear: trial['per_item_budget_paise'] = None
             elif per_item is not None: trial['per_item_budget_paise'] = per_item
@@ -445,7 +455,7 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                     or _request_fields(state) != _request_fields(expected)
                     or req.catalog_context or req.spice_required):
                 raise commerce.Rejected('Resolve the request before reviewing restrictions.')
-            trial=narrow_order_constraints(conf,req.model_dump()); trial['version']+=1
+            trial=narrow_order_constraints(conf,req.model_dump(),user=user); trial['version']+=1
             try: before=commerce.snapshot(user,conf,items,catalog,require_items=False)
             except commerce.Rejected as error: before=commerce.cart_for_review(user,conf,items,catalog,error)
             try: after=commerce.snapshot(user,trial,items,catalog,require_items=False)
@@ -469,7 +479,7 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             expected_fields=_request_fields(expected)
             if (composed['status'] != 'READY' or composed['quantity'] != quantity or req.quantity != quantity
                     or actual_fields != expected_fields or req.catalog_context or req.spice_required
-                    or narrow_order_constraints(conf,req.model_dump()) != conf):
+                    or narrow_order_constraints(conf,req.model_dump(),user=user) != conf):
                 raise commerce.Rejected('Request restrictions need review before selecting.')
             existing_meal=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meal_intents'").fetchone()
             meal=db.execute('SELECT revision FROM meal_intents WHERE user_id=?',(uid,)).fetchone() if existing_meal else None
@@ -548,16 +558,9 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None):
     digest = sha256(token.encode()).hexdigest()
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
-        if workflow_authority is not None:
-            # This argument is internal execution authority, never model or
-            # customer supplied. Check it under the same write lock as the
-            # resulting cart and proposal updates.
-            from backend import workflow_lease
-            try:
-                workflow, worker_digest, fence = workflow_authority
-                workflow_lease.assert_current(db, workflow, uid, worker_digest, fence)
-            except (workflow_lease.LeaseConflict, ValueError, TypeError):
-                raise commerce.Rejected('Workflow lease is stale or cancelled.') from None
+        from backend import approval_workflow_fences
+        try:workflow_authority=approval_workflow_fences.validate(db,uid,'proposal',digest,workflow_authority)
+        except approval_workflow_fences.FenceConflict:raise commerce.Rejected('Workflow lease is stale or cancelled.') from None
         try:
             contract_recovery.assert_clear(db, uid, allowed_hash=digest)
         except contract_recovery.Pending as error:
@@ -583,7 +586,7 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None):
                 if (meal[0] if meal else 0) != proposal['intent_revision']:
                     raise commerce.Rejected('Meal intent changed; search again.')
         if proposal['kind']=='budget_reconciliation':
-            trial=narrow_order_constraints(conf,proposal.get('order_restrictions'))
+            trial=narrow_order_constraints(conf,proposal.get('order_restrictions'),user=user)
             if proposal['budget_paise'] is not None: trial['budget_paise']=proposal['budget_paise']
             if proposal['clear_per_item_budget']: trial['per_item_budget_paise']=None
             elif proposal['per_item_budget_paise'] is not None: trial['per_item_budget_paise']=proposal['per_item_budget_paise']
@@ -591,7 +594,7 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None):
             if requirement_change_impact(user,conf,trial,items,catalog)!=proposal.get('requirement_impact'):
                 raise commerce.Rejected('Budget impact changed; request a new review.')
         if proposal['kind']=='request_requirements':
-            trial=narrow_order_constraints(conf,proposal['order_restrictions'])
+            trial=narrow_order_constraints(conf,proposal['order_restrictions'],user=user)
             trial['version']+=1
             if requirement_change_impact(user,conf,trial,items,catalog)!=proposal.get('requirement_impact'):
                 raise commerce.Rejected('Requirement impact changed; request a new review.')
@@ -640,9 +643,9 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None):
         elif proposal['kind'] == 'clear_eta':
             conf['max_eta_minutes'] = None
         elif proposal['kind'] == 'request_requirements':
-            conf = narrow_order_constraints(conf, proposal['order_restrictions'])
+            conf = narrow_order_constraints(conf, proposal['order_restrictions'],user=user)
         elif proposal['kind'] in {'budgets','budget_reconciliation'}:
-            conf = narrow_order_constraints(conf, proposal.get('order_restrictions'))
+            conf = narrow_order_constraints(conf, proposal.get('order_restrictions'),user=user)
             if proposal['budget_paise'] is not None: conf['budget_paise'] = proposal['budget_paise']
             if proposal['clear_per_item_budget']: conf['per_item_budget_paise'] = None
             elif proposal['per_item_budget_paise'] is not None: conf['per_item_budget_paise'] = proposal['per_item_budget_paise']

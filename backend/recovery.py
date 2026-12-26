@@ -33,7 +33,7 @@ def setup(db_path):
             review_hash TEXT NOT NULL, stage TEXT NOT NULL CHECK(stage IN ('order','high_value'))
         )''')
 
-def save(db_path, session_secret, user_id, confirmation_id, bearer_token, *, review_id=None, review_stage=None):
+def save(db_path, session_secret, user_id, confirmation_id, bearer_token, *, review_id=None, review_stage=None, workflow_authority=None):
     if ((review_id is None) != (review_stage is None)
             or (review_id is not None and (not isinstance(review_id,str) or not review_id or len(review_id)>100
                                            or review_stage not in ('order','high_value')))):
@@ -53,6 +53,9 @@ def save(db_path, session_secret, user_id, confirmation_id, bearer_token, *, rev
             (user_id, time.time())).fetchone()
         if unresolved:
             raise PlacementPending(unresolved[0])
+        if workflow_authority is not None:
+            from backend import approval_workflow_fences
+            approval_workflow_fences.bind(db,user_id,'checkout',digest(confirmation_id),digest(bearer_token),workflow_authority,session_secret)
         db.execute('''INSERT INTO genie_recovery(session_hash,user_id,confirmation_hash,expires_at)
                       VALUES(?,?,?,?) ON CONFLICT(session_hash) DO UPDATE SET
                       user_id=excluded.user_id,confirmation_hash=excluded.confirmation_hash,expires_at=excluded.expires_at''',

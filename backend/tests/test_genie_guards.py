@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from starlette.requests import Request
 from fastapi import HTTPException
-from backend import genie
+from backend import genie, approval_workflow_fences
 
 class GenieGuardTest(unittest.IsolatedAsyncioTestCase):
     async def test_openai_predispatch_reservation_and_rejection(self):
@@ -78,9 +78,13 @@ class GenieGuardTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('does not specify', result['message'])
 
     def setUp(self):
+        # These are transport-failure unit tests, not database/lease tests.
+        # Transactional fence enforcement is exercised in the separate MCP and
+        # real-process acceptance suites.
         self._patches = [patch.object(genie.contract_recovery, 'status', return_value='APPLIED'),
                          patch.object(genie.contract_recovery, 'reserve'),
-                         patch.object(genie.contract_recovery, 'rejected', return_value='REJECTED')]
+                         patch.object(genie.contract_recovery, 'rejected', return_value='REJECTED'),
+                         patch.object(approval_workflow_fences, 'start', return_value=('synthetic-approval-workflow','a'*64,1))]
         for item in self._patches: item.start()
 
     def tearDown(self):

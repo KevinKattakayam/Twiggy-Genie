@@ -34,7 +34,7 @@ class CollaborationHTTPTest(unittest.TestCase):
                         self.assertEqual(client.post('/api/genie/signup',json={**credentials,'profile':profile}).status_code,202)
                         self.assertEqual(client.post('/api/genie/login',json=credentials).status_code,200)
                     host,a,b=clients
-                    created=host.post('/api/genie/groups',json={'shared_budget_paise':50000})
+                    created=host.post('/api/genie/groups',json={'shared_budget_paise':100000})
                     self.assertEqual(created.status_code,200);gid=created.json()['group_id'];revision=created.json()['revision']
                     self.assertEqual(a.get('/api/genie/groups/'+gid).status_code,409)
                     tokens=[]
@@ -59,6 +59,19 @@ class CollaborationHTTPTest(unittest.TestCase):
                     view=host.get('/api/genie/groups/'+gid).json()
                     self.assertEqual(len(view['members']),3);self.assertFalse(view['checkout_available'])
                     self.assertEqual(view['checkout_authorization'],'NOT_GRANTED')
+                    slots=[{'member_id':member['member_id'],'quantity':1,'candidates':['d4']} for member in view['members']]
+                    allocation={'expected_revision':view['revision'],'slots':slots}
+                    self.assertEqual(a.post('/api/genie/groups/'+gid+'/allocation',json=allocation).status_code,409)
+                    planned=host.post('/api/genie/groups/'+gid+'/allocation',json=allocation)
+                    self.assertEqual(planned.status_code,200);plan=planned.json()
+                    self.assertEqual(plan['status'],'FEASIBLE');self.assertEqual(plan['independent_verification'],'VERIFIED')
+                    self.assertEqual(plan['authorization'],'NOT_GRANTED')
+                    verification={'expected_revision':view['revision'],'slots':slots,'assignment':[x['dish_id'] for x in plan['assignments']],'expected_bindings':plan['bindings']}
+                    self.assertEqual(host.post('/api/genie/groups/'+gid+'/allocation/verify',json=verification).json()['status'],'VERIFIED')
+                    state_b=b.get('/api/genie/groups/'+gid).json()
+                    changed={'expected_revision':state_b['revision'],'budget_paise':None,'shared':False}
+                    self.assertEqual(b.post('/api/genie/groups/'+gid+'/budget',json=changed).status_code,200)
+                    self.assertEqual(host.post('/api/genie/groups/'+gid+'/allocation/verify',json=verification).status_code,409)
                     with sqlite3.connect(db) as sql:
                         stored=str(sql.execute('SELECT * FROM collaborative_invites_v1').fetchall())
                         self.assertTrue(all(token not in stored for token in tokens))

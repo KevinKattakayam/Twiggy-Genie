@@ -512,15 +512,9 @@ def place(db_path, uid, restaurants, confirmation_id, acknowledgement=None, now=
             if not order:
                 raise Rejected('Confirmation already used.')
             return {'order_id':order[0], 'retry':True}
-        if workflow_authority is not None:
-            # Internal execution authority only; external MCP/manual callers
-            # continue to present their own confirmation without a lease.
-            from backend import workflow_lease
-            try:
-                workflow, worker_digest, fence = workflow_authority
-                workflow_lease.assert_current(db, workflow, uid, worker_digest, fence)
-            except (workflow_lease.LeaseConflict, ValueError, TypeError):
-                raise Rejected('Workflow lease is stale or cancelled.') from None
+        from backend import approval_workflow_fences
+        try:workflow_authority=approval_workflow_fences.validate(db,uid,'checkout',digest,workflow_authority)
+        except approval_workflow_fences.FenceConflict:raise Rejected('Workflow lease is stale or cancelled.') from None
         if now >= expiry:
             raise Rejected('Confirmation expired.')
         recovery_binding=getattr(db,'recovery_binding',None)

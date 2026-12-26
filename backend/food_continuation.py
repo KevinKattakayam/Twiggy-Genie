@@ -12,6 +12,13 @@ class FoodContinuation(BaseModel):
     # These are policy classes, not ingredient preferences: nonveg permits
     # all listed classes and does not mean that meat is required.
     requested_diet: Literal['veg', 'jain', 'eggetarian', 'nonveg'] | None = None
+    required_kind: Literal['veg', 'egg', 'meat'] | None = None
+    budget_paise: int | None = Field(default=None, strict=True, ge=0, le=1_000_000_000)
+    budget_scope: Literal['food_subtotal', 'per_item', 'unknown'] | None = None
+    cuisine: str | None = Field(default=None, min_length=1, max_length=120)
+    cuisine_hard: bool = True
+    restaurant_requirement: str | None = Field(default=None, min_length=1, max_length=120)
+    restaurant_hard: bool = True
     # Organizer catalog has no meal-occasion/category field. Retain this request
     # context for truthful disclosure while only browsing eligible menu items.
     catalog_context: Literal['breakfast', 'lunch', 'dinner', 'dessert'] | None = None
@@ -27,8 +34,14 @@ class FoodContinuation(BaseModel):
         if (self.min_spice_level is not None and self.max_spice_level is not None
                 and self.min_spice_level > self.max_spice_level):
             raise ValueError('minimum spice level exceeds maximum')
-        if self.spice_required and (self.min_spice_level is not None or self.max_spice_level is not None):
-            raise ValueError('qualitative and numeric spice requirements conflict')
+        if self.spice_required and self.min_spice_level is not None:
+            raise ValueError('qualitative and numeric minimum spice requirements conflict')
+        if (self.budget_paise is None) != (self.budget_scope is None):
+            raise ValueError('A budget and its scope must be specified together')
+        if self.cuisine is not None and not self.cuisine.strip():
+            raise ValueError('Invalid cuisine')
+        if self.restaurant_requirement is not None and not self.restaurant_requirement.strip():
+            raise ValueError('Invalid restaurant')
         return self
 
 

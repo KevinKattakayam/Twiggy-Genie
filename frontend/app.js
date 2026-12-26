@@ -44,7 +44,7 @@ function providerLabel(provider) {
       const draft=await response.json(), root=$('recommendations');
       if (root.childNodes.length && !force) return;
       root.replaceChildren(node('p',force ? 'Edit this search and check current choices again. Your existing cart and approvals do not change.' : 'An earlier request is available for reference. Search again for current choices; previous recommendations and approvals have expired.','fine'));
-      const names={diet:'Diet',allergens:'Exclusions',quantity:'Portions',min_spice_level:'Minimum spice',max_spice_level:'Maximum spice',max_eta_minutes:'ETA limit'};
+      const names={diet:'Diet',allergens:'Exclusions',quantity:'Portions',min_spice_level:'Minimum spice',max_spice_level:'Maximum spice',max_eta_minutes:'ETA limit',budget_paise:'Budget (paise)',budget_scope:'Budget scope',cuisine:'Cuisine',restaurant:'Restaurant',required_kind:'Dish type'};
       for (const item of draft.state.requirements) {
         if (names[item.field]) root.append(node('p',names[item.field]+': '+(Array.isArray(item.value) ? item.value.join(', ') : item.value),'fine'));
       }
@@ -74,6 +74,13 @@ function providerLabel(provider) {
       const minSpice=numericField(' Minimum listed spice (1–5) ','min_spice_level',1,5);
       const maxSpice=numericField(' Maximum listed spice (1–5) ','max_spice_level',1,5);
       const eta=numericField(' Maximum listed ETA in minutes ','max_eta_minutes',0,1440);
+      const budgetLabel=node('label','Food budget in ₹ '),requestBudget=node('input');requestBudget.type='number';requestBudget.min='0';requestBudget.max='10000000';requestBudget.step='0.01';requestBudget.value=current.budget_paise==null?'':(current.budget_paise/100).toFixed(2);budgetLabel.append(requestBudget);form.append(budgetLabel);
+      const scopeLabel=node('label','Budget scope '),requestScope=node('select');
+      for(const [value,label] of [['','None'],['food_subtotal','Whole food subtotal'],['per_item','Per dish'],['unknown','Clarification needed']]){const option=node('option',label);option.value=value;requestScope.append(option);}requestScope.value=current.budget_scope||'';scopeLabel.append(requestScope);form.append(scopeLabel);
+      const kindLabel=node('label','Dish type '),requestKind=node('select');
+      for(const [value,label] of [['','Any'],['veg','Vegetarian'],['egg','Egg'],['meat','Meat']]){const option=node('option',label);option.value=value;requestKind.append(option);}requestKind.value=current.required_kind||'';kindLabel.append(requestKind);form.append(kindLabel);
+      const cuisineLabel=node('label','Cuisine '),requestCuisine=node('input');requestCuisine.maxLength=120;requestCuisine.value=current.cuisine||'';cuisineLabel.append(requestCuisine);form.append(cuisineLabel);
+      const restaurantLabel=node('label','Restaurant '),requestRestaurant=node('input');requestRestaurant.maxLength=120;requestRestaurant.value=current.restaurant||'';restaurantLabel.append(requestRestaurant);form.append(restaurantLabel);
       form.append(node('p','A numeric bound excludes unknown values. These changes affect the search draft only.','fine'));
       const save=node('button','Update search request','secondary'); save.type='submit'; form.append(save);
       form.onsubmit=async event=>{
@@ -95,6 +102,11 @@ function providerLabel(provider) {
         update('min_spice_level',minSpice.value==='' ? null : Number(minSpice.value));
         update('max_spice_level',maxSpice.value==='' ? null : Number(maxSpice.value));
         update('max_eta_minutes',eta.value==='' ? null : Number(eta.value));
+        if (requestBudget.value!=='' && (!/^\d+(?:\.\d{1,2})?$/.test(requestBudget.value) || Number(requestBudget.value)>10000000)) { announce('Enter a valid food budget.'); return; }
+        if ((requestBudget.value==='') !== (requestScope.value==='')) { announce('Enter both a budget and its scope, or clear both.'); return; }
+        update('budget_paise',requestBudget.value==='' ? null : Math.round(Number(requestBudget.value)*100));
+        update('budget_scope',requestScope.value);update('required_kind',requestKind.value);
+        update('cuisine',requestCuisine.value.trim());update('restaurant',requestRestaurant.value.trim());
         if (!edits.length) { announce('No changes to the search request.'); return; }
         save.disabled=true;
         try {
@@ -1966,6 +1978,31 @@ function providerLabel(provider) {
     }catch(_){$('group-status').textContent='Budget could not be saved. Refresh the group.';}};
     root.append(budgetForm);
     if (state.role==='HOST') {
+      const allocation=node('form',undefined,'form-grid'), rows=[];
+      allocation.append(node('h3','Compare a group basket'),node('p','Enter candidate dish IDs and a quantity for every member. This bounded check supports up to four members with one dish per member. It does not change anyone’s selections or authorize checkout.','fine'));
+      for(const [index,member] of state.members.entries()){
+        const label=node('label',`${member.mine?'You':'Participant '+(index+1)} candidate dish IDs, comma separated `), candidates=node('input');
+        candidates.value=member.items.map(item=>item.dish_id).join(', ');candidates.maxLength=1000;label.append(candidates);
+        const qtyLabel=node('label','Portions '),quantity=node('input');quantity.type='number';quantity.min='1';quantity.max='20';quantity.value=String(member.items.length===1?member.items[0].quantity:1);qtyLabel.append(quantity);
+        allocation.append(label,qtyLabel);rows.push({member,candidates,quantity});
+      }
+      const resultArea=node('div');resultArea.setAttribute('aria-live','polite');
+      allocation.append(node('button','Check allocation','secondary'),resultArea);
+      allocation.onsubmit=async event=>{event.preventDefault();if(!groupReady())return;try{
+        const slots=rows.map(({member,candidates,quantity})=>({member_id:member.member_id,quantity:Number(quantity.value),candidates:candidates.value.split(',').map(x=>x.trim()).filter(Boolean)}));
+        const result=await post(`groups/${state.group_id}/allocation`,{expected_revision:groupState.revision,slots,max_combinations:1000});
+        resultArea.replaceChildren(node('p',`Allocation: ${result.status}. ${result.reason||''}`));
+        if(result.status==='FEASIBLE'){
+          resultArea.append(node('p',`Independently checked · Food subtotal ${money(result.subtotal_paise)} · Scope: ${result.solver_contract?.optimality_scope||'bounded search'}`,'fine'));
+          for(const item of result.assignments)resultArea.append(node('p',`${item.member_id===state.member_id?'You':'Participant'}: ${item.dish_id} × ${item.quantity}`,'fine'));
+          for(const [index,alternative] of (result.alternatives||[]).entries()){
+            const summary=alternative.assignments.map(item=>`${item.member_id===state.member_id?'You':'Participant'}: ${item.dish_id} × ${item.quantity}`).join(' · ');
+            resultArea.append(node('p',`Alternative ${index+1} · ${money(alternative.subtotal_paise)} · ${summary}`,'fine'));
+          }
+          const verify=node('button','Check this basket again','secondary');verify.type='button';verify.onclick=async()=>{try{const checked=await post(`groups/${state.group_id}/allocation/verify`,{expected_revision:result.group_revision,slots,assignment:result.assignments.map(item=>item.dish_id),expected_bindings:result.bindings});$('group-status').textContent=checked.status==='VERIFIED'?'Basket rechecked; this does not authorize checkout.':'Basket needs a fresh review.';}catch(_){$('group-status').textContent='Could not recheck. Refresh the group.';}};resultArea.append(verify);
+        }
+      }catch(_){resultArea.replaceChildren(node('p','Allocation could not be checked. Include every member and refresh the group.'));}};
+      root.append(allocation);
       const invite=node('button','Create invitation','secondary');invite.type='button';invite.onclick=async()=>{if(!groupReady())return;try{const result=await post(`groups/${state.group_id}/invitations`,{expected_revision:groupState.revision});groupInviteId=result.invite_id;await showGroup(state.group_id);const link=node('input');link.readOnly=true;link.value=location.origin+location.pathname+'#group-invite='+result.token;link.setAttribute('aria-label','Invitation link');$('group-details').prepend(link);$('group-status').textContent='Share this one-use link privately.';}catch(_){$('group-status').textContent='Invitation unavailable. Refresh the group.';}};root.append(invite);
       if(groupInviteId){const revoke=node('button','Revoke latest invitation','secondary');revoke.type='button';revoke.onclick=async()=>{if(!groupReady())return;try{await post(`groups/${state.group_id}/invitations/${groupInviteId}/revoke`,{expected_revision:groupState.revision});groupInviteId=null;await showGroup(state.group_id);$('group-status').textContent='Invitation revoked.';}catch(_){$('group-status').textContent='Could not revoke invitation. Refresh the group.';}};root.append(revoke);}
     }
@@ -2012,8 +2049,7 @@ function providerLabel(provider) {
           const result=await post('multilingual/review',{review_id:draft.review_id,requirements,food_query:food.value,restaurant_query:restaurant.value});
           if(scope!==currentCartScope)return;
           try{localStorage.setItem(requestMarker(),result.request_id);}catch(_){}
-          const unsupported=requirements.some(item=>['budget_paise','budget_scope','cuisine','required_kind','restaurant'].includes(item.field));
-          root.replaceChildren();status.textContent=unsupported ? 'Search draft saved. Some details need the existing budget or search controls before continuing. No cart or order was changed.' : 'Search draft saved. It did not change your cart or authorize an order.';
+          root.replaceChildren();status.textContent='Search draft saved. It did not change your cart or authorize an order.';
           await restoreRequestDraft(true,result.request_id);
         }catch(error){status.textContent=error.message||'Could not save this review.';}
       };

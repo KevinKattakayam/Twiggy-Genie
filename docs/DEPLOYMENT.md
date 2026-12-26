@@ -432,3 +432,9 @@ namespace replaces `/tmp`; the verified site tree is explicitly mounted. The
 paths must refer to the actual environment and must not contain credentials.
 The portable wrappers and browser namespace have not yet been accepted on a
 separate host. Never substitute a less restrictive browser sandbox.
+
+### Optional shared provider estimate admission
+
+`TWIGGY_GROQ_SHARED_TOKEN_LIMIT` and `TWIGGY_OPENAI_SHARED_TOKEN_LIMIT` may be set to positive integers to configure persistent, provider-wide estimated token admission across workflows sharing one SQLite database. Migration `025_provider_shared_budgets.sql` is required. The first successful workflow creation stores the configured limit; later processes enforce the stored limit even if their environment omits it, and conflicting configured values fail closed. Existing provider-attempt history counts toward the stored limit. In-flight attempts retain their estimated input and reserved output; reported usage replaces that reservation. Unknown reported usage blocks further admission for that provider under this policy. There is no automatic reset or unverified force-release mechanism; resolve the underlying evidence before planning operational changes.
+
+This is a lifetime, database-local admission heuristic. Token estimates can differ from provider accounting, and unknown external consumption cannot be inferred from a missing response. It is not a guaranteed provider billing cap, a shared budget across independent databases, or a PostgreSQL application feature. Leave these variables unset to retain the existing per-workflow safeguards on a database where no shared policy has been installed.

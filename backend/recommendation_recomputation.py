@@ -207,9 +207,17 @@ def recompute(db_path, session, baseline, *, now=None, force_full=False):
             else:
                 try:
                     req=food_continuation.FoodContinuation.model_validate(baseline['requirements']) if baseline['requirements'] is not None else None
-                    scoped=proposals.narrow_order_constraints(conf,req.model_dump()) if req else dict(conf)
+                    scoped=proposals.narrow_order_constraints(conf,req.model_dump(),user=user) if req else dict(conf)
                     slot={'required_kind':baseline['required_kind']}
-                    if req: slot.update(diet=req.requested_diet,allergens=req.request_allergens,min_spice_level=req.min_spice_level,max_spice_level=req.max_spice_level)
+                    if req:
+                        if req.required_kind and slot['required_kind'] and req.required_kind!=slot['required_kind']:
+                            raise ValueError('Incompatible dish class')
+                        if req.cuisine and req.cuisine_hard and req.cuisine.casefold() not in str(found[0].get('cuisine','')).casefold():
+                            raise ValueError('Requested cuisine differs')
+                        if req.restaurant_requirement and req.restaurant_hard and req.restaurant_requirement.casefold() not in str(found[0].get('name','')).casefold():
+                            raise ValueError('Requested restaurant differs')
+                        slot.update(diet=req.requested_diet,allergens=req.request_allergens,min_spice_level=req.min_spice_level,max_spice_level=req.max_spice_level,
+                                    required_kind=req.required_kind or slot['required_kind'])
                     check=allocation_verifier.verify(user,scoped,catalog,[{'quantity':baseline['quantity'],'requirements':slot}],[candidate])
                     result['fresh_feasibility']={'VERIFIED':'VERIFIED','INVALID':'REJECTED','UNKNOWN':'UNKNOWN'}.get(check['status'],'UNKNOWN')
                     result['reasons']=check.get('reasons',[])
