@@ -1,0 +1,84 @@
+"""Narrow, read-only food intent extraction; never grants cart authority."""
+import re
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from backend.budget_intent import AMOUNT, CURRENCY, SCOPE_WORDS
+
+
+class FoodContinuation(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    food_query: str = Field(default='', max_length=80)
+    restaurant_query: str = Field(default='', max_length=120)
+    # These are policy classes, not ingredient preferences: nonveg permits
+    # all listed classes and does not mean that meat is required.
+    requested_diet: Literal['veg', 'jain', 'eggetarian', 'nonveg'] | None = None
+    # Organizer catalog has no meal-occasion/category field. Retain this request
+    # context for truthful disclosure while only browsing eligible menu items.
+    catalog_context: Literal['breakfast', 'lunch', 'dinner', 'dessert'] | None = None
+    quantity: int = Field(default=1, strict=True, ge=1, le=20)
+    request_allergens: list[str] = Field(default_factory=list, max_length=20)
+    max_eta_minutes: int | None = Field(default=None, strict=True, ge=0, le=1440)
+    spice_required: bool = False
+    min_spice_level: int | None = Field(default=None, strict=True, ge=1, le=5)
+    max_spice_level: int | None = Field(default=None, strict=True, ge=1, le=5)
+
+    @model_validator(mode='after')
+    def valid_spice_interval(self):
+        if (self.min_spice_level is not None and self.max_spice_level is not None
+                and self.min_spice_level > self.max_spice_level):
+            raise ValueError('minimum spice level exceeds maximum')
+        if self.spice_required and (self.min_spice_level is not None or self.max_spice_level is not None):
+            raise ValueError('qualitative and numeric spice requirements conflict')
+        return self
+
+
+def extract(message: str) -> FoodContinuation | None:
+    """Extract literal dish [from restaurant] only when extra requirements are absent."""
+    if re.search(r'(?i)\b(?:without|allerg\w*|avoid|exclude|excluding|free|spicy|mild|spice\s+level|minutes?|eta|vegan|eggetarian|nonveg|non-veg|meat|egg|no|healthy|low|high|keto|sugar|sodium|calorie\w*|protein|organic|halal)\b', message):
+        return None
+    currency = CURRENCY.search(message)
+    if not currency:
+        return None
+    tail = AMOUNT.sub('', message[currency.start():])
+    if re.search(r'\d', tail) or any(word not in SCOPE_WORDS for word in re.findall(r'[^\W\d_]+', tail.casefold())):
+        return None
+    head = message[:currency.start()].strip(' ,;')
+    head = re.sub(r'(?i)\s+(?:under|below|less\s+than|up\s+to|at\s+most|within|budget(?:\s+of)?)\s*$', '', head).strip(' ,;')
+    match = re.fullmatch(r'(?i)(?:(?:find|show|search\s+for)\s+)?(?:(vegetarian|veg|jain)\s+)?([a-z][a-z0-9 -]{0,79}?)(?:\s+(?:from|at)\s+([a-z][a-z0-9 -]{0,119}))?', head)
+    if not match:
+        return None
+    diet, food, restaurant = match.groups()
+    if re.search(r'(?i)\b(?:add|put|order|replace|swap|for|each|total|budget|portion|portions|dish|dishes|and|or|one|two|three|four|five|six|seven|eight|nine|ten|couple|few|pair|several|double|\d+)\b', food):
+        return None
+    diet = 'veg' if diet and diet.casefold() in {'veg', 'vegetarian'} else diet.casefold() if diet else None
+    return FoodContinuation(food_query=food.strip(), restaurant_query=(restaurant or '').strip(), requested_diet=diet)
+
+
+def extract_constrained_discovery(message: str) -> FoodContinuation | None:
+    """Recognize a small literal read-only search frame with an optional exclusion.
+
+    Anything outside the entire grammar falls back to existing handling. This
+    does not interpret merchant text or grant authority to edit an order.
+    """
+    match=re.fullmatch(r'(?i)\s*(?:find|show|search\s+for)(?:\s+me)?\s+'
+        r'(vegetarian|veg|jain)\s+([a-z][a-z0-9 -]{0,79}?)'
+        r'(?:\s+(?:from|at)\s+([a-z][a-z0-9 -]{0,79}?))?'
+        r'(?:\s+(?:without|no)\s+(soy|milk|dairy|peanut|peanuts|egg|eggs))?\s*[.!?]?\s*', message)
+    if not match: return None
+    diet,food,restaurant,allergen=match.groups()
+    if any(re.search(r'(?i)\b(?:without|with|no|not|except|exclude|excluding|avoid|free|allerg\w*|spicy|mild|spice|vegan|egg|meat|budget|under|within|minutes?|and|or|from|at|for|portion\w*)\b', value)
+           for value in (food,restaurant or '')):
+        return None
+    from backend.policy import normalize_allergen
+    return FoodContinuation(food_query=food.strip(),restaurant_query=(restaurant or '').strip(),
+        requested_diet='veg' if diet.casefold() in {'veg','vegetarian'} else 'jain',
+        request_allergens=[normalize_allergen(allergen)] if allergen else [])
+
+
+def unambiguous(intent: FoodContinuation, user: dict, catalog: list) -> bool:
+    """Avoid treating a restaurant-name match as a dish name."""
+    if not intent.food_query or intent.restaurant_query:
+        return True  # Explicit “dish from/at restaurant” relationship.
+    query = intent.food_query.casefold()
+    return not any(query in restaurant.get('name', '').casefold()
+                   for restaurant in catalog if restaurant.get('city', '').casefold() == user['city'].casefold())

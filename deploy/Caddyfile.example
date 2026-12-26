@@ -1,0 +1,12 @@
+# Replace this hostname and configure DNS/TLS before use.
+staging.example.invalid {
+    encode zstd gzip
+    request_body {
+        max_size 1MB
+    }
+    reverse_proxy 127.0.0.1:8001 {
+        flush_interval -1
+    }
+    # Add separately tested edge rate limits for signup, login and eval tokens.
+    # Preserve the required eval-token request contract for automated judges.
+}

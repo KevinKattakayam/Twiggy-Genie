@@ -1,0 +1,73 @@
+{
+  "source": "synthetic-development-only",
+  "restaurants": [
+    {
+      "id": "r1",
+      "name": "Sample Spice Kitchen",
+      "city": "Pune",
+      "cuisine": "Indian",
+      "rating": 4.4,
+      "open": true,
+      "latitude": 18.52,
+      "longitude": 73.856,
+      "dishes": [
+        {
+          "id": "d1",
+          "name": "Paneer rice bowl",
+          "price_paise": 24900,
+          "kind": "veg",
+          "jain_friendly": false,
+          "allergens": [
+            "milk"
+          ],
+          "available": true,
+          "prep_minutes": 15
+        },
+        {
+          "id": "d2",
+          "name": "Groundnut curry",
+          "price_paise": 21000,
+          "kind": "veg",
+          "jain_friendly": false,
+          "allergens": [
+            "peanut"
+          ],
+          "available": true,
+          "prep_minutes": 18
+        },
+        {
+          "id": "d3",
+          "name": "Unlabelled vegetable bowl",
+          "price_paise": 18000,
+          "kind": "veg",
+          "jain_friendly": null,
+          "allergens": null,
+          "available": true,
+          "prep_minutes": 12
+        },
+        {
+          "id": "d4",
+          "name": "Jain dal rice",
+          "price_paise": 20000,
+          "kind": "veg",
+          "jain_friendly": true,
+          "allergens": [],
+          "available": true,
+          "prep_minutes": 14
+        },
+        {
+          "id": "d5",
+          "name": "Egg rice",
+          "price_paise": 19000,
+          "kind": "egg",
+          "jain_friendly": false,
+          "allergens": [
+            "egg"
+          ],
+          "available": true,
+          "prep_minutes": 16
+        }
+      ]
+    }
+  ]
+}

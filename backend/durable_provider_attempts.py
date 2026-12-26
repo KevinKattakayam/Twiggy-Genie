@@ -1,0 +1,131 @@
+"""Durable, conservative provider-attempt accounting for a single SQLite database.
+
+A dispatch reservation is committed before network I/O. A process death in that
+window is indistinguishable from a dispatched request and is never replayed by
+this module. This is not a durable conversation or independent recovery journal.
+"""
+from contextlib import closing
+import hashlib
+import re
+import secrets
+import time
+
+from backend import recovery_admission
+
+class AdmissionError(Exception):
+    pass
+
+
+def _connect(path):
+    db = recovery_admission.connect(path, mode='rw')
+    db.execute('PRAGMA busy_timeout = 10000')
+    return db
+
+
+def _schema(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS provider_workflows_v1 (
+        workflow_id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL,
+        session_digest TEXT NOT NULL, recovery_epoch INTEGER,
+        state TEXT NOT NULL CHECK(state IN ('ACTIVE','FINISHED','INTERRUPTED')),
+        revision INTEGER NOT NULL DEFAULT 0, deadline REAL NOT NULL,
+        attempt_limit INTEGER NOT NULL, token_limit INTEGER, created REAL NOT NULL)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS provider_attempts_v1 (
+        attempt_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL REFERENCES provider_workflows_v1(workflow_id),
+        provider TEXT NOT NULL, model TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('DISPATCH_POSSIBLE','RESPONSE_RECEIVED','REPORTED','USAGE_UNKNOWN')),
+        estimated_input INTEGER NOT NULL, reserved_output INTEGER NOT NULL,
+        reported_input INTEGER, reported_output INTEGER, created REAL NOT NULL)''')
+    db.execute('CREATE INDEX IF NOT EXISTS provider_workflows_owner_v1 ON provider_workflows_v1(owner_id,created DESC)')
+    db.execute('CREATE INDEX IF NOT EXISTS provider_attempts_workflow_v1 ON provider_attempts_v1(workflow_id,created DESC)')
+
+
+def create(path, workflow_id, owner_id, session_id, recovery_binding, deadline, attempts, token_limit):
+    if type(owner_id) is not int or owner_id < 1 or not isinstance(session_id, str) or not session_id:
+        raise AdmissionError('Invalid workflow ownership')
+    digest=hashlib.sha256(session_id.encode()).hexdigest()
+    epoch=recovery_binding.get('epoch') if recovery_binding else None
+    with closing(_connect(path)) as db:
+        _schema(db)
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if getattr(db,'recovery_binding',None)!=recovery_binding:
+                raise AdmissionError('Recovery generation changed')
+            db.execute('INSERT INTO provider_workflows_v1 VALUES (?,?,?,?,?,0,?,?,?,?)',
+                       (workflow_id,owner_id,digest,epoch,'ACTIVE',deadline,attempts,token_limit,time.time()))
+            db.commit()
+        except BaseException:
+            db.rollback();raise
+
+
+def reserve(path, workflow_id, owner_id, session_id, recovery_binding, provider, model, estimated_input, reserved_output):
+    if provider not in ('groq','openai') or not isinstance(model,str) or not re.fullmatch(r'[A-Za-z0-9._:/-]{1,100}',model):
+        raise AdmissionError('Invalid provider configuration')
+    if type(estimated_input) is not int or estimated_input<0 or type(reserved_output) is not int or reserved_output<1:
+        raise AdmissionError('Invalid resource reservation')
+    with closing(_connect(path)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
+            digest=hashlib.sha256(session_id.encode()).hexdigest()
+            row=db.execute('SELECT state,deadline,attempt_limit,token_limit FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=? AND session_digest=?',(workflow_id,owner_id,digest)).fetchone()
+            if row is None or row[0]!='ACTIVE' or time.time()>=row[1]:raise AdmissionError('Workflow unavailable or expired')
+            attempts=db.execute('SELECT state,estimated_input,reserved_output,reported_input,reported_output FROM provider_attempts_v1 WHERE workflow_id=?',(workflow_id,)).fetchall()
+            if len(attempts)>=row[2]:raise AdmissionError('Provider attempt budget exhausted')
+            if row[3] is not None:
+                if any(a[0]!='REPORTED' for a in attempts):raise AdmissionError('Prior provider usage unknown')
+                consumed=sum(a[3]+a[4] for a in attempts)
+                if consumed+estimated_input+reserved_output>row[3]:raise AdmissionError('Provider estimate budget exhausted')
+            attempt_id=secrets.token_urlsafe(18)
+            db.execute('INSERT INTO provider_attempts_v1 VALUES (?,?,?,?,?,?,?,?,?,?)',
+                       (attempt_id,workflow_id,provider,model,'DISPATCH_POSSIBLE',estimated_input,reserved_output,None,None,time.time()))
+            db.execute('UPDATE provider_workflows_v1 SET revision=revision+1 WHERE workflow_id=?',(workflow_id,))
+            db.commit();return attempt_id
+        except BaseException:
+            db.rollback();raise
+
+
+def transition(path, workflow_id, owner_id, session_id, recovery_binding, attempt_id, old, new, usage=None):
+    allowed={('DISPATCH_POSSIBLE','RESPONSE_RECEIVED'),('DISPATCH_POSSIBLE','USAGE_UNKNOWN'),
+             ('RESPONSE_RECEIVED','REPORTED'),('RESPONSE_RECEIVED','USAGE_UNKNOWN')}
+    if (old,new) not in allowed:raise AdmissionError('Invalid attempt transition')
+    if new=='REPORTED' and (not isinstance(usage,tuple) or len(usage)!=2 or any(type(x) is not int or x<0 for x in usage)):
+        raise AdmissionError('Invalid provider usage')
+    with closing(_connect(path)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
+            values=usage if usage is not None else (None,None)
+            cursor=db.execute('''UPDATE provider_attempts_v1 SET state=?,reported_input=?,reported_output=?
+              WHERE attempt_id=? AND workflow_id=? AND state=? AND EXISTS
+              (SELECT 1 FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=? AND session_digest=? AND state='ACTIVE')''',
+              (new,*values,attempt_id,workflow_id,old,workflow_id,owner_id,hashlib.sha256(session_id.encode()).hexdigest()))
+            if cursor.rowcount!=1:raise AdmissionError('Stale provider attempt')
+            db.execute('UPDATE provider_workflows_v1 SET revision=revision+1 WHERE workflow_id=?',(workflow_id,))
+            db.commit()
+        except BaseException:
+            db.rollback();raise
+
+
+def finish(path,workflow_id,owner_id,session_id,recovery_binding):
+    with closing(_connect(path)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
+            unresolved=db.execute("SELECT 1 FROM provider_attempts_v1 WHERE workflow_id=? AND state!='REPORTED' LIMIT 1",(workflow_id,)).fetchone()
+            db.execute("UPDATE provider_workflows_v1 SET state=?,revision=revision+1 WHERE workflow_id=? AND owner_id=? AND session_digest=? AND state='ACTIVE'",
+                       ('INTERRUPTED' if unresolved else 'FINISHED',workflow_id,owner_id,hashlib.sha256(session_id.encode()).hexdigest()))
+            db.commit()
+        except BaseException:
+            db.rollback();raise
+
+
+def list_owner(path,owner_id):
+    """Inspection only; neither a continuation nor proof of a business outcome."""
+    with closing(recovery_admission.connect(path,mode='ro')) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_workflows_v1'").fetchone() is None:return []
+        rows=db.execute('''SELECT w.workflow_id,w.state,w.revision,w.created,
+          (SELECT count(*) FROM provider_attempts_v1 a WHERE a.workflow_id=w.workflow_id),
+          (SELECT a.state FROM provider_attempts_v1 a WHERE a.workflow_id=w.workflow_id ORDER BY a.created DESC,a.attempt_id DESC LIMIT 1)
+          FROM provider_workflows_v1 w WHERE w.owner_id=? ORDER BY w.created DESC LIMIT 20''',(owner_id,)).fetchall()
+        return [{'workflow_id':row[0],'state':row[1],'revision':row[2],'created':row[3],
+                 'attempt_count':row[4],'latest_attempt':row[5],'continuation_available':False} for row in rows]

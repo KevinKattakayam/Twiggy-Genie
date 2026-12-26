@@ -1,0 +1,17 @@
+{
+  "price_unit":"rupees",
+  "entities":{
+    "restaurant":{
+      "id":"venue_key","name":"display_name","city":"town","cuisine":"food_style",
+      "open":{"field":"accepting_orders","values":{"True":true,"False":false,"true":true,"false":false}},
+      "rating":"stars","latitude":"lat","longitude":"lon","description":"note"
+    },
+    "dish":{
+      "id":"sku","restaurant_id":"venue_ref","name":"label",
+      "kind":{"field":"diet_code","values":{"plant":"veg","egg-based":"egg","animal":"meat"}},
+      "allergens":"allergen_tags","price_paise":"rupees","spice_level":"heat",
+      "prep_minutes":"prep","available":{"field":"stock_state","values":{"yes":true,"no":false,"YES":true,"NO":false}},
+      "jain_friendly":"jain_ok"
+    }
+  }
+}

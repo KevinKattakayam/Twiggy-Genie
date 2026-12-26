@@ -1,0 +1,80 @@
+"""Small, conservative request parsing for the explicitly labelled demo provider.
+
+This is not an NLP parser. It extracts only literal food-name and cuisine
+phrases from a few common request frames. The commerce API remains the
+authority for eligibility.
+"""
+import re
+
+
+def literal_food_query(message):
+    text = ' '.join(message.casefold().strip().split())
+    if (re.search(r'\b(?:spicy|mild|spice|minute|minutes|mins?|under|within|allergic|allergy|no|without|free from|vegetarian|vegan|jain|eggetarian|non-veg|budget)\b', text)
+            or re.search(r'₹|\b(?:rs\.?|inr)\s*\d|\b\d+\s*(?:rupees?|minutes?|mins?)\b', text)):
+        return None
+    frames = (
+        r"(?:i want|i'd like|i would like|can i have|could i get|please show me)\s+(?:some\s+|a\s+|an\s+)?(.+)",
+        r"(.+?)\s+please",
+    )
+    candidate = None
+    for frame in frames:
+        match = re.fullmatch(frame, text)
+        if match:
+            candidate = match.group(1).strip(' .!?')
+            break
+    if not candidate:
+        return None
+    candidate = re.split(r"\s+(?:under|within|arriving|that arrives|i am allergic|i'm allergic|with no|without)\b|,", candidate, maxsplit=1)[0].strip()
+    candidate = re.sub(r'^(?:something|anything|food|a dish)\s+', '', candidate)
+    if not candidate or candidate in {'something', 'anything', 'food'} or len(candidate) > 100:
+        return None
+    return candidate
+
+
+def literal_cuisine_query(message):
+    """Extract only an explicit '<cuisine> food/cuisine' phrase, without guessing synonyms."""
+    text = ' '.join(message.casefold().split())
+    if (re.search(r'\b(?:under|within|minute|minutes|mins?|spicy|mild|spice|budget)\b', text)
+            or re.search(r'₹|\b(?:rs\.?|inr)\s*\d|\b\d+\s*(?:rupees?|minutes?|mins?)\b', text)):
+        return None
+    if not re.search(r'\b(?:food|cuisine)\b', text):
+        return None
+    prefix = re.split(r'\b(?:food|cuisine)\b', text, maxsplit=1)[0].strip(' ,.!?')
+    prefix = re.sub(r"^(?:show\s+me|show|find|search\s+for|browse|recommend(?:\s+me)?|i\s+want|i'd\s+like|i\s+would\s+like|some)\s*", '', prefix)
+    if not prefix or len(prefix) > 80 or re.search(r'\b(?:allergic|under|within|from|restaurant|please)\b', prefix):
+        return None
+    if prefix in {'veg', 'vegetarian', 'vegan', 'jain', 'eggetarian', 'nonveg', 'non-veg'}:
+        return None
+    return prefix
+
+
+def literal_restaurant_query(message):
+    """Extract a restaurant only from an explicit from/at ordering frame."""
+    text = ' '.join(message.casefold().strip().split())
+    match = re.fullmatch(
+        r'(?:order|find|search|show|browse|recommend)(?:\s+me)?(?:\s+(?:something|options|the\s+menu|menu|dishes|food))?\s+'
+        r'(?:from|at)\s+([a-z][a-z0-9 &.\'-]{0,119}?)(?:,?\s+(?:whatever\s+they\s+recommend|anything\s+they\s+suggest))?[.!?]?',
+        text)
+    if not match:
+        return None
+    name = match.group(1).strip(' ,.!?')
+    if not name or name in {'a restaurant', 'restaurants'}:
+        return None
+    remainder = text.replace(name, '', 1)
+    remainder = re.sub(r'(?i),?\s*(?:whatever\s+they\s+recommend|anything\s+they\s+suggest)', ' ', remainder)
+    if (re.search(r'\b(?:under|within|minute|minutes|mins?|spicy|mild|spice|allerg\w*|no|without|vegetarian|vegan|jain|eggetarian|budget)\b', remainder)
+            or re.search(r'₹|\b(?:rs\.?|inr)\s*\d|\b\d+\s*(?:rupees?|minutes?|mins?)\b', remainder)):
+        return None
+    return name
+
+
+def explicit_allergen_request(message):
+    """Return allergen wording after an explicit allergy statement, if present."""
+    text = ' '.join(message.casefold().split())
+    match = re.search(r'\b(?:allergic|allergy)\s+to\s+([a-z][a-z -]{0,35})', text)
+    if not match:
+        return None
+    if re.search(r'\b(?:and|or)\b|,', match.group(1)):
+        return None
+    value = re.split(r'\s+(?:and|but|under|within|from)\b|,', match.group(1), maxsplit=1)[0].strip()
+    return value or None

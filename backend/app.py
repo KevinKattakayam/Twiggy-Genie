@@ -1,0 +1,384 @@
+"""Development API and authenticated official MCP Streamable HTTP server."""
+from contextlib import asynccontextmanager, closing
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import time
+from typing import Annotated, Literal
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.fastmcp import Context, FastMCP
+from pydantic import BaseModel, Field, StringConstraints, field_validator
+from starlette.responses import JSONResponse
+from starlette.routing import Mount
+from backend.dev_api import connect, initialize
+from backend.eta import dish_eta
+from backend.search import query_match
+from backend.policy import catalog_facts, evaluate, valid_price
+from backend import accounts, commerce, proposals, recovery, restore_lab
+from backend.genie import router as genie_router
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+
+ROOT = Path(__file__).resolve().parent.parent
+DB = os.environ.get('TWIGGY_DEV_DB', str(ROOT / 'twiggy-dev.sqlite3'))
+def fixture():
+    with closing(connect(DB)) as db:
+        return commerce.catalog(db)
+
+def catalog_source():
+    with closing(connect(DB)) as db:
+        table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_provenance'").fetchone()
+        if table:
+            row = db.execute('SELECT source FROM catalog_provenance').fetchone()
+            if not row or not isinstance(row[0], str) or not row[0]:
+                raise RuntimeError('Catalog provenance is invalid')
+            return row[0]
+    return 'synthetic-development-only'
+Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+
+class ProfileIn(BaseModel):
+    diet: Literal['veg', 'jain', 'eggetarian', 'nonveg']
+    allergens: list[Short] = Field(max_length=50)
+    city: Short
+    budget: int = Field(strict=True, ge=0, le=10000000)
+
+class Result(BaseModel):
+    status: Literal['OK', 'NOT_FOUND', 'REJECTED', 'NOT_IMPLEMENTED']
+    message: str
+    data: dict = Field(default_factory=dict)
+
+
+def setup():
+    expected = os.environ.get('TWIGGY_CATALOG_SOURCE')
+    if expected is not None and (not isinstance(expected, str) or not expected.strip() or len(expected) > 120):
+        raise RuntimeError('Invalid catalog selection')
+    if expected and expected != 'synthetic-development-only':
+        if not Path(DB).is_file() or catalog_source() != expected:
+            raise RuntimeError('The selected catalog database is missing or mismatched')
+    initialize(DB)
+    with closing(connect(DB)) as db, db:
+        db.execute('CREATE TABLE IF NOT EXISTS cart_items (user_id INTEGER NOT NULL REFERENCES users(id), dish_id TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity > 0), PRIMARY KEY(user_id,dish_id))')
+    selected_source = expected or 'synthetic-development-only'
+    commerce.setup(DB, json.loads((ROOT / 'data/fixtures/restaurants.json').read_text())['restaurants'], source=selected_source)
+    recovery.setup(DB)
+    accounts.migration(DB)
+    if expected and catalog_source() != expected:
+        raise RuntimeError('Catalog selection does not match this database')
+
+
+def profile_for_token(header: str | None):
+    if not header or not header.startswith('Bearer ') or not header[7:]:
+        return None
+    with closing(connect(DB)) as db:
+        row = db.execute('SELECT u.id,u.diet,u.allergens,u.city,u.budget,u.address FROM users u JOIN tokens t ON t.user_id=u.id LEFT JOIN accounts a ON a.user_id=u.id LEFT JOIN account_sessions s ON s.token_hash=t.token_hash WHERE t.token_hash=? AND (a.user_id IS NULL OR s.expires_at>?)', (sha256(header[7:].encode()).hexdigest(), time.time())).fetchone()
+    if row is None:
+        return None
+    return dict(id=row[0], diet=row[1], allergens=json.loads(row[2]), city=row[3], budget=row[4], address=row[5])
+
+
+def allowed(user, dish):
+    return (dish.get('available') is True and valid_price(dish)
+            and evaluate(user['diet'], frozenset(user['allergens']), catalog_facts(dish)).allowed)
+
+
+
+def public_dish(dish):
+    # Malformed or missing allergen metadata is explicitly unknown on the wire.
+    return {**dish, 'allergens':dish.get('allergens') if catalog_facts(dish).allergens is not None else None}
+
+
+def find_dish(dish_id):
+    return next(((r, d) for r in fixture() for d in r['dishes'] if d['id'] == dish_id), (None, None))
+
+
+def configured_list(name):
+    return [item.strip() for item in os.environ.get(name, '').split(',') if item.strip()]
+
+
+mcp_hosts = configured_list('TWIGGY_MCP_HOSTS')
+mcp_origins = configured_list('TWIGGY_MCP_ORIGINS')
+if any(item == '*' for item in mcp_hosts + mcp_origins):
+    raise ValueError('MCP host and origin settings require explicit values')
+security = TransportSecuritySettings(
+    allowed_hosts=['127.0.0.1:*', 'localhost:*', '[::1]:*', *mcp_hosts],
+    allowed_origins=['http://127.0.0.1:*', 'http://localhost:*', 'http://[::1]:*', *mcp_origins],
+)
+mcp = FastMCP('Twiggy Genie', stateless_http=True, json_response=True, transport_security=security)
+
+def user_for(ctx: Context):
+    return ctx.request_context.request.scope['state']['twiggy_user']
+
+@mcp.tool()
+def search_restaurants(ctx: Context, query: str = '', cuisine: str = '', max_price_paise: int | None = None, min_rating: float | None = None, max_eta_minutes: Annotated[int, Field(ge=0, le=1440)] | None = None, food_query: Annotated[str, Field(max_length=200)] = '', restaurant_query: Annotated[str, Field(max_length=120)] = '', min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None, max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None) -> Result:
+    """Search the user's city; food_query and restaurant_query are separate literal name filters."""
+    user = user_for(ctx)
+    with closing(connect(DB)) as db:
+        user = commerce.profile(db, user['id'])
+        conf = commerce.settings(db, user['id'])
+        item_cap = conf['per_item_budget_paise']
+    if conf['spice_required']:
+        return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurants':[], 'source':catalog_source()})
+    matches = []
+    for r in fixture():
+        if r['city'].casefold() != user['city'].casefold() or r.get('open') is not True or (restaurant_query and restaurant_query.casefold() not in r['name'].casefold()) or (cuisine and cuisine.casefold() not in r['cuisine'].casefold()) or (min_rating is not None and r['rating'] < min_rating):
+            continue
+        dishes = [d for d in r['dishes'] if allowed(user, d) and evaluate(user['diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed and (not conf['request_diet'] or evaluate(conf['request_diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed) and (item_cap is None or d['price_paise'] <= item_cap) and (not food_query or food_query.casefold() in d['name'].casefold()) and (max_price_paise is None or d['price_paise'] <= max_price_paise) and query_match(query, r['name'], d['name']) is not None]
+        spice_minimums = [v for v in (min_spice_level, conf.get('min_spice_level')) if v is not None]
+        spice_maximums = [v for v in (max_spice_level, conf.get('max_spice_level')) if v is not None]
+        if spice_minimums or spice_maximums:
+            minimum = max(spice_minimums) if spice_minimums else None
+            maximum = min(spice_maximums) if spice_maximums else None
+            dishes = [d for d in dishes if type(d.get('spice_level')) is int and 1 <= d['spice_level'] <= 5
+                      and (minimum is None or d['spice_level'] >= minimum)
+                      and (maximum is None or d['spice_level'] <= maximum)]
+        dishes = [{**public_dish(dish), 'eta_minutes':dish_eta(user, r, dish),
+                   'query_match':query_match(query, r['name'], dish['name'])} for dish in dishes]
+        eta_limits = [v for v in (max_eta_minutes, conf['max_eta_minutes']) if v is not None]
+        if eta_limits:
+            dishes = [d for d in dishes if d['eta_minutes'] is not None and d['eta_minutes'] <= min(eta_limits)]
+        if dishes:
+            matches.append({'id': r['id'], 'name': r['name'], 'city': r['city'], 'cuisine': r['cuisine'], 'rating': r['rating'], 'matching_dishes': dishes})
+    source = catalog_source()
+    message = (f'{source} catalog; availability may be simulated, not live stock. Cross-contact cannot be ruled out.'
+               if matches else f'{source} catalog: no orderable results; availability or metadata may be unknown.')
+    return Result(status='OK', message=message, data={'restaurants': matches, 'source': source})
+
+@mcp.tool()
+def get_menu(restaurant_id: str, ctx: Context, min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None, max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None) -> Result:
+    """Return eligible synthetic menu items for one restaurant."""
+    user = user_for(ctx)
+    with closing(connect(DB)) as db:
+        user = commerce.profile(db, user['id'])
+        conf = commerce.settings(db, user['id'])
+        item_cap = conf['per_item_budget_paise']
+    if conf['spice_required']:
+        return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurant_id':restaurant_id, 'dishes':[], 'source':catalog_source()})
+    restaurant = next((r for r in fixture() if r['id'] == restaurant_id and r['city'].casefold() == user['city'].casefold()), None)
+    if not restaurant or restaurant.get('open') is not True:
+        return Result(status='NOT_FOUND', message='Restaurant not found')
+    dishes = [{**public_dish(d), 'eta_minutes': dish_eta(user, restaurant, d)}
+              for d in restaurant['dishes'] if allowed(user, d) and evaluate(user['diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed and (not conf['request_diet'] or evaluate(conf['request_diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed) and (item_cap is None or d['price_paise'] <= item_cap)]
+    spice_minimums = [v for v in (min_spice_level, conf.get('min_spice_level')) if v is not None]
+    spice_maximums = [v for v in (max_spice_level, conf.get('max_spice_level')) if v is not None]
+    if spice_minimums or spice_maximums:
+        minimum = max(spice_minimums) if spice_minimums else None
+        maximum = min(spice_maximums) if spice_maximums else None
+        dishes = [d for d in dishes if type(d.get('spice_level')) is int and 1 <= d['spice_level'] <= 5
+                  and (minimum is None or d['spice_level'] >= minimum)
+                  and (maximum is None or d['spice_level'] <= maximum)]
+    if conf['max_eta_minutes'] is not None:
+        dishes = [d for d in dishes if d['eta_minutes'] is not None and d['eta_minutes'] <= conf['max_eta_minutes']]
+    source = catalog_source()
+    message = (f'{source} catalog; availability may be simulated, not live stock. Cross-contact cannot be ruled out.'
+               if dishes else f'{source} catalog: no orderable items; availability or metadata may be unknown.')
+    return Result(status='OK', message=message, data={'restaurant_id': restaurant_id, 'dishes': dishes, 'source': source})
+
+def result_call(fn, *args):
+    try:
+        return Result(status='OK', message='Simulated development commerce.', data=fn(*args))
+    except commerce.Rejected as exc:
+        return Result(status='REJECTED', message=str(exc))
+
+@mcp.tool()
+def view_cart(ctx: Context, operation_id: str | None = None, reconcile: bool = False) -> Result:
+    """View the cart; an owner may explicitly reconcile an identified cart operation."""
+    uid=user_for(ctx)['id']
+    if operation_id is not None or reconcile:
+        if not operation_id:return Result(status='REJECTED',message='Operation identity is required.')
+        from backend import cart_lifecycle
+        try:
+            data=(cart_lifecycle.reconcile(DB,uid,operation_id) if reconcile else
+                  commerce.cart_operation_status(DB,uid,operation_id))
+            return Result(status='OK',message='Owner-scoped operation evidence.',data=data)
+        except (cart_lifecycle.Conflict,commerce.Rejected):
+            return Result(status='REJECTED',message='Invalid operation identity.')
+    return result_call(commerce.view, DB, uid, fixture())
+
+@mcp.tool()
+def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
+                operation: Literal['add', 'set', 'remove', 'replace', 'constraints', 'restrict', 'clear_spice', 'fence'] = 'add',
+                replace_dish_id: str | None = None, budget_paise: int | None = None,
+                request_allergens: list[str] | None = None, max_eta_minutes: int | None = None,
+                reset_constraints: bool = False, expected_cart_version: int | None = None,
+                proposal_id: str | None = None, per_item_budget_paise: int | None = None,
+                clear_per_item_budget: bool = False,
+                request_diet: Literal['veg', 'jain', 'eggetarian'] | None = None,
+                spice_required: bool = False, clear_spice: bool = False,
+                min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None,
+                max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None,
+                operation_id: str | None = None, workflow_id: str | None = None) -> Result:
+    """Edit your cart, fence prior versioned edits, or apply an owned reviewed proposal."""
+    if proposal_id is not None:
+        if operation_id is not None or workflow_id is not None:
+            return Result(status='REJECTED', message='Operation identity is unsupported for proposals.')
+        if not proposal_id or len(proposal_id) > 120:
+            return Result(status='REJECTED', message='Invalid proposal.')
+        return result_call(proposals.apply, DB, user_for(ctx)['id'], proposal_id)
+    if operation in ('add', 'replace') and find_dish(dish_id)[1] is None:
+        return Result(status='NOT_FOUND', message='Dish not found.')
+    uid=user_for(ctx)['id']
+    if operation_id is not None or workflow_id is not None:
+        from backend import cart_lifecycle
+        if (operation!='add' or replace_dish_id is not None or budget_paise is not None or
+            request_allergens is not None or max_eta_minutes is not None or reset_constraints or
+            per_item_budget_paise is not None or clear_per_item_budget or request_diet is not None or
+            spice_required or clear_spice or min_spice_level is not None or max_spice_level is not None):
+            return Result(status='REJECTED',message='Operation identity supports only version-bound cart additions.')
+        try:
+            prepared=cart_lifecycle.prepare(DB,uid,operation_id,workflow_id,dish_id,quantity,expected_cart_version)
+            if prepared!='COMMITTED':cart_lifecycle.dispatch(DB,uid,operation_id)
+        except cart_lifecycle.Conflict as error:
+            return Result(status='REJECTED',message=str(error))
+    return result_call(commerce.update_cart, DB, uid, fixture(), dish_id, quantity, operation, replace_dish_id, budget_paise, request_allergens, max_eta_minutes, reset_constraints, expected_cart_version, per_item_budget_paise, clear_per_item_budget, request_diet, spice_required, clear_spice, min_spice_level, max_spice_level, operation_id, workflow_id)
+
+@mcp.tool()
+def preview_order(ctx: Context) -> Result:
+    """Validate the live cart and issue an expiring, single-use confirmation."""
+    return result_call(commerce.preview, DB, user_for(ctx)['id'], fixture())
+
+@mcp.tool()
+def place_order(confirmation_id: str, ctx: Context, high_value_acknowledged_total_paise: int | None = None) -> Result:
+    """Place a previewed simulated order; totals above 200000 paise require exact-total acknowledgement."""
+    return result_call(commerce.place, DB, user_for(ctx)['id'], fixture(), confirmation_id, high_value_acknowledged_total_paise)
+
+@mcp.tool()
+def track_order(ctx: Context, order_id: str | None = None, confirmation_id: str | None = None) -> Result:
+    """Return the owner's persistent, simulated order timeline."""
+    if confirmation_id and not order_id:
+        found = commerce.find_order_by_confirmation(DB, user_for(ctx)['id'], confirmation_id)
+        return Result(status='OK', message='Simulated order found.', data=found) if found else Result(status='NOT_FOUND', message='No order found yet; the outcome may still be unknown.')
+    if not order_id or confirmation_id:
+        return Result(status='REJECTED', message='Provide one order ID or confirmation ID.')
+    return result_call(commerce.track, DB, user_for(ctx)['id'], order_id)
+
+@mcp.tool()
+def cancel_order(order_id: str, ctx: Context) -> Result:
+    """Cancel the owner's simulated order while it is PLACED."""
+    return result_call(commerce.track, DB, user_for(ctx)['id'], order_id, None, True)
+
+mcp_app = mcp.streamable_http_app()
+
+class AuthenticateMCP:
+    def __init__(self, app):
+        self.app = app
+    async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http':
+            headers = dict(scope['headers'])
+            try:
+                profile = profile_for_token(headers.get(b'authorization', b'').decode('latin-1'))
+            except restore_lab.RecoveryBlocked:
+                return await JSONResponse({'error':'Recovery admission unavailable'},status_code=503)(scope,receive,send)
+            if not profile:
+                return await JSONResponse({'error': 'Unauthorized'}, status_code=401, headers={'WWW-Authenticate': 'Bearer'})(scope, receive, send)
+            scope.setdefault('state', {})['twiggy_user'] = profile
+        await self.app(scope, receive, send)
+
+@asynccontextmanager
+async def lifespan(app):
+    setup()
+    async with mcp.session_manager.run():
+        yield
+
+class PrivateAPIResponses:
+    """Keep credentials and user responses out of browser and intermediary caches."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http' or not scope['path'].startswith(('/api/', '/mcp')):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_private(message):
+            if message['type'] == 'http.response.start':
+                headers = [(key, value) for key, value in message.get('headers', [])
+                           if key.lower() != b'cache-control']
+                message = {**message, 'headers':[*headers, (b'cache-control', b'no-store')]}
+            await send(message)
+
+        await self.app(scope, receive, send_private)
+
+
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(PrivateAPIResponses)
+web_hosts = configured_list('TWIGGY_WEB_HOSTS')
+if web_hosts:
+    if '*' in web_hosts:
+        raise ValueError('Web host settings require explicit values')
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=['127.0.0.1','localhost',*web_hosts])
+
+
+@app.exception_handler(restore_lab.RecoveryBlocked)
+async def recovery_unavailable(request: Request, exc: restore_lab.RecoveryBlocked):
+    return JSONResponse({'detail':'Recovery admission unavailable.'}, status_code=503)
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    return JSONResponse({'detail':'Invalid request fields.'}, status_code=422)
+
+@app.get('/health')
+def health():
+    return {'status': 'ok', 'mode': 'development'}
+
+@app.get('/api/catalog/source')
+def catalog_info():
+    source = catalog_source()
+    policy = None
+    with closing(connect(DB)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_provenance'").fetchone():
+            columns = {row[1] for row in db.execute('PRAGMA table_info(catalog_provenance)')}
+            if 'availability_policy' in columns:
+                policy = db.execute('SELECT availability_policy FROM catalog_provenance').fetchone()[0]
+    return {'source':source, 'availability_policy':policy}
+
+@app.get('/ready')
+def ready():
+    try:
+        with closing(connect(DB, mode='ro', timeout=1)) as db:
+            commerce.catalog(db)
+            db.execute('SELECT 1 FROM account_sessions LIMIT 1')
+            required = {'users', 'tokens', 'accounts', 'account_sessions', 'delivery_points',
+                        'cart_items', 'cart_settings', 'cart_item_limits', 'cart_order_diet',
+                        'cart_unverified_spice', 'cart_spice_levels', 'cart_recovery_scope', 'contract_attempts',
+                        'confirmations', 'orders', 'genie_recovery', 'genie_approval_retries', 'schema_migrations'}
+            present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            applied = {row[0] for row in db.execute('SELECT name FROM schema_migrations')}
+            migrations = {path.name for path in (ROOT / 'backend' / 'migrations').glob('*.sql')}
+            if not required.issubset(present) or not migrations or not migrations.issubset(applied):
+                return JSONResponse({'status':'unavailable'}, status_code=503)
+    except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError):
+        return JSONResponse({'status':'unavailable'}, status_code=503)
+    return {'status':'ready'}
+
+
+@app.post('/api/eval/token', status_code=201)
+def eval_token(profile: ProfileIn):
+    token = secrets.token_urlsafe(32)
+    with closing(connect(DB)) as db, db:
+        cur = db.execute('INSERT INTO users(diet,allergens,city,budget) VALUES(?,?,?,?)', (profile.diet, json.dumps(profile.allergens), profile.city, profile.budget))
+        db.execute('INSERT INTO tokens(token_hash,user_id) VALUES(?,?)', (sha256(token.encode()).hexdigest(), cur.lastrowid))
+    return {'token': token}
+
+@app.get('/api/profile')
+def get_profile(authorization: str | None = Header(default=None)):
+    user = profile_for_token(authorization)
+    if not user:
+        raise HTTPException(status_code=401, detail='Unauthorized')
+    return user
+
+app.include_router(genie_router)
+app.mount('/assets', StaticFiles(directory=ROOT / 'frontend'), name='assets')
+
+@app.get('/')
+def genie_home():
+    return FileResponse(ROOT / 'frontend/index.html')
+
+app.router.routes.append(Mount('/', app=AuthenticateMCP(mcp_app)))

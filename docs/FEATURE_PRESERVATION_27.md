@@ -1,0 +1,427 @@
+# Feature preservation and activation register — revision .27
+
+No roadmap mechanism is removed. The completion gates below are outstanding,
+not claims of acceptance. The final red-team research source remains unavailable;
+the nine-source requirement reconciliation is incomplete.
+
+| Mechanism | Present boundary / blocker | Next substantive action and activation gate |
+| --- | --- | --- |
+| Provider-independent runtime and fallback | Groq has a process-local health circuit; OpenAI and demo do not use it; no cross-provider fallback or durable coordination. | Add typed adapter capabilities and budgets, mutation-outcome reconciliation and deterministic integrated fault tests before enabling fallback. |
+| Concurrent commerce | Synchronized in-process ASGI review and duplicate-checkout races with seeded sessions; MCP is locally substituted in the checkout fixture; process/network overlap is unverified. | Isolated authenticated TCP/multi-process tests and post-commit response-loss recovery; one persisted order and no partial state. |
+| Accuracy laboratory | Versioned synthetic development registry; not held out or end-to-end. | Independent held-out application and multi-turn cases with case provenance, failure adjudication and separate metrics. |
+| Selective graph invalidation | Conservative invalidation remains; dependency completeness not established. | Establish one complete dependency slice, compare with full recomputation, enable only after zero missed invalidations. |
+| Conversation and clarification | Narrow typed spice and meal workflows; no general language assurance. | Expand supported language with independent negation, scope and multi-turn reference cases. |
+| Exact diagnosis and counterfactuals | Bounded candidate spaces; independently reviewed budget changes; no general minimum cardinality claim. | Expand authoritative constraints, independent references and connected stale-state cases. |
+| Optimization and proactive repair | Fixed supplied pools and bounded scenario comparisons; no complete catalog or robustness claim. | Validated configurable resource admission, pagination/background execution, independent scenario comparisons. |
+| Decision receipts | Owner-scoped durable unsigned allocation evidence; no issuer authenticity or privileged-DB integrity. | Trust model, managed signing keys/rotation when available, independent verifiers, migration and retention tests. |
+| Persistence and events | SQLite-centric transactions; no accepted multi-worker PostgreSQL, outbox or recovery workers. | Repository/transaction boundaries, migrations and actual PostgreSQL, outbox and crash-recovery acceptance. |
+| Policy and security | Existing owner isolation, authorization and approval boundaries; comprehensive security acceptance unfinished. | Complete scoped policy, injection and dependency tests, secrets handling and independent security review. |
+| Observability and reliability | Existing diagnostics and bounded deterministic fixtures; no measured production SLO. | Privacy-conscious tracing, metrics, repeated multi-turn and fault-injection laboratory with measured SLIs. |
+| Browser and product integration | Chromium namespace/sandbox incompatibility in current environment; no browser acceptance. | Use an authorized disposable VM or CI with sandbox support and run desktop/mobile approval and recovery flows. |
+| HTTPS deployment, MCP and recovery | MCP bounded connected coverage exists; secure persistent deployment, external interoperability and recovery remain unfinished. | Secure deployment, external MCP tests, backup/restore exercises and operational acceptance. |
+| Private publication | Independent publication lane; last recorded 35 paths and organizer-fixture provenance hold. | Complete manual review, portable tests, history review and guarded private push in that lane. |
+
+Existing limits on slots, candidates, assignments, scenarios, receipts, tool calls
+and durations are current resource/security controls, not proofs of fundamental
+domain limits. Expansion requires validated configurable budgets, admission,
+cancellation and honest incomplete-result semantics; unbounded search is not an
+acceptable substitute. Protected diets, allergens, locks and authorization are not
+relaxable to improve benchmark results.
+
+## Revision .28 continuity
+
+The Groq circuit registry now distinguishes configured model identities inside a
+single process and has a bounded capacity. This is not a unified provider adapter,
+workflow budget, safe cross-provider fallback, or distributed health service.
+The acceptance-only two-process TCP transaction gate is outside the production
+entrypoint. Duplicate checkout, uncertain-response recovery and provider fallback
+still require actual connected acceptance. Independent held-out application cases,
+selective-invalidation activation, and transactional outbox remain future work.
+
+## Revision .29 continuity
+
+The Groq provider-call path now uses a typed adapter and bounded provider-attempt
+budget. Test-only adapters exercise selection before any tool dispatch; actual
+Genie configuration still exposes only the Groq adapter through this boundary.
+OpenAI migration, configured safe cross-provider fallback, whole-workflow/tool
+budgets, token and cost accounting, and authoritative mutation reconciliation
+remain required. A test-only isolated MCP response-loss recovery scenario has
+been prepared; do not infer execution from the fixture. The two-process checkout
+race, new frozen held-out application corpus, graph activation and transactional
+outbox remain outstanding.
+
+## Revision .30 continuity
+
+An explicitly configured `TWIGGY_GROQ_FALLBACK_PROVIDER=openai` permits a
+Groq-to-OpenAI fallback before a model tool has been dispatched, provided the
+OpenAI key and model are configured. It is disabled by default and must not be
+used without authorization to transmit the conversation to that provider.
+The standalone OpenAI and deterministic execution paths are not yet unified.
+The budget applies to provider attempts, not the entire workflow, tools, token
+or cost usage. Committed/unknown-operation reconciliation and continuation,
+shared multi-worker health, configured deterministic adapters, and authenticated
+connected fallback acceptance remain outstanding. No live provider reliability
+has been established.
+
+## Revision .31 continuity
+
+Groq's opt-in OpenAI fallback may continue after completed `view_cart`,
+`get_menu` or `search_restaurants` calls, carrying the actual tool result. Any
+other model tool blocks automatic switching. Standalone OpenAI provider requests
+now use the common attempt boundary but retain their own protocol and tool loop;
+the deterministic domain script remains separate. Tool admission uses the
+provider-call deadline and existing tool count, but pre-provider operations,
+in-flight tools, tokens and reconciliation are not end-to-end budgeted. A
+completed mutation is not automatically replayed or reconciled for fallback.
+Actual mutation-aware reconciliation, generalized configuration, compatible
+provider routing and shared provider health remain planned.
+
+## Revision .32 continuity
+
+The streamed chat initializes a process-local owner-bound workflow context before
+its existing route. The context supplies the provider-attempt deadline and MCP
+admission limit, records reported usage without inventing missing values, and
+conservatively fences further consequential MCP dispatch after an uncertain call.
+Validated integer server settings are `TWIGGY_WORKFLOW_SECONDS` (1–300),
+`TWIGGY_WORKFLOW_PROVIDER_ATTEMPTS` (1–10),
+`TWIGGY_WORKFLOW_PROVIDER_SECONDS` (1–120), and `TWIGGY_WORKFLOW_MCP_CALLS`
+(1–100). Defaults are 120, 5, 20 and 32. A dispatched write is not cancelled
+at the interactive deadline; existing uncertainty handling remains authoritative.
+These settings do not cover all synchronous application/database operations or
+checkout/recovery, do not impose token or cost limits, and are not a durable
+operation ledger. Generalized provider configuration, unified tool policy,
+consequential-operation reconciliation and safe provider continuation remain
+required. The isolated test-only provider fixture is not an external provider.
+
+## Revision .33 continuity
+
+A new SQLite `cart_operations_v1` row is written atomically with a supported
+version-bound plain cart addition when an operation and workflow identity are
+supplied. Same-owner, same-request retries return current cart state with the
+original commit version; identity conflicts are rejected. A missing record is
+UNKNOWN, never proof of noncommitment. Owner-scoped records are bounded to 1000
+per owner and are not silently deleted. This slice contains committed evidence
+only: no durable prepared/dispatch-pending journal, restart-surviving unknown
+fence, noncommit proof, generalized cart-operation support, or outbox exists.
+Provider switching after a confirmed cart addition is allowed only after the
+owner-bound commit record and current cart version match; the switched provider
+cannot perform another cart write in the same turn. A fresh explicit request may
+start another operation. Broader reconciliation and token budgets remain open.
+
+## Revision .34 continuity
+
+For explicitly identified version-bound plain cart additions, an owner-scoped
+SQLite dispatch extension persists PREPARED, DISPATCH_PENDING and
+COMMITTED_PENDING_ACK until reconciliation closes the identity as COMMITTED or
+NOT_COMMITTED. The common SQLite writer lock prevents a late dispatch after a
+noncommit resolution. Other cart operations, reviewed changes, checkout and
+external merchant mutations retain their existing recovery mechanisms and are
+not covered by this lifecycle. The owner may read cart state and invoke the
+specific reconciliation endpoint while a cart-operation fence is active.
+
+The cart-add outbox stores minimal events atomically with journalled additions.
+`python -m tools.run_cart_outbox --database PATH` runs a bounded internal audit
+projection. Claims use expiring leases and bounded attempts; terminal events
+remain DEAD for inspection. This is not external delivery or a complete recovery
+worker platform. Existing .33 events are not retroactively backfilled. The 1000
+operations-per-owner admission limit remains; no archival or deletion is
+implemented, and unresolved identities must never be silently removed. Provider
+continuation after a process restart, general token budgets and broad multi-worker
+acceptance remain unfinished. A verified backup and migration procedure remains
+required for real deployments; no safe production rollback is claimed.
+
+## Revision .35 continuity
+
+Explicitly identified, version-bound plain additions are prepared at the MCP
+handler even when invoked directly. `view_cart` accepts an explicit operation
+identity and `reconcile=true` for owner-authorized recovery without adding a
+ninth tool; model-dispatched recovery arguments are rejected. Unidentified
+legacy MCP edits remain available but cannot provide pre-receipt identity
+assurance. SQLite lifecycle states and the existing 1000-record admission
+boundary remain; safe archival, two-process duplicate checkout, post-restart
+provider continuation and externally durable event delivery remain required.
+
+The .35 source includes acceptance fixtures for two independently authenticated
+MCP checkout attempts on separate processes and for a lost MCP placement response
+followed by restart and confirmation-based retry. These tests are synthetic and
+must not be described as passed until their scenario artifact is inspected. The
+combined Genie unknown/fence/retry lifecycle, safe long-term identity archival,
+post-restart provider continuation and external outbox effects remain open. A
+separate acceptance-only worker deliberately stalls after claiming an internal
+outbox event, allowing a test to kill it and verify lease recovery by another
+process; this does not establish an external exactly-once delivery guarantee.
+
+## Revision .39 reconciliation — provisional foundation
+
+The canonical register retains all earlier outstanding gates. Original nine-source
+section mappings and the final red-team source remain unavailable: these are
+reconciliation gaps, not inferred requirements. The following stable identities
+cover affected slices; status applies only to the described scope.
+
+| ID and source | Status and implementation | Evidence and limits | Completion gate |
+| --- | --- | --- | --- |
+| R39-CATALOG, revision .39 §§3–6 | FOUNDATION_ONLY: `backend/catalog_revision.py` (`setup`, `current`), `backend/commerce.py` (`setup`) | Standard-library SQLite tests cover catalog-wide changes and rollback; no connected verification or fact-level evidence. | Complete mutation-boundary audit, entity/category evidence, history completeness, migrations and replacement semantics; test integrated and authenticated paths. |
+| R39-AUTH, §§7–9 | PARTIALLY_IMPLEMENTED: existing `backend/proposals.py`, `backend/commerce.py`, `backend/meal_intent.py` | Snapshot-based bindings remain vulnerable to change-and-revert; ledger is not an authorization binding. | Dependency-aware revision binding and connected stale proposal, allocation, repair and checkout rejection. |
+| R39-GRAPH, §§10–13 | PARTIALLY_IMPLEMENTED: `backend/intent_graph.py`, `backend/recommendation_recomputation.py` | Existing narrow one-candidate read-only reuse; no multi-candidate operational propagation or ranking proof. | Complete dependency contract, selective propagation, pool discovery, final verification and conservative fallbacks. |
+| R39-CORRECTNESS, §§14–16 | FOUNDATION_ONLY: `backend/decision_recomputation.py`, `evals/selective_recomputation_38.py` | Historical .38 differential comparison; no .39 domain oracle or independent acceptance. | Bounded independently coded oracle and difficult differential cases with zero missed consequences. |
+| R39-EFFICIENCY, §§17–18 | NOT_STARTED for .39 | Prior .38 timings show no supported advantage. | Repeated whole-path benchmark with workload sizes, tails, memory and agreement. |
+| R39-APPLICATION, §§19–22 | PARTIALLY_IMPLEMENTED: existing catalog adapters and .38 application evaluations | Prior 20 discovery and 11 conversation cases; no new .39 catalog or live-model evaluation. | New frozen unfamiliar cases, authenticated acceptance and authorized live-provider harness. |
+| R39-REGRESSION, §§23–25 | BLOCKED: local runtime dependencies and Docker socket unavailable | .38 evidence preserved, not rerun; .39 final-source discovery not executed. | Restore isolated runtime, run full discovery and affected connected scenarios, then complete source-bound reconciliation. |
+
+The .39 ledger is a recoverable intermediate, not a release or acceptance
+checkpoint. Remaining enterprise workstreams and previous completion gates above
+remain binding. No publication or external inference is authorized by this entry.
+
+## Revision .39.02 continuation
+
+| ID | Status and actual scope | Verification and remaining gate |
+| --- | --- | --- |
+| R39-CATALOG | PARTIALLY_IMPLEMENTED: `catalog_revision.setup/current`; catalog-wide generation and revision, complete-number history check, triggers and malformed/missing evidence fail-closed. | SQLite tests cover six concurrent processes, rollback, reopen, replacement and reversal. Entity/fact evidence, semantic no-op classification, backup rollback protection and connected mutation coverage remain. |
+| R39-AUTH | PARTIALLY_IMPLEMENTED: `proposals.state_fingerprint/current`, `meal_intent.allocation_state`, `commerce.preview/place`, `decision_recomputation.recompute`. Catalog-wide revision invalidates pending review and confirmation; committed checkout retry remains recoverable. | Local recommendation and repair cases and one actual authenticated MCP checkout reversal case passed. Connected allocation, repair and recommendation reversal, restart, concurrency and whole-database restore are not accepted. Conversational re-review after reversal remains a product gap. |
+| R39-GRAPH | PARTIALLY_IMPLEMENTED: .38 single-candidate read-only feasibility reuse remains; no .39 multi-candidate traversal, ranking or complete change evidence. | Implement dependency contract, authoritative change classification, candidate discovery, transitive propagation, final verification and independent comparisons. |
+| R39-REGRESSION | PARTIALLY_IMPLEMENTED: existing verified runtime and isolated Docker image located; prior failed evidence retained. | Final-source discovery, application case regressions and affected connected scenarios must pass against an immutable source fingerprint. |
+
+A database restored together with its own history cannot detect its rollback.
+External trusted recovery-generation control and an operator restoration process
+remain mandatory. Original Phase A–M requirements and earlier outstanding gates,
+including unfamiliar catalogs, live-model readiness and independent optimization,
+remain binding. The missing research sources are not reconstructed here.
+
+## Revision .39.03 intermediate reconciliation
+
+| ID | Status and supported scope | Verification and completion gate |
+| --- | --- | --- |
+| R39-CATALOG | PARTIALLY_IMPLEMENTED: `catalog_revision.setup`, `replace_catalog`, `classify`, `changes_between`; controlled transactional JSON mutations record bounded entity/field evidence, raw SQL writes remain incomplete. | Focused SQLite evidence includes rollback, concurrent processes, reversal and missing detail. Complete mutation entrypoint integration, safe total retention and restoration epoch remain. |
+| R39-AUTH | PARTIALLY_IMPLEMENTED: .39.02 catalog-wide proposal and checkout revision bindings retained; `genie.eligible_workflow` adds an explicit renewed-review route for verified unchanged assignments. | One local synthetic mocked-provider conversation and .39.02 connected checkout evidence; connected recommendation, allocation, repair and re-review reversal still required. |
+| R39-GRAPH | PARTIALLY_IMPLEMENTED: `recommendation_recomputation._multi_evidence`, `_multi_reusable` and `recompute` use existing graph traversal and complete change evidence for fixed verified candidates, empty carts and read-only feasibility only. | Local differential and authenticated HTTP tests cover one relevant price change. Discovery, ranking, shared/scoped requirements, broader malformed-evidence cases and final verification remain. |
+| R39-CORRECTNESS | PARTIALLY_IMPLEMENTED: independently coded `test_bounded_domain_oracle_3903` compares ten simple one-dish statuses/subtotals. | The oracle does not cover ranking, allocation or all domain cases and is not externally independent. Full production-domain and connected comparisons remain. |
+| R39-RECOVERY | NOT_STARTED: independently trusted recovery epoch, restore procedure and rollback acceptance remain required. | Restoring the database and its own ledger together cannot detect rollback. |
+| R39-EFFICIENCY | NOT_STARTED: no repeated whole-path .39.03 comparison or performance claim. | Measure full, conservative and selective paths including discovery, verification and memory across representative workloads. |
+
+All earlier Phase A–M and publication gates remain binding. The final red-team
+research source and full nine-source reconciliation remain unavailable. This
+intermediate work is not a complete .39.03 release or production validation.
+
+## Revision .39.04 intermediate reconciliation
+
+| ID | Status and scope | Local evidence and remaining completion gate |
+| --- | --- | --- |
+| R39-RECOVERY | FOUNDATION_ONLY: `backend/restore_lab.py` implements an experimental external-reference state machine and cooperative admission for disposable databases only. | Local interruption, reference loss, epoch mismatch and separate-process lock tests. Production entrypoints are not fenced or recovery-generation bound; restoration and reconciliation are not accepted. |
+| R39-CATALOG | PARTIALLY_IMPLEMENTED: `catalog_revision.compact_change_details` and `catalog_evidence_retention` track the retained entity-detail floor without resetting revision identity. | Local boundary, restart, reversal and concurrent-process tests. Global ledger retention, archival, configuration and connected acceptance remain. |
+| R39-GRAPH | PARTIALLY_IMPLEMENTED: .39.03 fixed-pool read-only selective slice retained; contexts outside retained evidence fall back. | Additional local retention-boundary differential cases. Complete discovery, ranking-aware execution, scoped constraints and connected matrix remain. |
+| R39-CORRECTNESS | PARTIALLY_IMPLEMENTED: bounded domain oracle adds three independent known-price ranking/tie scenarios. | Discovery, unknown cases across larger pools, independent allocation oracle and broad differential agreement remain. |
+| R39-EFFICIENCY | NOT_STARTED: no repeated end-to-end benchmark or supported speedup claim. | Measure the full production discovery/verification/ranking pipeline after it exists. |
+
+All prior requirements, including unfinished live-provider, optimization,
+PostgreSQL, security, observability, browser and external interoperability gates,
+remain binding. The unavailable final red-team report is not reconstructed.
+
+## Revision .39.05 intermediate reconciliation
+
+| ID | Status and actual scope | Evidence and completion gate |
+| --- | --- | --- |
+| R39-RECOVERY | PARTIALLY_IMPLEMENTED: `recovery_admission.connect`, `dev_api.connect`, `app.ready`, `recovery.save/lookup`, and backup reader participate when an external reference is explicitly configured and the DB is enrolled. | Local transaction and synthetic two-process HTTP/MCP/worker fencing tests; legacy unconfigured DBs are not protected. Audit remaining import, maintenance, direct caller-owned DB and worker boundaries. |
+| R39-AUTH | PARTIALLY_IMPLEMENTED: `proposals.state_fingerprint` binds enrolled epoch; `commerce.preview/place` bind confirmation epochs while preserving committed retry. | Local synthetic epoch rotation only; prepared operations, provider continuation and connected post-restore matrix remain. |
+| R39-RESTORE | FOUNDATION_ONLY: `.39.04 restore_lab` remains blocked after restoration; no supported live restore, durable per-operation reconciliation or reviewed return-to-ready exists. | Implement independently trusted evidence and all-path admission before any production restoration claim. Absence after restoring a backup is not noncommit evidence. |
+| R39-GRAPH | PARTIALLY_IMPLEMENTED: prior fixed-pool read-only slice retained. | Complete candidate discovery/ranking, total history retention and full efficiency research remain. |
+
+All earlier Phase A–M, security, live-provider, PostgreSQL, browser,
+interoperability and research gates remain open. The unavailable final red-team
+source is not reconstructed. This entry is not production validation.
+
+## Revision .39.06 intermediate reconciliation
+
+| ID | Status and actual scope | Verification and completion gate |
+| --- | --- | --- |
+| R39-RECOVERY | PARTIALLY_IMPLEMENTED: `recovery_admission.require_admitted` guards caller-owned catalog/receipt and selected setup/outbox functions for enrolled databases. | Local raw-connection rejection and admitted-connection tests. Import, maintenance, other caller-owned boundaries, explicit enrollment and connected coverage remain. |
+| R39-OPERATIONS | PARTIALLY_IMPLEMENTED: `cart_lifecycle.prepare/dispatch/reconcile`, `commerce.update_cart`, `workflow_context.Workflow`, `genie.call` bind enrolled prepared additions and check provider workflow epochs. | Synthetic epoch rotation tests show stale pending dispatch blocked, unknown retained and known committed retry preserved. Other mutations and durable provider continuation remain unbound or incompletely verified. |
+| R39-RESTORE | FOUNDATION_ONLY: connected synthetic test exercises the existing laboratory installation while two app processes remain fenced. | A post-backup mutation is absent after restore and readiness remains blocked. No supported production restore, authoritative complete external operation evidence, reviewed reconciliation or legitimate safe return-to-ready exists. |
+| R39-GRAPH | PARTIALLY_IMPLEMENTED: prior fixed-pool informational reuse and detail-retention floor preserved. | Complete discovery/ranking, total-history retention, broader independent comparison and end-to-end efficiency remain required. |
+
+All previous Phase A–M requirements and unresolved research-source gaps remain
+binding. No external inference or production restoration acceptance is asserted.
+
+## Revision .39.07 intermediate reconciliation
+
+| ID | Status and actual scope | Verification and completion gate |
+| --- | --- | --- |
+| R39-EVIDENCE | PARTIALLY_IMPLEMENTED: `planned_recovery.create_backup/prepare` produce SHA-256-bound backup and pre-restore SQLite snapshots under the cooperative lock. | Synthetic-only planned restore with an intact primary database; no independent disaster-recovery journal, complete external-outcome evidence, operation sequence, retention or all-entrypoint acceptance. |
+| R39-RECONCILIATION | PARTIALLY_IMPLEMENTED: `planned_recovery.review/cancel_rollback_and_adopt` bind a review to exact snapshots and return to readiness only by cancelling the rollback and adopting the preserved pre-restore state. | Synthetic local and connected cart/order pilots; unknown dispatch blocks. No reconstruction onto an older backup, general external operation reconciliation, operator identity or production recovery procedure. |
+| R39-RESTORE | FOUNDATION_ONLY: existing `restore_lab` installer and guarded connections are exercised by the synthetic pilot. | Complete supported admission, journal-mode support, crash windows, genuine independent disaster evidence and production restoration remain required. |
+| R39-GRAPH | PARTIALLY_IMPLEMENTED: earlier fixed-pool read-only graph slice preserved. | Discovery, ranking-aware execution, total-history retention and independent efficiency comparison remain open. |
+
+All earlier Phase A–M, enterprise, research and publication gates remain
+binding. The unavailable final red-team report is not reconstructed.
+
+## Revision .39.08 intermediate reconciliation
+
+| ID | Status and scope | Verification and completion gate |
+| --- | --- | --- |
+| R39-AUTH | PARTIALLY_IMPLEMENTED: existing recommendation, allocation, repair and checkout revision bindings remain; connected reversal and conversational fresh-review cases added to `test_genie.py` and `connected_flagship_acceptance.py`. | Synthetic HTTP/MCP scenarios cover stale rejection and fresh approval; broader cross-session, expiry and concurrent authorization matrix remains. |
+| R39-GRAPH | PARTIALLY_IMPLEMENTED: `intent_graph.city_recommendation_graph/city_recommendation_affected`, `recommendation_recomputation.city_recommendations` and `genie.city_recommendation_recompute`. | Authenticated city-listing endpoint, empty cart, <=20 dishes, typed shared constraints and lowest-subtotal ranking; local differential and one connected pool-addition scenario. Named searches, larger pools, scoped meals, complete product UI and broader connected acceptance remain. |
+| R39-CORRECTNESS | PARTIALLY_IMPLEMENTED: `test_city_domain_oracle_3908` uses two independently specified synthetic catalogs through the canonical adapter; `test_city_recomputation_3908` compares full/selective traversal. | Independent fixture expectations are bounded; full traversal shares production verifier. Broader cases, external evaluation and live-model accuracy remain. |
+| R39-HISTORY | PARTIALLY_IMPLEMENTED: `catalog_revision.configure_history_retention/compact_revision_history` enable an explicit bounded current-generation ledger and conservative old-interval fallback. | Local compaction, restart, generation and concurrency tests; policy defaults to unbounded until configured, and operational deployment/retention acceptance remains. |
+| R39-EFFICIENCY | PARTIALLY_IMPLEMENTED: `evals.city_graph_3908` compares full, conservative and selective service calls including final verification. | Limited to synthetic 5/10/20 candidate pools; HTTP, larger workloads and production effects are unmeasured. No superiority asserted. |
+
+## Product integration continuation
+
+| Requirement | Status and supported scope | Remaining completion gate |
+|---|---|---|
+| R39-PRODUCT-GRAPH | PARTIALLY_IMPLEMENTED: `frontend/index.html` and `frontend/app.js` expose `POST /api/genie/recommendations/city-recompute`; `recommendation_recomputation.city_recommendations` returns catalog-snapshot display labels. The check is informational and grants no selection or order authorization. | Browser acceptance; normal review and selection integration; city pools over 20 dishes, nonempty carts, scoped allocations and full product discovery remain unsupported by this path. |
+| R39-ORGANIZER-APPLICATION | PARTIALLY_IMPLEMENTED: the local organizer adapter accepted 120 restaurants and 3,000 dishes. A scripted-provider diagnostic attempted all 40 supplied intents: 22 success, 18 indeterminate, zero recorded failures. The explicit `listed` simulator policy assumed availability for all 3,000 dishes because availability was absent. | Independent partitioned evaluation, verified live-model execution and browser acceptance; no claim that simulated availability represents live stock or that indeterminate outcomes succeeded. |
+| R39-BROWSER | BLOCKED: the browser access host was unavailable during this continuation. Frontend syntax and authenticated HTTP/MCP checks are not browser acceptance. | Run desktop and mobile acceptance in an authorized sandboxed browser environment and capture private evidence. |
+
+The existing incomplete restoration, independently durable recovery evidence,
+complete authorization coverage, research reconciliation and enterprise gates
+remain required. This continuation does not establish production readiness.
+| R39-RECOVERY | PARTIALLY_IMPLEMENTED: earlier opt-in admission and synthetic rollback-cancellation pilot preserved. | Full operation evidence, disaster recovery, complete admission, reviewed reconciliation and supported real restoration remain required. |
+
+All prior Phase A–M, provider, security, PostgreSQL, browser, interoperability,
+publication and research-source gates remain binding. The unavailable final
+red-team source is not reconstructed.
+
+## Conversational city comparison continuation
+
+| Requirement | Status and evidence | Remaining completion gate |
+|---|---|---|
+| R39-CITY-DISCOVERY | PARTIALLY_IMPLEMENTED: `recommendation_recomputation.city_recommendations` rediscovers the complete known city pool. Up to 20 entries use the existing selective graph; larger admitted pools use full recomputation and final verification. Default admission is 5000 listings, configurable via `TWIGGY_CITY_DISCOVERY_MAX_CANDIDATES` (20–50000). An authenticated organizer-catalog HTTP chat check rediscovered and recomputed 500 Pune entries, with 290 verified and an unchanged cart; availability used the explicit listed-item simulator assumption. | Scalable admission and pagination; independent complete-catalog oracle; broader city and concurrent-workflow acceptance. This is informational and cannot authorize a cart or order. |
+| R39-CITY-CONVERSATION | PARTIALLY_IMPLEMENTED: `genie.chat` routes an explicit unqualified request to compare dishes in the user's city to the city assurance path; `frontend/app.js` renders the resulting event. Existing recommendation contexts, active meal plans, pending proposals and scoped requirements remain on their normal paths. Connected tests verify reuse after repeat, one-candidate recomputation after a relevant change, cart preservation and retention of an existing meal plan. | Generalized typed conversational refinement, executable reviewed selection from these informational results, broader graph integration and actual browser acceptance remain. |
+| R39-PRODUCT-BROWSER | BLOCKED: the computer-use browser access host was unavailable in the prior continuation. Syntax and HTTP tests are not browser verification. | Execute desktop/mobile workflows in an authorized sandboxed browser environment. |
+
+The 40-intent organizer scripted diagnostic from the prior continuation remains
+22 successful and 18 indeterminate, not a live-model score. Its evidence predates
+this conversational city route. Recovery, transaction uncertainty fences,
+provider continuation, PostgreSQL, security and all Phase A–M work remain
+required; no production or disaster-recovery acceptance is implied.
+
+## Reviewed city selection and operator acceptance preparation
+
+| Requirement | Status and evidence | Remaining completion gate |
+|---|---|---|
+| R39-CITY-SELECTION | PARTIALLY_IMPLEMENTED: `recommendation_recomputation.city_recommendations`, `genie.city_selection_context`, `recommendation_assurance.issue` and the existing `recommendations/selection/review` proposal path support fresh owner-bound review of a verified city listing. The reference is not authorization; catalog/recovery fingerprint, cart version, intent revision and request revision are checked. Connected synthetic scenarios cover explicit approval, cross-account denial, change-and-revert rejection, fresh replacement review, and a pool above 20. | Browser and live-model acceptance; comparison-only extra budget and other unsaved restrictions remain read-only until separately reviewed; broader scoped allocation dependencies remain. |
+| R39-LIVE-PILOT | BLOCKED: `tools/operator_groq_pilot.sh` prepares an intent-only synthetic Groq pilot using the explicitly selected model, source fingerprint, verified runtime and an operator-confirmed account quota/billing condition. It performs model discovery before inference. The key was unavailable here, so no live model or account-specific limit was verified. | Authorized operator execution and inspection, then independently paced ordinary, allocation, repair, checkout and organizer acceptance; actual usage and failures must be reported. |
+| R39-BROWSER-OPERATOR | BLOCKED: `tools/operator_browser_acceptance.sh` and `operator_browser_inner.sh` prepare synthetic desktop/mobile checks under a Bubblewrap network namespace and local Chrome sandbox, with no unsafe fallback. The browser access host was unavailable here; the scripts have not yet established a browser pass. | Operator-run isolated browser preflight, actual screenshots and inspected results; repair demonstrated defects. |
+| R39-PERSISTENT-DEPLOYMENT | BLOCKED: existing systemd/Caddy templates and `docs/DEPLOYMENT.md` provide a single-host staging runbook and external MCP smoke commands. No host, DNS, credential, HTTPS endpoint or paid service has been provisioned. | Authorized host and configuration, external official MCP and restart-persistence acceptance, edge limits, backup and recovery review. |
+
+The complete Phase A–M enterprise work, including independently durable
+recovery evidence, disaster recovery, PostgreSQL, provider continuation,
+security and research reconciliation, remains binding. Synthetic local checks
+are not production validation.
+
+## Read-only post-loss approval retry
+
+| Requirement | Status and scope | Remaining completion gate |
+|---|---|---|
+| R39-GENIE-POSTLOSS-RETRY | PARTIALLY_IMPLEMENTED: locally verified on disposable SQLite state; `recovery.save`, `recovery.lookup_approval`, migration `014_genie_approval_retries.sql`, and `genie.retry_approved_order` bind a hashed approval-review identity and stage to the existing owner/session-scoped recovery record. The retry reads an already committed order or returns UNKNOWN; it never dispatches placement. When the original review identity remains available, the UI checks this path before the existing outcome recovery after a lost response and does not fall back to an unrelated recovery record if the identity is unavailable. Older recovery records without a review binding retain the existing recovery path. | Cross-process synthetic acceptance passed for read-only retry before and after restart, an authenticated other account, and exactly one persisted order. The complete transaction runner remains PARTIAL_PASS. Browser acceptance, broader failure cases and independently durable disaster-recovery evidence remain; older restored databases may lack committed operations. |
+
+
+The synchronized two-process synthetic counterfactual review race passed with
+one approved budget-change commit, one rejected stale approval, and no cart or
+order mutation. This bounded acceptance does not prove all counterfactual races.
+
+## Natural city-comparison wording
+
+| Requirement | Status and verification | Remaining completion gate |
+|---|---|---|
+| R39-CITY-CONVERSATION | PARTIALLY_IMPLEMENTED: `genie.chat` recognizes additional unqualified requests with polite prefixes and a trailing please. The existing city graph, authoritative verification, draft-protection checks and non-authorizing review flow remain in use. The connected synthetic HTTP/MCP test `test_city_comparison_accepts_natural_unqualified_requests` checks three natural forms, unchanged cart state, and that a request with an extra budget does not enter this unqualified route. Three existing connected city and review tests also passed. | General interpretation of additional constraints, live-model behavior, organizer accuracy, desktop/mobile browser acceptance and larger product workflows remain unverified by this change. |
+
+The protected 40-case organizer diagnostic remains 22 successful and 18
+indeterminate; absent an observable candidate, preview or other required
+condition, its evidence cannot identify the underlying cause for every case.
+The latest operator Groq and browser runs were not found and are not claimed.
+All earlier enterprise, safety and research completion gates remain binding.
+
+## Private task diagnostics and operator acceptance continuation
+
+| Requirement | Status and scope | Remaining completion gate |
+|---|---|---|
+| R39-ORGANIZER-DIAGNOSTICS | PARTIALLY_IMPLEMENTED: `genie.call` records opt-in, allowlisted MCP transport names and statuses; `execute_tool` can record aggregate post-MCP filter categories. `organizer_tasks.safe_observation` records bounded returned-candidate counts, source coverage, review-event presence and question presence without retaining request or response text. The 40-case scripted diagnostic remained 22 success and 18 indeterminate. Of the 18, 17 only read the cart and one also searched; none returned an observable recommendation. Source-wide price, spice and allergen-list fields were present for 3,000 records and source availability was absent. | Record structured request interpretation where available and distinguish the full discovery pool from post-MCP filtering. Determine the relevance of questions and root causes through live evaluation or review; question presence is not correctness, and the scripted outcomes are not a live-model score. |
+| R39-ORGANIZER-JUDGE | PARTIALLY_IMPLEMENTED: clarification scoring uses bounded request categories and leaves unsupported question relevance indeterminate. Synthetic judge test examples have been rewritten; organizer-derived files and the complete outgoing tree still require provenance review. | Independently review the entire publication candidate and evaluate clarifications and evidence-backed no-match results against a frozen contract without inflating successes. |
+| R39-LIVE-PILOT | PARTIALLY_IMPLEMENTED: the operator's private summary records an intent-only live Groq review with the requested configured model and no observed mutation. The response interface did not report a model identity, billing or a saved source fingerprint. `operator_groq_pilot.sh` now records the supplied source fingerprint and selected mode, and can run the existing full synthetic flagship when explicitly selected. | Verify operator account access and billing, run and inspect the fingerprint-bound full pilot, then evaluate ordinary and organizer workflows with bounded authorized inference. |
+| R39-BROWSER | BLOCKED: the local Bubblewrap runner could not initialize Chrome's sandbox; the separate pinned container preflight also failed to create Chrome's namespace. A sandbox-preserving disposable-VM option is documented in `DEPLOYMENT.md` but has not been provisioned or verified. | Run actual desktop and mobile acceptance in a compatible authorized environment; inspect screenshots and persisted state. |
+
+No diagnostic record is authorization. Prior recovery restrictions, publication
+holds, all Phase A–M enterprise work and the unavailable final red-team source
+remain unchanged.
+
+## Reviewed numeric-spice continuation
+
+| Requirement | Status and supported scope | Remaining completion gate |
+|---|---|---|
+| R39-SPICE-CONTINUATION | PARTIALLY_IMPLEMENTED: after a previously reviewed combined request asks for qualitative spice, `genie.numeric_spice_continuation_review` accepts an explicit numeric answer through chat or the continuation control and creates a new revision-bound spice proposal. `proposals.apply` exposes an internal transaction-bound continuation fingerprint; only after explicit approval does Genie resume the original search. `frontend/app.js` provides numeric bounds and approval controls. Existing restrictions and the unchanged cart are preserved. | Connected synthetic tests cover continuation, numeric filtering, stale catalog change-and-revert, cross-session denial and existing remove-spice behavior. Broader wording, live-model acceptance, desktop/mobile browser acceptance and organizer task success remain open. |
+
+The continuation does not establish a mapping from qualitative language to a
+number. A customer must provide the numeric bounds and approve the reviewed
+change; missing or zero listed spice data is not treated as a numeric match.
+
+The operator subsequently supplied a full Groq flagship bundle bound to source
+manifest `04027a47c17052fcea68e755862c17c431398be05812659008b5e7fbd8dac6ed`.
+Its eight reported checks passed on synthetic data, including independently
+verified allocation, reviewed repair, separate checkout approval and official
+MCP SDK isolation/retry. The initial intent used live model interpretation;
+allocation and repair used deterministic routing. The provider did not report
+model identity or billing data. This evidence predates numeric-spice continuation
+and does not establish live organizer or current-source browser acceptance.
+
+`tools/operator_organizer_live.sh` prepares a private, paced and bounded Groq
+organizer first-turn run after explicit account quota and billing confirmation.
+It is not evidence of a completed live evaluation. Broader multi-turn live
+workflows, constraint coverage and externally independent evaluation remain
+required.
+
+## Search refinement and multi-turn acceptance continuation
+
+| Requirement | Actual scope and verification | Remaining gate |
+|---|---|---|
+| R39-REQUEST-REFINEMENT | `request_intelligence.apply_draft_edits` resolves a draft's qualitative-spice question only after an explicit numeric minimum. `genie.search_continuation` passes numeric bounds into discovery and independently filters returned facts; missing numeric facts do not satisfy the bounds. A connected synthetic regression checks the 20-candidate boundary, owner isolation, review, explicit approval, one cart change and rejected duplicate approval. | Live-model and desktop/mobile acceptance; extend supported requirement types without weakening account restrictions. |
+| R39-DIET-CONTINUATION | `FoodContinuation` and `proposals.narrow_order_constraints` support the existing eggetarian and unrestricted diet choices while retaining account restrictions. Unrestricted diet does not assert a meat requirement. The connected synthetic test verifies a vegetarian account is not weakened. | Broader live and browser workflows, including scoped meal constraints. |
+| R39-REFINEMENT-UI | `frontend/app.js` exposes the search-draft editor from grounded results, including portion, diet, exclusions, numeric spice and ETA fields; these edit the draft, not the cart or account. | Actual accessible desktop/mobile browser acceptance remains blocked by the documented sandbox environment. |
+| R39-MULTITURN-INDEPENDENT | `evals.clarification_multiturn` uses an independently specified synthetic catalog and authenticated application HTTP/MCP to check meaningful question categories, follow-up, authoritative constraints and persisted cart/order state. The bounded Groq operator runner requires explicit model, quota and billing confirmation. | Execute current-source live cases and complete organizer multi-turn evaluation; deterministic synthetic outcomes are not a live accuracy estimate. |
+
+These additions preserve all prior requirements and unresolved recovery,
+publication, deployment, browser, Phase A–M, and research gates. The missing
+final red-team report remains a source gap.
+
+## Organizer evaluation interruption handling
+
+| Requirement | Actual scope and verification | Remaining gate |
+|---|---|---|
+| R39-ORGANIZER-INTERRUPTION | `organizer_tasks.write_summary` atomically persists a private snapshot and fsyncs it before dispatch, marking the current case `in_progress` and later cases `not_attempted`. `tools.organizer_resume.reserve` selects only explicitly unattempted cases from a finalized matching source/archive/model bundle and uses a one-shot private snapshot claim. Focused synthetic tests exercise interruption, source matching and duplicate claim rejection. | Actual operator-run quota interruption and continuation; reconcile complete cross-batch denominators. This is not a global operation journal and cannot prevent separately initiated overlapping fresh runs. Missing and in-progress cases remain uncertain. |
+
+## Customer retrieval of allocation evidence
+
+| Requirement | Actual scope and verification | Remaining gate |
+|---|---|---|
+| R39-RECEIPT-CUSTOMER-RECOVERY | The existing allocation review now displays the durable owner-scoped reference and links to a retrieval form in `frontend/app.js` and `frontend/index.html`. Retrieval uses `GET /api/genie/meal-intent/receipt/{receipt_id}` and displays captured-evidence verification, freshness and food subtotal. An actual synthetic HTTP regression checks creation, same-owner retrieval, other-owner denial, stale status and no item/order mutation. Evidence is unsigned and does not grant approval. | Desktop/mobile browser and restart acceptance; expand receipt coverage and establish independently managed signing/authenticity for the supported enterprise trust model. |
+
+## Customer-selected hypothetical scenarios
+
+| Requirement | Actual scope and verification | Remaining gate |
+|---|---|---|
+| R39-SCENARIO-CUSTOMER | `frontend/app.js` lets a customer inspect dish unavailability, an explicit numeric price increase, or a restaurant closure for a verified allocation/repair proposal using `genie.inspect_repairability`. Scenarios remain hypothetical and non-authorizing, and use the proposal's supplied candidate pool. A connected synthetic HTTP test observed verified repair, no repair needed, and no verified repair respectively without cart, catalog or order mutation. | Actual desktop/mobile browser and live-model acceptance; expand comparison across customer-selected common scenario sets and broader catalog pools. Do not claim global resilience or probabilities. |
+| R39-RECEIPT-INSPECT | Recovered allocation evidence can be expanded as JSON in the customer interface with a disclosure warning. Existing owner-scoped retrieval checks captured evidence but its digest does not establish authenticity or authorize a mutation. | Browser accessibility and independent external verifier/key-management acceptance remain open. |
+
+## Customer-defined common scenario comparison
+
+| Requirement | Actual scope and verification | Remaining gate |
+|---|---|---|
+| R39-SCENARIO-COMPARISON | `frontend/app.js` exposes one to three customer-selected dish-loss, price-increase or restaurant-closure scenarios across up to three reviewed, independently verified proposal assignments. `proactive_repair.evaluate` rejects duplicate scenario identities so they cannot inflate coverage. `proactive_repair.compare` only ranks within the compared set when scenario applicability and evidence are comparable; the interface explains non-applicability, incomplete results and lack of approval. Connected synthetic HTTP verifies two baskets, three scenarios, hand-specified subtotals and outcomes, duplicate rejection and unchanged cart, catalog and order state. | Actual desktop/mobile and live-model acceptance, broader independent scenario oracle, and customer-selected scoped allocation pools. No global ranking or probability claim. |
+
+## Provider observed-token admission
+
+| Requirement | Actual scope and verification | Remaining gate |
+|---|---|---|
+| R39-WORKFLOW-OBSERVED-TOKENS | An optional `TWIGGY_WORKFLOW_OBSERVED_TOKEN_LIMIT` is validated per chat by `workflow_context.Workflow`. Groq, its explicitly configured fallback, and direct OpenAI provider responses are checked before model-requested tools; reaching the threshold or missing provider usage stops subsequent dispatch. With this option, fallback after a failed call with potentially unreported usage is not attempted; a pre-dispatch open circuit may still fall back. Diagnostics emit only an allowlisted reason when a private collector is enabled. A synthetic authenticated HTTP/MCP test verifies no operation at the limit or with missing usage and one durable cart addition after a later limit stop, including restart. | This is an observed post-response threshold, not a hard pre-reserved token or billing cap. Failed or cancelled calls may have unreported usage; live-provider acceptance, durable workflow state, cancellation and cross-restart provider continuation remain unfinished. The account must still enforce its own quota and billing limits. |
+
+## Cart-operation discovery and pre-dispatch provider admission
+
+| Requirement | Actual scope and verification | Remaining gate |
+|---|---|---|
+| R39-CART-PENDING-DISCOVERY | `cart_lifecycle.list_pending` and `genie.pending_cart_operations` expose only the authenticated owner's unresolved primary-database cart-add operation identities. `frontend/app.js` offers an explicit check after sign-in; it never automatically replays an edit. Existing transactional `cart_lifecycle.reconcile` can report committed, safely fenced noncommit or unknown. Synthetic HTTP/MCP fault injection verified pre-dispatch failure and post-commit response loss, process restart, owner isolation, idempotent committed retry and persisted operation/outbox counts; a separate two-process write/reconcile race checked the serialization invariant. | Browser acceptance, broader operation classes, complete cross-process/provider workflow recovery and independent evidence after primary database loss. This journal is inside the primary database and is not disaster-recovery evidence. |
+| R39-PREDISPATCH-TOKENS | Optional `TWIGGY_WORKFLOW_ESTIMATED_TOKEN_LIMIT`, `TWIGGY_WORKFLOW_ESTIMATE_BYTES_PER_TOKEN` and `TWIGGY_WORKFLOW_RESERVED_OUTPUT_TOKENS` are applied by `workflow_context.Workflow` before Groq and OpenAI provider dispatch; configured output reservation is passed as the provider's per-response maximum. Missing prior usage fails closed when a limit is configured, and potentially unreported provider failures do not trigger automatic fallback. A synthetic HTTP/MCP test confirms rejection before the provider stub is called and no cart/order mutation. | Estimate uses serialized UTF-8 bytes and is not an exact tokenizer, prepayment reservation, aggregate cross-process quota, durable workflow budget or hard billing cap. Live provider, concurrent admission, process-failure and rate-limit acceptance remain open. |
+
+## Provider attempt journal (primary database)
+
+| Requirement | Actual scope | Remaining gate |
+|---|---|---|
+| R39-PROVIDER-ATTEMPT-JOURNAL | `durable_provider_attempts` records a workflow owner, session digest, recovery epoch, deadline, provider/model and resource reservation in the admitted primary SQLite database. `provider_orchestration.choose` commits `DISPATCH_POSSIBLE` before calling the adapter, then records response/usage transitions. SQLite write transactions serialize attempt limits and configured estimated-token admission across processes sharing the same workflow identity. Unknown or missing usage blocks further admission when an estimated budget is configured. No prompts, responses, credentials or model reasoning are stored. | This is not a durable conversational continuation: workflow identity is currently created per chat, there is no customer resume/cancellation API, lease, full revision binding, retention policy or independent evidence. A pre-dispatch crash and a dispatched request with lost response are indistinguishable. Database loss may remove the journal; provider billing is not capped. No exactly-once or disaster-recovery claim. Extend with an explicitly authorized continuation protocol and complete crash/revision tests. |

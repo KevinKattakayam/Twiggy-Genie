@@ -1,0 +1,12 @@
+[
+  {"sku":"ck-100","venue_ref":"v-21","label":"Pepper Millet Bowl","diet_code":"plant","allergen_tags":[],"rupees":180,"heat":4,"prep":18,"stock_state":"yes","jain_ok":false},
+  {"sku":"ck-101","venue_ref":"v-21","label":"Coconut Rice Plate","diet_code":"plant","allergen_tags":null,"rupees":145,"heat":null,"prep":16,"stock_state":"yes","jain_ok":true},
+  {"sku":"ck-102","venue_ref":"v-21","label":"Egg Pepper Dosa","diet_code":"egg-based","allergen_tags":["egg"],"rupees":160,"heat":3,"prep":15,"stock_state":"no","jain_ok":false},
+  {"sku":"ck-103","venue_ref":"v-21","label":"Golden Lentil Millet","diet_code":"plant","allergen_tags":[],"rupees":190,"heat":2,"prep":17,"stock_state":"yes","jain_ok":true},
+  {"sku":"ck-104","venue_ref":"v-21","label":"Herbed Egg Crepe","diet_code":"egg-based","allergen_tags":["egg"],"rupees":170,"heat":2,"prep":14,"stock_state":"yes","jain_ok":false},
+  {"sku":"ck-105","venue_ref":"v-21","label":"Garden Millet Bowl","diet_code":"plant","allergen_tags":[],"rupees":175,"heat":3,"prep":16,"stock_state":"yes","jain_ok":false},
+  {"sku":"nl-200","venue_ref":"v-22","label":"Chili Tofu Noodles","diet_code":"plant","allergen_tags":["soy"],"rupees":220,"heat":5,"prep":25,"stock_state":"yes","jain_ok":false},
+  {"sku":"nl-201","venue_ref":"v-22","label":"Mushroom Noodles","diet_code":"plant","allergen_tags":[],"rupees":175,"heat":8,"prep":20,"stock_state":"yes","jain_ok":false},
+  {"sku":"nl-202","venue_ref":"v-22","label":"Garden Tofu Bowl","diet_code":"plant","allergen_tags":["egg"],"rupees":190,"heat":9,"prep":22,"stock_state":"yes","jain_ok":false},
+  {"sku":"cl-300","venue_ref":"v-23","label":"Closed Venue Rice","diet_code":"plant","allergen_tags":[],"rupees":120,"heat":2,"prep":10,"stock_state":"yes","jain_ok":false}
+]

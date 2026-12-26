@@ -1,0 +1,707 @@
+"""User-bound, short-lived review proposals for the synthetic catalog."""
+from contextlib import closing
+from hashlib import sha256
+import json
+import secrets
+import time
+
+from backend import commerce, planning, food_continuation, contract_recovery, allocation_verifier, meal_intent, request_store, request_intelligence
+from backend.dev_api import connect
+from backend.policy import normalize_allergen
+
+TTL = 300
+PROCESS_ID = secrets.token_urlsafe(24)
+
+
+def setup(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS proposal_scopes (
+        scope_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+        revision INTEGER NOT NULL, process_id TEXT NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS cart_proposals (
+        token_hash TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        state_hash TEXT NOT NULL,
+        proposal TEXT NOT NULL,
+        expires_at REAL NOT NULL,
+        consumed INTEGER NOT NULL DEFAULT 0
+    )""")
+
+
+def advance_scope(db_path, uid, session_id):
+    scope = sha256(session_id.encode()).hexdigest()
+    with closing(connect(db_path)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        setup(db)
+        db.execute("""INSERT INTO proposal_scopes(scope_hash,user_id,revision,process_id)
+                      VALUES(?,?,1,?) ON CONFLICT(scope_hash) DO UPDATE SET
+                      revision=revision+1,process_id=excluded.process_id""", (scope, uid, PROCESS_ID))
+    return scope
+
+
+def state_fingerprint(db, user, conf, items, catalog):
+    """Conservative binding: any catalog revision requires a fresh review."""
+    from backend import catalog_revision
+    revision = catalog_revision.current(db)
+    if revision is None:
+        raise commerce.Rejected('Catalog revision evidence is unavailable; fresh review is required.')
+    state={'user':user, 'constraints':conf, 'items':items,
+           'catalog':catalog, 'catalog_revision':revision}
+    binding=getattr(db,'recovery_binding',None)
+    if binding is not None: state['recovery_binding']=binding
+    return sha256(commerce.canonical(state).encode()).hexdigest()
+
+
+def current(db, uid):
+    user = commerce.profile(db, uid)
+    conf = commerce.settings(db, uid)
+    items = commerce.rows(db, uid)
+    catalog = commerce.catalog(db)
+    fingerprint = state_fingerprint(db, user, conf, items, catalog)
+    return user, conf, items, catalog, fingerprint
+
+
+def repair_impact(before, after, search, *, user=None, conf=None, catalog=None):
+    """Create a bounded, evidence-based change record from reviewed snapshots."""
+    old = {item['dish_id']:item for item in before['items']}
+    new = {item['dish_id']:item for item in after['items']}
+    changes = []
+    for dish_id in sorted(set(old) | set(new)):
+        previous = old.get(dish_id, {}).get('quantity', 0)
+        proposed = new.get(dish_id, {}).get('quantity', 0)
+        changes.append({'dish_id':dish_id, 'before_quantity':previous, 'after_quantity':proposed,
+                        'preserved_quantity':min(previous, proposed)})
+    prior_total = before.get('total_paise')
+    listed_before = prior_total if type(prior_total) is int else before.get('listed_subtotal_paise')
+    next_total = after.get('total_paise')
+    prior_eta, next_eta = before.get('eta_minutes'), after.get('eta_minutes')
+    individual=[]
+    if user is not None and conf is not None and catalog is not None:
+        for dish_id,item in sorted(old.items()):
+            checked=allocation_verifier.verify(user,conf,catalog,
+                [{'quantity':item['quantity'],'requirements':{}}],[dish_id])
+            individual.append({'dish_id':dish_id,'quantity':item['quantity'],
+                               'status':checked['status'],'reasons':checked['reasons'],
+                               'scope':'individual_item_only'})
+    return {'cart_version':before.get('cart_version'), 'changes':changes,
+            'trigger':before.get('review_reason'),
+            'individual_checks':individual,
+            'whole_cart_status':'REQUIRES_REVIEW' if before.get('checkout_ready') is False else 'CURRENT',
+            'before_listed_subtotal_paise':listed_before,
+            'after_food_subtotal_paise':next_total,
+            'listed_subtotal_delta_paise':next_total-listed_before if type(listed_before) is int and type(next_total) is int else None,
+            'subtotal_delta_paise':next_total-prior_total if type(prior_total) is int and type(next_total) is int else None,
+            'eta_delta_minutes':next_eta-prior_eta if type(prior_eta) is int and type(next_eta) is int else None,
+            'constraints':after['constraints'], 'search_checked':search['checked'],
+            'search_complete':search['search_complete'],
+            'minimum_change_proven_in_supplied_candidates':search['minimum_change_proven'],
+            'fees_and_taxes':'not modelled', 'approval_required':True}
+
+
+def clarification_fingerprint(db_path, uid):
+    """Capture one consistent user/cart/catalog state for a pending question."""
+    with closing(connect(db_path)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        return current(db, uid)[-1]
+
+
+def scope_revision(db_path, uid, scope):
+    with closing(connect(db_path)) as db:
+        row = db.execute('SELECT revision FROM proposal_scopes WHERE scope_hash=? AND user_id=? AND process_id=?',
+                         (scope, uid, PROCESS_ID)).fetchone()
+        if not row:
+            raise commerce.Rejected('Conversation expired; request the budget again.')
+        return row[0]
+
+
+def requirement_change_impact(user, before_conf, after_conf, items, catalog):
+    """Read-only, independently checked impact of retaining the current cart.
+
+    This does not search for replacements or assert anything about locks.
+    """
+    ordered=sorted(items.items())
+    def check(entries):
+        if not entries:
+            return {'status':'EMPTY','reasons':[],'subtotal_paise':0}
+        return allocation_verifier.verify(user,after_conf,catalog,
+            [{'quantity':quantity,'requirements':{}} for _,quantity in entries],
+            [dish for dish,_ in entries])
+    whole=check(ordered)
+    individuals=[{'dish_id':dish,'quantity':quantity,**check([(dish,quantity)])}
+                 for dish,quantity in ordered]
+    fields=('request_diet','request_allergens','budget_paise','per_item_budget_paise',
+            'min_spice_level','max_spice_level','max_eta_minutes','spice_required')
+    changed=[{'field':key,'before':before_conf.get(key),'after':after_conf.get(key)}
+             for key in fields if before_conf.get(key)!=after_conf.get(key)]
+    outcome={'VERIFIED':'COMPATIBLE','INVALID':'RECONCILIATION_REQUIRED',
+             'UNKNOWN':'NEEDS_INFORMATION','EMPTY':'EMPTY_CART'}.get(whole['status'],'NEEDS_INFORMATION')
+    return {'version':1,'outcome':outcome,'changed_requirements':changed,
+            'current_cart_version':before_conf['version'],'proposed_cart_version':after_conf['version'],
+            'whole_cart':whole,'individual_items':individuals,
+            'lock_status':'NOT_EVALUATED','replacement_search':'NOT_SEARCHED',
+            'approval_required':True,'cart_mutated':False}
+
+
+def ordinary_repair_meal_revision(db, uid):
+    """Fence generic cart repair from meal locks and concurrent intent changes."""
+    exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meal_intents'").fetchone()
+    row=db.execute('SELECT revision,state FROM meal_intents WHERE user_id=?',(uid,)).fetchone() if exists else None
+    if not row: return 0
+    try:
+        state=json.loads(row[1]); slots=state['slots']
+        if not isinstance(slots,list) or any(not isinstance(slot,dict) or type(slot.get('locked')) is not bool for slot in slots): raise ValueError()
+    except (ValueError,TypeError,KeyError):
+        raise commerce.Rejected('Meal state requires review before cart repair.') from None
+    if any(slot.get('locked') is True for slot in slots):
+        raise commerce.Rejected('A meal selection is locked. Review meal repair instead.')
+    return row[0]
+
+
+def _request_fields(state):
+    """Compare all requirement values independently of harmless edit ordering."""
+    return sorted((item.field,commerce.canonical(item.value),item.hard) for item in state.requirements)
+
+
+def narrow_order_constraints(conf, raw):
+    """Combine validated user-request restrictions without weakening existing ones."""
+    if raw is None:
+        return dict(conf)
+    intent = food_continuation.FoodContinuation.model_validate(raw)
+    result = dict(conf)
+    ranks = {None:0, 'nonveg':0, 'eggetarian':1, 'veg':2, 'jain':3}
+    if ranks[intent.requested_diet] > ranks[result.get('request_diet')]:
+        result['request_diet'] = intent.requested_diet
+    result['request_allergens'] = sorted({normalize_allergen(a) for a in result['request_allergens'] + intent.request_allergens})
+    if intent.max_eta_minutes is not None:
+        old = result['max_eta_minutes']
+        result['max_eta_minutes'] = min(old, intent.max_eta_minutes) if old is not None else intent.max_eta_minutes
+    if intent.min_spice_level is not None:
+        result['min_spice_level'] = max(result.get('min_spice_level') or 1, intent.min_spice_level)
+    if intent.max_spice_level is not None:
+        result['max_spice_level'] = min(result.get('max_spice_level') or 5, intent.max_spice_level)
+    if (result.get('min_spice_level') is not None and result.get('max_spice_level') is not None
+            and result['min_spice_level'] > result['max_spice_level']):
+        raise commerce.Rejected('The requested spice range conflicts with the current-order spice requirement.')
+    result['spice_required'] = bool(result.get('spice_required') or intent.spice_required)
+    if intent.min_spice_level is not None or intent.max_spice_level is not None:
+        result['spice_required'] = False
+    return result
+
+
+def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, recommendation=None):
+    with closing(connect(db_path)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            contract_recovery.assert_clear(db, uid)
+        except contract_recovery.Pending as error:
+            raise commerce.Rejected(str(error)) from None
+        setup(db)
+        stamp = time.time() if now is None else now
+        db.execute('DELETE FROM cart_proposals WHERE user_id=? AND expires_at<=?', (uid, stamp))
+        user, conf, items, catalog, fingerprint = current(db, uid)
+        if expected_cart_version is not None and expected_cart_version != conf['version']:
+            raise commerce.Rejected('Cart changed; find repair choices again.')
+        if expected_state_hash is not None and expected_state_hash != fingerprint:
+            raise commerce.Rejected('Cart, profile or catalog changed; request the budget again.')
+        if kind == 'alternatives':
+            search = intent or {}
+            result = planning.single_limit_alternatives(user, conf, catalog, items,
+                query=search.get('query', ''), cuisine=search.get('cuisine', ''),
+                min_rating=search.get('min_rating'), quantity=search.get('quantity', 1),
+                food_query=search.get('food_query') or '', restaurant_query=search.get('restaurant_query') or '')
+            names = {(restaurant['id'], dish['id']): (restaurant['name'], dish['name'])
+                     for restaurant in catalog for dish in restaurant['dishes']}
+            proposals = [
+                {'kind': kind, 'limit': option['limit'], 'value': option['proposed'],
+                 'candidate': {**option, 'restaurant_name': names[(option['restaurant_id'], option['dish_id'])][0],
+                               'name': names[(option['restaurant_id'], option['dish_id'])][1]}}
+                for option in result['alternatives']
+            ]
+        elif kind in {'budgets','budget_reconciliation'}:
+            change = budget_change or {}
+            if change.get('expected_cart_version') != conf['version']:
+                raise commerce.Rejected('Cart changed; review the budget again.')
+            whole, per_item = change.get('budget_paise'), change.get('per_item_budget_paise')
+            clear = change.get('clear_per_item_budget', False)
+            if ((whole is None and per_item is None and not clear) or (clear and per_item is not None)
+                    or type(clear) is not bool or any(value is not None and
+                       (type(value) is not int or not 0 <= value <= 1_000_000_000) for value in (whole, per_item))):
+                raise commerce.Rejected('Invalid budget change.')
+            trial = narrow_order_constraints(conf, order_restrictions)
+            if whole is not None: trial['budget_paise'] = whole
+            if clear: trial['per_item_budget_paise'] = None
+            elif per_item is not None: trial['per_item_budget_paise'] = per_item
+            trial['version'] += 1
+            try:
+                checked = commerce.snapshot(user, trial, items, catalog, require_items=False)
+            except commerce.Rejected as error:
+                if order_restrictions is None and kind != 'budget_reconciliation':
+                    raise
+                checked = commerce.cart_for_review(user, trial, items, catalog, error)
+            try:
+                before = commerce.snapshot(user, conf, items, catalog, require_items=False)
+            except commerce.Rejected as error:
+                before = commerce.cart_for_review(user, conf, items, catalog, error)
+            impact = requirement_change_impact(user,conf,trial,items,catalog) if kind == 'budget_reconciliation' else None
+            if (impact is not None and impact['whole_cart']['status'] in {'UNKNOWN','INVALID'}
+                    and checked.get('checkout_ready') is not False):
+                raise commerce.Rejected('The cart cannot be independently verified under this budget.')
+            result = {'status':('RECONCILIATION_REQUIRED' if kind=='budget_reconciliation' and checked.get('checkout_ready') is False else 'FEASIBLE'), 'search_complete':True}
+            proposals = [{'kind':kind, 'budget_paise':whole, 'per_item_budget_paise':per_item,
+                          'clear_per_item_budget':clear, 'order_restrictions':order_restrictions, 'before':before,
+                          'snapshot':checked}]
+            if impact is not None: proposals[0]['requirement_impact']=impact
+        elif kind in {'clear_diet', 'remove_allergen'}:
+            trial = dict(conf)
+            if kind == 'clear_diet':
+                if not conf['request_diet']:
+                    raise commerce.Rejected('No order-only diet is set.')
+                trial['request_diet'] = None
+                selected = conf['request_diet']
+            else:
+                if not isinstance(target, str) or not target.strip() or len(target) > 120:
+                    raise commerce.Rejected('Choose an order-only allergen to remove.')
+                selected = normalize_allergen(target)
+                if selected not in conf['request_allergens']:
+                    raise commerce.Rejected('That order-only allergen is no longer set.')
+                trial['request_allergens'] = [a for a in conf['request_allergens'] if a != selected]
+            trial['version'] += 1
+            try:
+                before = commerce.snapshot(user, conf, items, catalog, require_items=False)
+            except commerce.Rejected as error:
+                before = commerce.cart_for_review(user, conf, items, catalog, error)
+            try:
+                after = commerce.snapshot(user, trial, items, catalog, require_items=False)
+            except commerce.Rejected as error:
+                after = commerce.cart_for_review(user, trial, items, catalog, error)
+            result = {'status':'FEASIBLE', 'search_complete':True}
+            proposals = [{'kind':kind, 'target':selected, 'before':before, 'snapshot':after}]
+        elif kind == 'clear_eta':
+            if conf['max_eta_minutes'] is None:
+                raise commerce.Rejected('No order ETA limit is set.')
+            trial = {**conf, 'max_eta_minutes':None, 'version':conf['version'] + 1}
+            try:
+                before = commerce.snapshot(user, conf, items, catalog, require_items=False)
+            except commerce.Rejected as error:
+                before = commerce.cart_for_review(user, conf, items, catalog, error)
+            checked = commerce.snapshot(user, trial, items, catalog, require_items=False)
+            result = {'status':'FEASIBLE', 'search_complete':True}
+            proposals = [{'kind':'clear_eta', 'before':before, 'snapshot':checked}]
+        elif kind == 'clear_spice':
+            if not conf['spice_required'] and conf.get('min_spice_level') is None and conf.get('max_spice_level') is None:
+                raise commerce.Rejected('No current-order spice requirement is set.')
+            trial = {**conf, 'spice_required':False, 'min_spice_level':None, 'max_spice_level':None, 'version':conf['version'] + 1}
+            try:
+                before = commerce.snapshot(user, conf, items, catalog, require_items=False)
+            except commerce.Rejected as error:
+                before = commerce.cart_for_review(user, conf, items, catalog, error)
+            checked = commerce.snapshot(user, trial, items, catalog, require_items=False)
+            result = {'status':'FEASIBLE', 'search_complete':True}
+            proposals = [{'kind':'clear_spice', 'before':before, 'snapshot':checked}]
+        elif kind == 'spice':
+            if (min_spice_level is None and max_spice_level is None) or any(
+                    value is not None and (type(value) is not int or not 1 <= value <= 5)
+                    for value in (min_spice_level, max_spice_level)):
+                raise commerce.Rejected('Specify a numeric spice bound from 1 to 5.')
+            if min_spice_level is not None and max_spice_level is not None and min_spice_level > max_spice_level:
+                raise commerce.Rejected('Minimum spice level cannot exceed maximum.')
+            trial = dict(conf)
+            trial['min_spice_level'] = max(conf.get('min_spice_level') or 1, min_spice_level) if min_spice_level is not None else conf.get('min_spice_level')
+            trial['max_spice_level'] = min(conf.get('max_spice_level') or 5, max_spice_level) if max_spice_level is not None else conf.get('max_spice_level')
+            if (trial['min_spice_level'] is not None and trial['max_spice_level'] is not None
+                    and trial['min_spice_level'] > trial['max_spice_level']):
+                raise commerce.Rejected('The requested range conflicts with the existing current-order spice requirement.')
+            trial['spice_required'] = False
+            trial['version'] = conf['version'] + 1
+            try:
+                before = commerce.snapshot(user, conf, items, catalog, require_items=False)
+            except commerce.Rejected as error:
+                before = commerce.cart_for_review(user, conf, items, catalog, error)
+            try:
+                checked = commerce.snapshot(user, trial, items, catalog, require_items=False)
+            except commerce.Rejected as error:
+                checked = commerce.cart_for_review(user, trial, items, catalog, error)
+            proposals = [{'kind':'spice', 'min_spice_level':trial['min_spice_level'],
+                          'max_spice_level':trial['max_spice_level'], 'before':before, 'snapshot':checked}]
+            result = {'status':'FEASIBLE' if checked.get('checkout_ready', True) else 'CONSTRAINT_CONFLICT', 'search_complete':True}
+        elif kind in {'meal_allocation','meal_repair'}:
+            meal_intent.setup(db)
+            row = db.execute('SELECT revision,state FROM meal_intents WHERE user_id=?', (uid,)).fetchone()
+            if not row or type(meal_revision) is not int or row[0] != meal_revision:
+                raise commerce.Rejected('Meal intent changed; review it again.')
+            state = json.loads(row[1]); meal_slots = state.get('slots', [])
+            original_assignment = None
+            repair_search = None
+            if kind == 'meal_repair':
+                reconciliation=meal_intent.allocation_state(db,uid)
+                if reconciliation['status'] not in {'CONSISTENT','REQUIRES_REVALIDATION','SUPERSEDED','REQUIRES_RECONCILIATION'} or 'verification' not in reconciliation:
+                    raise commerce.Rejected('Reconcile the current cart and accepted meals before repair.')
+                original_assignment=reconciliation['assignment']
+                if not isinstance(meal_candidates,dict) or set(meal_candidates)!={s['id'] for s in meal_slots}:
+                    raise commerce.Rejected('Supply candidates for every meal slot.')
+                candidate_lists=[]
+                for slot in meal_slots:
+                    choices=meal_candidates[slot['id']]
+                    if not isinstance(choices,list) or not 1<=len(choices)<=20 or any(not isinstance(x,str) or not x or len(x)>120 for x in choices):
+                        raise commerce.Rejected('Invalid meal candidates.')
+                    if slot['locked']:
+                        if slot['dish_id'] != original_assignment[slot['id']]: raise commerce.Rejected('Locked meal differs from the accepted allocation.')
+                        choices=[slot['dish_id']]
+                    candidate_lists.append(choices)
+                original_choice=[original_assignment[s['id']] for s in meal_slots]
+                indexed={d['id']:(r,d) for r in catalog for d in r['dishes']}
+                unavailable_locked=[s['id'] for s in meal_slots if s['locked'] and
+                    (s['dish_id'] not in indexed or indexed[s['dish_id']][0].get('open') is not True
+                     or indexed[s['dish_id']][1].get('available') is not True)]
+                if unavailable_locked:
+                    return {'status':'NEEDS_USER_DECISION','reason':'locked_selection_unavailable',
+                            'search_complete':False,'checked':0,'proposals':[], 'locked_slot_ids':unavailable_locked}
+                local_conf={**conf,'budget_paise':1_000_000_000}
+                locked_checks=[(s['id'],allocation_verifier.verify(user,local_conf,catalog,[s],[s['dish_id']]))
+                               for s in meal_slots if s['locked']]
+                locked_conflicts=[sid for sid,verdict in locked_checks if verdict['status']=='INVALID']
+                locked_unknown=[sid for sid,verdict in locked_checks if verdict['status']=='UNKNOWN']
+                if locked_conflicts:
+                    return {'status':'NEEDS_USER_DECISION','reason':'locked_selection_conflict',
+                            'search_complete':False,'checked':0,'proposals':[],'locked_slot_ids':locked_conflicts}
+                if locked_unknown:
+                    return {'status':'UNKNOWN','reason':'locked_selection_missing_information',
+                            'search_complete':False,'checked':0,'proposals':[],'locked_slot_ids':locked_unknown,
+                            'missing_evidence':True}
+                repair_search=planning.plan_basket(user,conf,catalog,candidate_lists,original=items,
+                    quantities=[s['quantity'] for s in meal_slots],original_assignment=original_choice,
+                    original_quantities=[reconciliation['accepted_quantities'][s['id']] for s in meal_slots],
+                    return_alternatives=True,return_pareto=True,
+                    slot_validator=lambda choice: allocation_verifier.verify(user,conf,catalog,meal_slots,choice),hybrid=True)
+                if repair_search['status']!='FEASIBLE':
+                    diagnosis=None
+                    if repair_search['status']=='INFEASIBLE' and repair_search['search_complete']:
+                        from backend.conflict_diagnosis import diagnose_slot_budgets
+                        diagnosis=diagnose_slot_budgets(user,conf,catalog,meal_slots,candidate_lists)
+                    return {'status':repair_search['status'],
+                            'search_complete':repair_search['search_complete'],'checked':repair_search['checked'],
+                            'proposals':[], 'conflicts':repair_search.get('conflicts',{}),
+                            'pareto':repair_search.get('pareto'),'diagnosis':diagnosis}
+                meal_assignment=dict(zip((s['id'] for s in meal_slots),repair_search['slot_assignments']))
+            if (not isinstance(meal_assignment, dict) or len(meal_slots) == 0
+                    or set(meal_assignment) != {s['id'] for s in meal_slots}
+                    or any(not isinstance(v,str) or not v or len(v)>120 for v in meal_assignment.values())):
+                raise commerce.Rejected('Provide one dish for every meal slot.')
+            try: before = commerce.snapshot(user, conf, items, catalog, require_items=False)
+            except commerce.Rejected as error: before = commerce.cart_for_review(user, conf, items, catalog, error)
+            result = repair_search or {'status':'FEASIBLE','search_complete':False,'checked':1}
+            options=(repair_search.get('alternatives') if repair_search else None) or [
+                {'slot_assignments':[meal_assignment[s['id']] for s in meal_slots],'objectives':[]}]
+            if repair_search:
+                options=[dict(option) for option in options]
+                for candidate in repair_search['pareto']['alternatives']:
+                    present=next((item for item in options if item['slot_assignments']==candidate['slot_assignments']),None)
+                    if present: present['objectives']=present.get('objectives',[])+['nondominated_in_checked_space']
+                    else: options.append({**candidate,'objectives':['nondominated_in_checked_space']})
+            proposals=[]
+            for option in options:
+                assignment=option['slot_assignments']
+                option_assignment=dict(zip((s['id'] for s in meal_slots),assignment))
+                verified=allocation_verifier.verify(user,conf,catalog,meal_slots,assignment)
+                if verified['status']!='VERIFIED':
+                    raise commerce.Rejected('The complete meal allocation could not be verified.')
+                proposed_items={}
+                for slot,dish in zip(meal_slots,assignment):
+                    proposed_items[dish]=proposed_items.get(dish,0)+slot['quantity']
+                checked=commerce.snapshot(user,conf,proposed_items,catalog)
+                if checked['total_paise']!=verified['subtotal_paise']:
+                    raise commerce.Rejected('Meal allocation total could not be verified.')
+                old_eta,new_eta=before.get('eta_minutes'),checked.get('eta_minutes')
+                proposals.append({'kind':kind,'items':proposed_items,'before':before,'snapshot':checked,
+                    'meal_revision':meal_revision,'meal_state':state,'meal_assignment':option_assignment,
+                    'original_assignment':original_assignment,'verification':verified,
+                    'search_complete':result['search_complete'],'objectives':option.get('objectives',[]),
+                    'solver_contract':result.get('solver_contract'),
+                    'pareto_status':repair_search['pareto']['status'] if repair_search else None,
+                    'candidate_generation_complete':False if repair_search else None,
+                    'pareto_returned_truncated':repair_search['pareto']['returned_truncated'] if repair_search else None,
+                    'preserved_quantities':option.get('preserved_quantities'),
+                    'preserved_assignments':option.get('preserved_assignments'),
+                    'preserved_assigned_quantities':option.get('preserved_assigned_quantities'),
+                    'changed_assignments':option.get('changed_assignments'),
+                    'eta_change_minutes':new_eta-old_eta if type(old_eta) is int and type(new_eta) is int else None,
+                    'slot_impact':[{'slot_id':s['id'],'before':original_assignment.get(s['id']) if original_assignment else None,
+                                    'after':option_assignment[s['id']], 'quantity':s['quantity'],
+                                    'before_quantity':reconciliation.get('accepted_quantities',{}).get(s['id']) if repair_search else None,
+                                    'quantity_delta':s['quantity']-reconciliation.get('accepted_quantities',{}).get(s['id'],s['quantity']) if repair_search else None,
+                                    'locked':s['locked'],'requirements':s.get('requirements')} for s in meal_slots],
+                    'impact':repair_impact(before,checked,{**result,'minimum_change_proven':
+                        result['minimum_change_proven'] and assignment==result['slot_assignments']}) if repair_search else None,
+                    'trigger_reason':before.get('review_reason'),'checked':result['checked'],'approval_required':True})
+        elif kind == 'request_requirements':
+            if not isinstance(recommendation,dict): raise commerce.Rejected('Request unavailable.')
+            draft=request_store._load(db,uid,recommendation['request_id'],stamp)
+            if draft['revision'] != recommendation['request_revision']:
+                raise commerce.Rejected('Request changed; review it again.')
+            state=request_intelligence.RequestState.model_validate(draft['state'])
+            req=food_continuation.FoodContinuation.model_validate(recommendation['requirements'])
+            expected=request_intelligence.from_food_continuation(req,1)
+            if (state.unresolved or request_intelligence.compose(user,conf,state)['status'] != 'READY'
+                    or _request_fields(state) != _request_fields(expected)
+                    or req.catalog_context or req.spice_required):
+                raise commerce.Rejected('Resolve the request before reviewing restrictions.')
+            trial=narrow_order_constraints(conf,req.model_dump()); trial['version']+=1
+            try: before=commerce.snapshot(user,conf,items,catalog,require_items=False)
+            except commerce.Rejected as error: before=commerce.cart_for_review(user,conf,items,catalog,error)
+            try: after=commerce.snapshot(user,trial,items,catalog,require_items=False)
+            except commerce.Rejected as error: after=commerce.cart_for_review(user,trial,items,catalog,error)
+            impact=requirement_change_impact(user,conf,trial,items,catalog)
+            result={'status':'FEASIBLE','search_complete':False,'checked':1}
+            proposals=[{'kind':kind,'before':before,'snapshot':after,'order_restrictions':req.model_dump(),
+                        'request_id':draft['request_id'],'request_revision':draft['revision'],
+                        'requirement_impact':impact,'approval_required':True}]
+        elif kind == 'recommendation_selection':
+            if not isinstance(recommendation,dict): raise commerce.Rejected('Recommendation unavailable.')
+            draft=request_store._load(db,uid,recommendation['request_id'],stamp)
+            if draft['revision'] != recommendation['request_revision']:
+                raise commerce.Rejected('Request changed; search again.')
+            state=request_intelligence.RequestState.model_validate(draft['state'])
+            composed=request_intelligence.compose(user,conf,state)
+            req=food_continuation.FoodContinuation.model_validate(recommendation['requirements'])
+            candidate=recommendation['candidate_id']; quantity=recommendation['quantity']
+            expected=request_intelligence.from_food_continuation(req,1)
+            actual_fields=_request_fields(state)
+            expected_fields=_request_fields(expected)
+            if (composed['status'] != 'READY' or composed['quantity'] != quantity or req.quantity != quantity
+                    or actual_fields != expected_fields or req.catalog_context or req.spice_required
+                    or narrow_order_constraints(conf,req.model_dump()) != conf):
+                raise commerce.Rejected('Request restrictions need review before selecting.')
+            existing_meal=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meal_intents'").fetchone()
+            meal=db.execute('SELECT revision FROM meal_intents WHERE user_id=?',(uid,)).fetchone() if existing_meal else None
+            if (meal[0] if meal else 0) != recommendation['intent_revision']:
+                raise commerce.Rejected('Meal intent changed; search again.')
+            check=allocation_verifier.verify(user,conf,catalog,[{'quantity':quantity,'requirements':{
+                'diet':req.requested_diet,'allergens':req.request_allergens,
+                'min_spice_level':req.min_spice_level,'max_spice_level':req.max_spice_level}}],[candidate])
+            if check['status'] != 'VERIFIED': raise commerce.Rejected('Recommendation cannot be verified.')
+            proposed_items=dict(items); proposed_items[candidate]=proposed_items.get(candidate,0)+quantity
+            checked=commerce.snapshot(user,conf,proposed_items,catalog)
+            before=commerce.snapshot(user,conf,items,catalog,require_items=False)
+            result={'status':'FEASIBLE','search_complete':False,'checked':1}
+            proposals=[{'kind':kind,'items':proposed_items,'before':before,'snapshot':checked,
+                        'request_id':draft['request_id'],'request_revision':draft['revision'],
+                        'intent_revision':recommendation['intent_revision'], 'approval_required':True}]
+        elif kind in {'basket', 'repair'}:
+            ordinary_meal_revision=ordinary_repair_meal_revision(db,uid) if kind=='repair' else None
+            result = planning.plan_basket(user, conf, catalog, slots, original=items if kind == 'repair' else None)
+            proposals = []
+            if result['status'] == 'FEASIBLE':
+                proposed_items = {item['dish_id']: item['quantity'] for item in result['snapshot']['items']}
+                verification = None
+                if kind == 'repair':
+                    ordered=sorted(proposed_items.items())
+                    verification=allocation_verifier.verify(user,conf,catalog,
+                        [{'quantity':quantity,'requirements':{}} for _,quantity in ordered],
+                        [dish_id for dish_id,_ in ordered])
+                    if verification['status'] != 'VERIFIED' or verification['subtotal_paise'] != result['snapshot']['total_paise']:
+                        return {'status':'UNKNOWN','search_complete':result['search_complete'],
+                                'checked':result['checked'],'proposals':[],
+                                'missing_evidence':True,'conflicts':{'independent_verification':1}}
+                try:
+                    before = commerce.snapshot(user, conf, items, catalog, require_items=False)
+                except commerce.Rejected as error:
+                    before = commerce.cart_for_review(user, conf, items, catalog, error)
+                proposals.append({'kind': kind, 'items': proposed_items, 'before': before,
+                                  'snapshot': result['snapshot'],
+                                  'search_complete': result['search_complete'],
+                                  'minimum_change_proven': result['minimum_change_proven'],
+                                  'repair_evidence':result['repair_evidence'],
+                                  'verification':verification,
+                                  'impact':repair_impact(before, result['snapshot'], result,user=user,conf=conf,catalog=catalog) if kind == 'repair' else None})
+                if kind=='repair': proposals[-1]['ordinary_meal_revision']=ordinary_meal_revision
+        else:
+            raise ValueError('Unsupported proposal type.')
+        output = []
+        if scope is not None:
+            record = db.execute('SELECT revision,process_id FROM proposal_scopes WHERE scope_hash=? AND user_id=?',
+                                (scope, uid)).fetchone()
+            if not record or record[1] != PROCESS_ID:
+                raise ValueError('The conversation expired. Start a new review.')
+            if expected_scope_revision is not None and record[0] != expected_scope_revision:
+                raise commerce.Rejected('Conversation changed; request the budget again.')
+        for proposal in proposals:
+            if scope is not None:
+                proposal['scope'] = scope
+                proposal['revision'] = record[0]
+                proposal['process_id'] = PROCESS_ID
+                if kind == 'alternatives' or (kind == 'budgets' and intent is not None):
+                    proposal['intent'] = intent
+            token = secrets.token_urlsafe(32)
+            db.execute('INSERT INTO cart_proposals VALUES(?,?,?,?,?,0)',
+                       (sha256(token.encode()).hexdigest(), uid, fingerprint,
+                        commerce.canonical(proposal), stamp + TTL))
+            output.append({'proposal_id': token, 'expires_at': commerce.timestamp(stamp + TTL),
+                           'review': proposal})
+        return {'status': result['status'], 'search_complete': result['search_complete'],
+                'checked': result.get('checked'), 'proposals': output,
+                'conflicts':result.get('conflicts', {}),
+                'missing_evidence':result.get('missing_evidence', False),
+                'candidate_combinations':result.get('candidate_combinations')}
+
+
+def apply(db_path, uid, token, *, now=None):
+    digest = sha256(token.encode()).hexdigest()
+    with closing(connect(db_path)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            contract_recovery.assert_clear(db, uid, allowed_hash=digest)
+        except contract_recovery.Pending as error:
+            raise commerce.Rejected(str(error)) from None
+        setup(db)
+        record = db.execute('SELECT state_hash,proposal,expires_at,consumed FROM cart_proposals '
+                            'WHERE token_hash=? AND user_id=?', (digest, uid)).fetchone()
+        if not record or record[3]:
+            raise commerce.Rejected('Proposal is invalid or already used.')
+        if (time.time() if now is None else now) >= record[2]:
+            raise commerce.Rejected('Proposal expired; request a new review.')
+        user, conf, items, catalog, fingerprint = current(db, uid)
+        if fingerprint != record[0]:
+            raise commerce.Rejected('Cart, profile or catalog changed; request a new review.')
+        proposal = json.loads(record[1])
+        if proposal['kind'] in {'recommendation_selection','request_requirements'}:
+            draft=request_store._load(db,uid,proposal['request_id'],time.time() if now is None else now)
+            if draft['revision'] != proposal['request_revision']:
+                raise commerce.Rejected('Request changed; search again.')
+            if proposal['kind'] == 'recommendation_selection':
+                exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meal_intents'").fetchone()
+                meal=db.execute('SELECT revision FROM meal_intents WHERE user_id=?',(uid,)).fetchone() if exists else None
+                if (meal[0] if meal else 0) != proposal['intent_revision']:
+                    raise commerce.Rejected('Meal intent changed; search again.')
+        if proposal['kind']=='budget_reconciliation':
+            trial=narrow_order_constraints(conf,proposal.get('order_restrictions'))
+            if proposal['budget_paise'] is not None: trial['budget_paise']=proposal['budget_paise']
+            if proposal['clear_per_item_budget']: trial['per_item_budget_paise']=None
+            elif proposal['per_item_budget_paise'] is not None: trial['per_item_budget_paise']=proposal['per_item_budget_paise']
+            trial['version']+=1
+            if requirement_change_impact(user,conf,trial,items,catalog)!=proposal.get('requirement_impact'):
+                raise commerce.Rejected('Budget impact changed; request a new review.')
+        if proposal['kind']=='request_requirements':
+            trial=narrow_order_constraints(conf,proposal['order_restrictions'])
+            trial['version']+=1
+            if requirement_change_impact(user,conf,trial,items,catalog)!=proposal.get('requirement_impact'):
+                raise commerce.Rejected('Requirement impact changed; request a new review.')
+        if 'scope' in proposal:
+            scope = db.execute('SELECT revision,process_id FROM proposal_scopes WHERE scope_hash=? AND user_id=?',
+                               (proposal['scope'], uid)).fetchone()
+            if not scope or scope[0] != proposal['revision'] or scope[1] != PROCESS_ID or proposal['process_id'] != PROCESS_ID:
+                raise commerce.Rejected('Conversation changed; request a new review.')
+        if proposal['kind'] == 'repair':
+            if proposal.get('ordinary_meal_revision') != ordinary_repair_meal_revision(db,uid):
+                raise commerce.Rejected('Meal intent changed; request a new repair review.')
+            ordered=sorted(proposal['items'].items())
+            check=allocation_verifier.verify(user,conf,catalog,
+                [{'quantity':quantity,'requirements':{}} for _,quantity in ordered],
+                [dish_id for dish_id,_ in ordered])
+            if check['status'] != 'VERIFIED' or check['subtotal_paise'] != proposal['snapshot']['total_paise']:
+                raise commerce.Rejected('Repair could not be independently reverified.')
+        if proposal['kind'] in {'meal_allocation','meal_repair'}:
+            meal_intent.setup(db)
+            meal_row = db.execute('SELECT revision,state FROM meal_intents WHERE user_id=?',(uid,)).fetchone()
+            if not meal_row or meal_row[0] != proposal['meal_revision'] or json.loads(meal_row[1]) != proposal['meal_state']:
+                raise commerce.Rejected('Meal intent changed; request a new review.')
+            if proposal['kind']=='meal_repair':
+                accepted=meal_intent.allocation_state(db,uid)
+                if accepted.get('assignment') != proposal['original_assignment'] or accepted['status'] not in {'CONSISTENT','REQUIRES_REVALIDATION','SUPERSEDED','REQUIRES_RECONCILIATION'} or 'verification' not in accepted:
+                    raise commerce.Rejected('Accepted allocation changed; request a new review.')
+            meal_slots = json.loads(meal_row[1])['slots']
+            assignment = [proposal['meal_assignment'][slot['id']] for slot in meal_slots]
+            verification = allocation_verifier.verify(user,conf,catalog,meal_slots,assignment)
+            if verification['status'] != 'VERIFIED' or verification['subtotal_paise'] != proposal['snapshot']['total_paise']:
+                raise commerce.Rejected('Meal allocation could not be reverified.')
+        if proposal['kind'] == 'alternatives':
+            conf[proposal['limit']] = proposal['value']
+        elif proposal['kind'] == 'clear_diet':
+            conf['request_diet'] = None
+        elif proposal['kind'] == 'remove_allergen':
+            conf['request_allergens'] = [a for a in conf['request_allergens'] if a != proposal['target']]
+        elif proposal['kind'] == 'clear_spice':
+            conf['spice_required'] = False
+            conf['min_spice_level'] = None
+            conf['max_spice_level'] = None
+        elif proposal['kind'] == 'spice':
+            conf['spice_required'] = False
+            conf['min_spice_level'] = proposal['min_spice_level']
+            conf['max_spice_level'] = proposal['max_spice_level']
+        elif proposal['kind'] == 'clear_eta':
+            conf['max_eta_minutes'] = None
+        elif proposal['kind'] == 'request_requirements':
+            conf = narrow_order_constraints(conf, proposal['order_restrictions'])
+        elif proposal['kind'] in {'budgets','budget_reconciliation'}:
+            conf = narrow_order_constraints(conf, proposal.get('order_restrictions'))
+            if proposal['budget_paise'] is not None: conf['budget_paise'] = proposal['budget_paise']
+            if proposal['clear_per_item_budget']: conf['per_item_budget_paise'] = None
+            elif proposal['per_item_budget_paise'] is not None: conf['per_item_budget_paise'] = proposal['per_item_budget_paise']
+        else:
+            items = proposal['items']
+        conf['version'] += 1
+        try:
+            checked = commerce.snapshot(user, conf, items, catalog, require_items=False)
+        except commerce.Rejected as error:
+            if proposal['kind'] not in {'clear_diet', 'remove_allergen', 'spice', 'request_requirements', 'budget_reconciliation'} and not (proposal['kind'] == 'budgets' and proposal.get('order_restrictions')):
+                raise
+            checked = commerce.cart_for_review(user, conf, items, catalog, error)
+        if proposal['kind'] not in {'alternatives', 'budgets', 'budget_reconciliation', 'clear_eta', 'clear_spice', 'clear_diet', 'remove_allergen', 'spice', 'request_requirements'}:
+            expected = proposal['snapshot']
+            if checked['items'] != expected['items'] or checked['total_paise'] != expected['total_paise']:
+                raise commerce.Rejected('Proposal is stale; request a new review.')
+        db.execute('DELETE FROM cart_items WHERE user_id=?', (uid,))
+        db.executemany('INSERT INTO cart_items(user_id,dish_id,quantity) VALUES(?,?,?)',
+                       [(uid, dish, quantity) for dish, quantity in items.items()])
+        db.execute('UPDATE cart_settings SET version=?,budget_paise=?,max_eta_minutes=? WHERE user_id=?',
+                   (conf['version'], conf['budget_paise'], conf['max_eta_minutes'], uid))
+        if proposal['kind'] == 'clear_diet':
+            db.execute('DELETE FROM cart_order_diet WHERE user_id=?', (uid,))
+        if proposal['kind'] == 'remove_allergen':
+            db.execute('UPDATE cart_settings SET request_allergens=? WHERE user_id=?', (commerce.canonical(conf['request_allergens']), uid))
+        if proposal['kind'] == 'clear_spice':
+            db.execute('DELETE FROM cart_unverified_spice WHERE user_id=?', (uid,))
+            db.execute('DELETE FROM cart_spice_levels WHERE user_id=?', (uid,))
+        if proposal['kind'] == 'spice':
+            db.execute('DELETE FROM cart_unverified_spice WHERE user_id=?', (uid,))
+            db.execute('INSERT INTO cart_spice_levels(user_id,min_spice_level,max_spice_level) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET min_spice_level=excluded.min_spice_level,max_spice_level=excluded.max_spice_level', (uid, proposal['min_spice_level'], proposal['max_spice_level']))
+        if proposal['kind'] in {'budgets','budget_reconciliation','request_requirements'}:
+            db.execute('UPDATE cart_settings SET request_allergens=? WHERE user_id=?', (commerce.canonical(conf['request_allergens']), uid))
+            if conf.get('request_diet'):
+                db.execute('INSERT INTO cart_order_diet VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET request_diet=excluded.request_diet', (uid, conf['request_diet']))
+            if conf.get('spice_required'):
+                db.execute('INSERT OR IGNORE INTO cart_unverified_spice VALUES(?)', (uid,))
+            else:
+                db.execute('DELETE FROM cart_unverified_spice WHERE user_id=?', (uid,))
+            if conf.get('min_spice_level') is None and conf.get('max_spice_level') is None:
+                db.execute('DELETE FROM cart_spice_levels WHERE user_id=?', (uid,))
+            else:
+                db.execute('INSERT INTO cart_spice_levels(user_id,min_spice_level,max_spice_level) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET min_spice_level=excluded.min_spice_level,max_spice_level=excluded.max_spice_level', (uid, conf.get('min_spice_level'), conf.get('max_spice_level')))
+            db.execute('INSERT INTO cart_item_limits(user_id,per_item_budget_paise) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET per_item_budget_paise=excluded.per_item_budget_paise', (uid, conf['per_item_budget_paise']))
+        db.execute('UPDATE cart_proposals SET consumed=1 WHERE token_hash=? AND user_id=?', (digest, uid))
+        if proposal['kind'] in {'meal_allocation','meal_repair'}:
+            db.execute('CREATE TABLE IF NOT EXISTS meal_allocations (user_id INTEGER PRIMARY KEY REFERENCES users(id), intent_revision INTEGER NOT NULL, cart_version INTEGER NOT NULL, assignment TEXT NOT NULL)')
+            meal_intent.ensure_allocation_quantities(db)
+            quantities={slot['id']:slot['quantity'] for slot in proposal['meal_state']['slots']}
+            db.execute('INSERT INTO meal_allocations(user_id,intent_revision,cart_version,assignment,accepted_quantities) VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET intent_revision=excluded.intent_revision,cart_version=excluded.cart_version,assignment=excluded.assignment,accepted_quantities=excluded.accepted_quantities',
+                       (uid, proposal['meal_revision'], conf['version'], commerce.canonical(proposal['meal_assignment']),commerce.canonical(quantities)))
+            db.execute('CREATE TABLE IF NOT EXISTS meal_allocation_fingerprints (user_id INTEGER PRIMARY KEY REFERENCES users(id), state_hash TEXT NOT NULL)')
+            db.execute('INSERT INTO meal_allocation_fingerprints VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET state_hash=excluded.state_hash', (uid,current(db,uid)[-1]))
+        contract_recovery.applied(db, uid, digest)
+        if proposal['kind'] in {'budgets','request_requirements','spice'}:
+            checked['_continuation_state_hash'] = current(db, uid)[-1]
+        return checked
+
+
+def decline(db_path, uid, token):
+    digest = sha256(token.encode()).hexdigest()
+    with closing(connect(db_path)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            contract_recovery.assert_clear(db, uid)
+        except contract_recovery.Pending as error:
+            raise commerce.Rejected(str(error)) from None
+        setup(db)
+        changed = db.execute('UPDATE cart_proposals SET consumed=1 WHERE token_hash=? AND user_id=? AND consumed=0',
+                             (digest, uid)).rowcount
+        if not changed:
+            raise commerce.Rejected('Proposal is invalid or already used.')

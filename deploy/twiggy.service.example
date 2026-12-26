@@ -1,0 +1,22 @@
+[Unit]
+Description=Twiggy Genie staging rehearsal
+After=network.target
+
+[Service]
+Type=simple
+User=twiggy
+Group=twiggy
+WorkingDirectory=/srv/twiggy/current
+EnvironmentFile=/etc/twiggy/twiggy.env
+ExecStartPre=/srv/twiggy/venv/bin/python -m tools.migrate
+ExecStart=/srv/twiggy/venv/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8001 --workers 1 --no-access-log --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/twiggy
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

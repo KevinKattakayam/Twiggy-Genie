@@ -1,0 +1,79 @@
+# Evaluation adapter interface
+
+The private organizer v1 archive now supplies 40 intents and expectation
+properties. `evals.organizer_discovery` runs profile-based direct-MCP checks,
+records a per-case budget source and marks model-driven tasks blocked; it is
+not an end-to-end intent scorer. `evals.organizer_tasks` sends supplied intent
+text through Genie and observes the authenticated cart, recommendations,
+response and preview without ever approving or placing an order. It judges
+supplied predicates where evidence is observable and retains specific
+indeterminate reasons for missing relevance, metadata, high-value previews and
+merchant-injection semantics. A tool call alone is not a pass. It is not the
+organizer's official judging procedure.
+Provider and transport failures stop the remaining run; results contain no
+raw prompts, replies or tokens and are written to a new private file.
+For a configured isolated Groq server, run a bounded pilot first.
+Use a private directory and stop immediately on provider authentication,
+network or rate-limit errors; do not retry automatically.
+
+```sh
+python3 -m venv /tmp/twiggy-env
+/tmp/twiggy-env/bin/python -m pip install -r requirements.lock
+umask 077
+RUN_DIR=/tmp/twiggy-groq-pilot
+mkdir -m 700 "$RUN_DIR"  # Choose a new private path; do not reuse an old run.
+# In one terminal, import a fresh database and start one loopback server:
+# GROQ_API_KEY must already be present via your local secret manager/environment;
+# never put the key in this command or its output.
+/tmp/twiggy-env/bin/python -m tools.import_organizer private_inputs/organizer/1797832421911-twiggy_genie_v1.zip \
+  --availability listed --output "$RUN_DIR/import-audit.json" \
+  --database "$RUN_DIR/organizer.sqlite3"
+TWIGGY_DEV_DB="$RUN_DIR/organizer.sqlite3" TWIGGY_CATALOG_SOURCE=organizer-v1 \
+  TWIGGY_PROVIDER=groq TWIGGY_MCP_URL=http://127.0.0.1:8001/mcp \
+  GROQ_MODEL="${GROQ_MODEL:?set an account-accessible tool-capable model}" \
+  /tmp/twiggy-env/bin/python -m uvicorn backend.app:app --host 127.0.0.1 --port 8001 \
+    --workers 1 --no-access-log
+# With the isolated server running, open a second terminal and reassign the
+# same private output path (shell variables do not cross terminals):
+RUN_DIR=/tmp/twiggy-groq-pilot
+/tmp/twiggy-env/bin/python -m evals.organizer_tasks private_inputs/organizer/1797832421911-twiggy_genie_v1.zip \
+  --url http://127.0.0.1:8001 --allow-loopback-http --provider groq \
+  --limit 5 --output "$RUN_DIR/pilot.json"
+```
+
+Only if the pilot completes without provider errors and quota permits, run at
+least 25 records (or all 40):
+
+```sh
+RUN_DIR=/tmp/twiggy-groq-pilot
+/tmp/twiggy-env/bin/python -m evals.organizer_tasks private_inputs/organizer/1797832421911-twiggy_genie_v1.zip \
+  --url http://127.0.0.1:8001 --allow-loopback-http --provider groq \
+  --limit 25 --output "$RUN_DIR/organizer-task-results-25.json"
+# Optional full set, only if quota permits:
+/tmp/twiggy-env/bin/python -m evals.organizer_tasks private_inputs/organizer/1797832421911-twiggy_genie_v1.zip \
+  --url http://127.0.0.1:8001 --allow-loopback-http --provider groq \
+  --limit 40 --output "$RUN_DIR/organizer-task-results-40.json"
+```
+
+Use `--provider demo` only for labelled deterministic diagnostics. The default
+₹500 budget for missing profile budgets is a test assumption, recorded per
+case. A historical 40-case deterministic diagnostic reported 22 successful and 18
+indeterminate outcomes. It was not live Groq acceptance or an official score.
+Private source cases and per-case observations are excluded from this source
+distribution. Evaluate an authorized archive privately and report complete
+denominators without redistributing restricted records.
+
+## Independent catalog generalization checks
+
+`python3 -m evals.generalization` exercises an independently mapped synthetic
+JSON catalog with different field names, cities, restaurant and dish names. The
+invented fixture includes missing coordinates, unknown allergens, contradictory
+diet metadata, invalid spice, unavailable stock and a closed venue. The recorded
+2026-12-22 deterministic backend contract run completed 17/17 checks; this is
+not a live-model or production result.
+
+Malformed adapter outcomes, invalid measurements and inconsistent outcome
+statuses are counted as evaluator errors with unknown task and constraint
+measurements. The runner continues to later intents. The known and unknown
+metric counts remain separate, so evaluator errors do not inflate the task
+success denominator.
