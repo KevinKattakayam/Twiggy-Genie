@@ -578,6 +578,8 @@ def track(db_path, uid, order_id, now=None, cancel=False):
                 raise Rejected('Cancellation is available only while the simulated order is PLACED.')
             db.execute('UPDATE orders SET cancelled_at=? WHERE id=? AND user_id=? AND cancelled_at IS NULL', (now,order_id,uid))
             current = order_status((row[0],row[1],row[2],now), now)
+        from backend import order_lifecycle_outbox
+        current['local_event_delivery']=order_lifecycle_outbox.status_in_transaction(db,uid,order_id)['status']
         return current
 
 def find_order_by_confirmation(db_path, uid, confirmation_id):

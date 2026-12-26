@@ -72,20 +72,29 @@ async def choose(adapters, required, state, budget, *, tool_dispatched=False, re
         from backend import workflow_context
         execution=workflow_context.CURRENT.get()
         if execution is not None:execution.begin_attempt(adapter.provider,adapter.model)
+        started=time.monotonic_ns();outcome='interrupted'
         try:
             value=await asyncio.wait_for(adapter.call(),timeout=min(remaining,budget.per_attempt_seconds))
             if execution is not None:execution.attempt_transition('DISPATCH_POSSIBLE','RESPONSE_RECEIVED')
+            outcome='success'
             return adapter.provider,adapter.model,value
         except asyncio.TimeoutError as error:
+            outcome='timeout'
             if execution is not None:execution.attempt_transition('DISPATCH_POSSIBLE','USAGE_UNKNOWN')
             last=error;classification='timeout'
         except Exception as error:
+            outcome='failure'
             if execution is not None and execution.journal_attempt is not None:
                 execution.attempt_transition('DISPATCH_POSSIBLE','USAGE_UNKNOWN')
             last=error;classification=getattr(error,'classification',None)
         except BaseException:
             if execution is not None:execution.attempt_transition('DISPATCH_POSSIBLE','USAGE_UNKNOWN')
             raise
+        finally:
+            try:
+                from backend import runtime_observability
+                runtime_observability.observe('provider',adapter.provider,outcome,time.monotonic_ns()-started)
+            except Exception:pass
         if execution is not None and execution.journal_started and classification!='circuit_open':
             # Once dispatch may have happened, do not automatically make a
             # second provider request. An operator-visible retry is separate.

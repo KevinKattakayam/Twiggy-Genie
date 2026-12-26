@@ -88,44 +88,103 @@ def list_owner(path,uid):
                  'stage':r[3],'created_at':r[4],'expires_at':r[5]} for r in rows]
 
 
-def authorize_resume(path,uid,request_id,expected_checkpoint_revision):
-    """Inspect owner state under a write lock; return no old decision authority."""
+def _authorize_resume(db,uid,request_id,expected_checkpoint_revision):
+    """Validate saved evidence inside the caller's transaction."""
     from backend import cart_lifecycle, contract_recovery, request_store
-    with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE')
-        if not available(db):raise commerce.Rejected('Checkpoint unavailable.')
-        row=db.execute('''SELECT request_revision,checkpoint_revision,state_fingerprint,cart_version,intent_revision,
+    if not available(db):raise commerce.Rejected('Checkpoint unavailable.')
+    row=db.execute('''SELECT request_revision,checkpoint_revision,state_fingerprint,cart_version,intent_revision,
                 catalog_generation,catalog_revision,recovery_epoch,expires_at,workflow_id,schema_version
                 FROM request_checkpoints_v1 WHERE request_id=? AND owner_id=?''',(request_id,uid)).fetchone()
-        if not row:
-            raise commerce.Rejected('Checkpoint unavailable or changed.')
-        try:
-            binding=Binding.model_validate(dict(zip(Binding.model_fields,row)))
-        except ValidationError:
-            raise commerce.Rejected('Checkpoint evidence is invalid.') from None
-        if type(expected_checkpoint_revision) is not int or binding.checkpoint_revision!=expected_checkpoint_revision or time.time()>=binding.expires_at:
-            raise commerce.Rejected('Checkpoint unavailable or changed.')
-        epoch=getattr(db,'recovery_binding',None);epoch=epoch.get('epoch') if epoch else None
-        if binding.recovery_epoch!=epoch:raise commerce.Rejected('Recovery generation changed.')
-        draft=request_store._load(db,uid,request_id,time.time())
-        if draft['revision']!=binding.request_revision:raise commerce.Rejected('Request changed.')
-        try:contract_recovery.assert_clear(db,uid)
-        except contract_recovery.Pending:raise commerce.Rejected('An earlier order change needs checking.') from None
-        if cart_lifecycle.pending(db,uid):raise commerce.Rejected('An earlier cart edit needs checking.')
-        provider_unresolved=False
-        if binding.workflow_id:
-            tables=db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('provider_workflows_v1','provider_attempts_v1','provider_tool_admissions_v1')").fetchone()[0]
-            if tables!=3 or not db.execute('SELECT 1 FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=?',(binding.workflow_id,uid)).fetchone():
-                raise commerce.Rejected('Earlier workflow evidence is unavailable.')
-            provider_unresolved=bool(db.execute("SELECT 1 FROM provider_attempts_v1 WHERE workflow_id=? AND state!='REPORTED' LIMIT 1",(binding.workflow_id,)).fetchone())
-            pending=db.execute("SELECT 1 FROM provider_tool_admissions_v1 WHERE workflow_id=? AND state='ADMITTED' AND tool NOT IN ('view_cart','search_restaurants','get_menu','track_order') LIMIT 1",(binding.workflow_id,)).fetchone()
-            if pending:raise commerce.Rejected('A previous operation remains unresolved.')
-        fingerprint,version,intent,catalog=_facts(db,uid)
-        changed=(fingerprint!=binding.state_fingerprint or version!=binding.cart_version or intent!=binding.intent_revision or
-                 catalog['generation']!=binding.catalog_generation or catalog['revision']!=binding.catalog_revision)
+    if not row:
+        raise commerce.Rejected('Checkpoint unavailable or changed.')
+    try:
+        binding=Binding.model_validate(dict(zip(Binding.model_fields,row)))
+    except ValidationError:
+        raise commerce.Rejected('Checkpoint evidence is invalid.') from None
+    if type(expected_checkpoint_revision) is not int or binding.checkpoint_revision!=expected_checkpoint_revision or time.time()>=binding.expires_at:
+        raise commerce.Rejected('Checkpoint unavailable or changed.')
+    epoch=getattr(db,'recovery_binding',None);epoch=epoch.get('epoch') if epoch else None
+    if binding.recovery_epoch!=epoch:raise commerce.Rejected('Recovery generation changed.')
+    draft=request_store._load(db,uid,request_id,time.time())
+    if draft['revision']!=binding.request_revision:raise commerce.Rejected('Request changed.')
+    try:contract_recovery.assert_clear(db,uid)
+    except contract_recovery.Pending:raise commerce.Rejected('An earlier order change needs checking.') from None
+    if cart_lifecycle.pending(db,uid):raise commerce.Rejected('An earlier cart edit needs checking.')
+    provider_unresolved=False
+    if binding.workflow_id:
+        tables=db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('provider_workflows_v1','provider_attempts_v1','provider_tool_admissions_v1')").fetchone()[0]
+        if tables!=3 or not db.execute('SELECT 1 FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=?',(binding.workflow_id,uid)).fetchone():
+            raise commerce.Rejected('Earlier workflow evidence is unavailable.')
+        provider_unresolved=bool(db.execute("SELECT 1 FROM provider_attempts_v1 WHERE workflow_id=? AND state!='REPORTED' LIMIT 1",(binding.workflow_id,)).fetchone())
+        pending=db.execute("SELECT 1 FROM provider_tool_admissions_v1 WHERE workflow_id=? AND state='ADMITTED' AND tool NOT IN ('view_cart','search_restaurants','get_menu','track_order') LIMIT 1",(binding.workflow_id,)).fetchone()
+        if pending:raise commerce.Rejected('A previous operation remains unresolved.')
+    fingerprint,version,intent,catalog=_facts(db,uid)
+    changed=(fingerprint!=binding.state_fingerprint or version!=binding.cart_version or intent!=binding.intent_revision or
+             catalog['generation']!=binding.catalog_generation or catalog['revision']!=binding.catalog_revision)
+    return binding,draft,changed,provider_unresolved
+
+
+def authorize_resume(path,uid,request_id,expected_checkpoint_revision):
+    """Inspect owner state under a write lock; return no old decision authority."""
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE')
+        binding,draft,changed,provider_unresolved=_authorize_resume(db,uid,request_id,expected_checkpoint_revision)
         return {'request_id':request_id,'request_revision':binding.request_revision, 'state_changed':changed,
                 'previous_provider_unresolved':provider_unresolved,
                 'requires_fresh_search':True,'selection_authorized':False}
+
+
+def continue_clarification(path,uid,request_id,expected_checkpoint_revision,batch,*,bearer,session,authority):
+    """Apply an explicit clarification to a saved draft under fresh authority.
+
+    This does not resume a provider call, restore old review authority, select
+    a dish, change a cart, or issue a checkout approval. All revision, lease,
+    session, recovery and policy checks occur within the same write lock.
+    """
+    from hashlib import sha256
+    from backend import approval_workflow_fences, request_intelligence, workflow_lease
+    if not isinstance(bearer,str) or not bearer or not isinstance(session,str) or not session:
+        raise commerce.Rejected('Session unavailable.')
+    if not isinstance(authority,tuple) or len(authority)!=3:
+        raise commerce.Rejected('Execution authority unavailable.')
+    batch=request_intelligence.DraftRequirementBatch.model_validate(batch)
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE')
+        try:workflow_lease.assert_current(db,authority[0],uid,authority[1],authority[2])
+        except (workflow_lease.LeaseConflict,TypeError,ValueError):raise commerce.Rejected('Execution authority unavailable.') from None
+        if not db.execute('SELECT 1 FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=? AND session_digest=?',
+                          (authority[0],uid,sha256(session.encode()).hexdigest())).fetchone():
+            raise commerce.Rejected('Session unavailable.')
+        if not approval_workflow_fences._bearer_current(db,uid,sha256(bearer.encode()).hexdigest()):
+            raise commerce.Rejected('Session unavailable.')
+        binding,draft,changed,unresolved=_authorize_resume(db,uid,request_id,expected_checkpoint_revision)
+        stage=db.execute('SELECT stage FROM request_checkpoints_v1 WHERE request_id=? AND owner_id=?',(request_id,uid)).fetchone()
+        if not stage or stage[0]!='AWAITING_CLARIFICATION':raise commerce.Rejected('No saved clarification is pending.')
+        if binding.workflow_id:
+            linked=db.execute('SELECT state FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=?',(binding.workflow_id,uid)).fetchone()
+            cancelled=db.execute('SELECT 1 FROM provider_workflow_controls_v1 WHERE workflow_id=?',(binding.workflow_id,)).fetchone()
+            if not linked or linked[0] not in ('ACTIVE','FINISHED','INTERRUPTED') or cancelled:
+                raise commerce.Rejected('Previous workflow is unavailable or cancelled.')
+        if unresolved:raise commerce.Rejected('A previous provider outcome needs checking.')
+        state=request_intelligence.RequestState.model_validate(draft['state'])
+        try:
+            revised=request_intelligence.apply_draft_edits(state,batch)
+            user=commerce.profile(db,uid)
+            db.execute('SAVEPOINT continuation_policy_read')
+            try:conf=commerce.settings(db,uid)
+            finally:
+                db.execute('ROLLBACK TO continuation_policy_read');db.execute('RELEASE continuation_policy_read')
+            composition=request_intelligence.compose(user,conf,revised)
+            if composition['status']=='REJECTED':raise ValueError('The requirements conflict with existing restrictions')
+        except (ValueError,ValidationError):raise commerce.Rejected('Clarification conflicts or changed; review again.') from None
+        updated=db.execute('UPDATE commerce_requests SET revision=?,state=? WHERE request_id=? AND user_id=? AND revision=? AND status=\'active\'',
+                           (revised.revision,revised.model_dump_json(),request_id,uid,binding.request_revision)).rowcount
+        if updated!=1:raise commerce.Rejected('Request changed; review again.')
+        record(db,uid,request_id,revised.revision,revised.model_dump(),draft['expires_at'],time.time(),previous_revision=binding.request_revision)
+        return {'request_id':request_id,'revision':revised.revision,'checkpoint_revision':binding.checkpoint_revision+1,
+                'state':revised.model_dump(),'composition':composition,'state_changed':changed,
+                'prior_approval_restored':False,'selection_authorized':False,'cart_changed':False,
+                'requires_fresh_review':True}
 
 
 def delete(path,uid,request_id,expected_checkpoint_revision):

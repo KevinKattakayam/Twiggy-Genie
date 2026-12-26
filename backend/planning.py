@@ -141,21 +141,22 @@ class _HybridSearch:
         self.stop_reason='DECLARED_SPACE_EXHAUSTED'
 
 
-def plan_basket(user, constraints, restaurants, slots, *, max_combinations=1000, original=None, quantities=None, slot_validator=None, original_assignment=None, original_quantities=None, return_alternatives=False, return_pareto=False, max_frontier_options=20, hybrid=False):
+def plan_basket(user, constraints, restaurants, slots, *, max_combinations=1000, original=None, quantities=None, slot_validator=None, original_assignment=None, original_quantities=None, return_alternatives=False, return_pareto=False, max_frontier_options=20, hybrid=False, max_slots=4):
     """Find a same-restaurant basket for explicit lists of dish IDs.
 
     Every combination is checked by commerce.snapshot. The search stops at
     max_combinations. Missing policy/ETA facts make an unsuccessful search
     unknown rather than an infeasibility claim.
     """
-    if (not isinstance(slots, list) or not 1 <= len(slots) <= 4
+    if (type(max_slots) is not int or max_slots not in (4,20) or (max_slots>4 and slot_validator is None)
+            or not isinstance(slots, list) or not 1 <= len(slots) <= max_slots
             or type(max_combinations) is not int or not 1 <= max_combinations <= 1000
             or type(max_frontier_options) is not int or not 1<=max_frontier_options<=1000
             or (return_pareto and (not return_alternatives or original is None or original_assignment is None or slot_validator is None))
             or any(not isinstance(slot, list) or not 1 <= len(slot) <= 20
                    or any(not isinstance(dish_id, str) or not dish_id for dish_id in slot)
                    for slot in slots)):
-        raise ValueError('Supply one to four nonempty slots of at most 20 dish IDs.')
+        raise ValueError('Supply nonempty slots within the authorized capacity, each with at most 20 dish IDs.')
     if type(hybrid) is not bool: raise ValueError('Invalid solver policy.')
     slots = [sorted(set(slot)) for slot in slots]
     if quantities is None: quantities = [1] * len(slots)

@@ -34,8 +34,8 @@ def _current(db,uid,group_id,revision):
         if not items:raise groups.GroupConflict('Each participant needs a reviewed selection.')
         for dish,qty in items:
             slots.append({'member_id':member_id,'quantity':qty,'candidates':[dish]});assignment.append(dish)
-    if len(slots)>4 or sum(slot['quantity'] for slot in slots)>20:
-        raise groups.GroupConflict('Checkout currently supports at most four selections and 20 portions; reduce the review to continue.')
+    if len(slots)>20 or sum(slot['quantity'] for slot in slots)>20:
+        raise groups.GroupConflict('Checkout currently supports at most 20 selections and 20 portions; reduce the review to continue.')
     checked=verifier.verify_in_transaction(db,uid,group_id,revision,slots,assignment)
     if checked['status']!='VERIFIED':raise groups.GroupConflict('The shared basket needs current review.')
     catalog=commerce.catalog(db);indexed={d['id']:(r,d) for r in catalog for d in r['dishes']}

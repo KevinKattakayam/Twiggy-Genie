@@ -8,6 +8,31 @@ from backend import catalog_revision, collaborative_groups as groups, commerce, 
 from backend.dev_api import connect
 
 
+def _bounded_assignment(selected,indexes,slots):
+    """Find a complete matching while forbidding incompatible locked choices.
+
+    Unlocked rows prefer compatible slots, but this bounded matching does not
+    claim to optimize over all possible mappings of old selections to slots.
+    """
+    owners={}
+    def place(row,seen):
+        dish,quantity,locked=selected[row]
+        compatible=[i for i in indexes if dish in slots[i]['candidates'] and slots[i]['quantity']==quantity]
+        candidates=compatible if locked else compatible+[i for i in indexes if i not in compatible]
+        for i in candidates:
+            if i in seen:continue
+            seen.add(i)
+            if i not in owners or place(owners[i],seen):
+                owners[i]=row
+                return True
+        return False
+    for row in sorted(range(len(selected)),key=lambda i:(not selected[i][2],i)):
+        if not place(row,set()):return None
+    positions=[None]*len(selected)
+    for index,row in owners.items():positions[row]=index
+    return tuple(positions)
+
+
 def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repair=False):
     if (not isinstance(slots,list) or not slots or len(slots)>20 or type(max_combinations) is not int
             or not 1<=max_combinations<=1000):raise groups.GroupConflict('Invalid group allocation request.')
@@ -23,29 +48,35 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repa
         ids=[s['member_id'] for s in slots]
         if set(ids)!={m[1] for m in members}:
             raise groups.GroupConflict('Every current member needs at least one allocation slot.')
-        if len(slots)>4 or sum(s['quantity'] for s in slots)>20:
+        if len(slots)>20 or sum(s['quantity'] for s in slots)>20:
             return {'status':'UNSUPPORTED','reason':'existing_solver_capacity','authorization':'NOT_GRANTED','group_revision':group[1]}
         from itertools import permutations
-        original={};original_assignment=[None]*len(slots);original_quantities=[s['quantity'] for s in slots];all_have_one=True;previous={}
+        original={};original_assignment=[None]*len(slots);original_quantities=[s['quantity'] for s in slots];all_have_one=True;previous={};matching_heuristic=False;multiple_original_slots=False
         users_by_member={m[1]:m[0] for m in members}
         for member_id,member_uid in users_by_member.items():
             indexes=[i for i,slot in enumerate(slots) if slot['member_id']==member_id]
             selected=db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? ORDER BY dish_id',(group_id,member_uid)).fetchall()
+            multiple_original_slots=multiple_original_slots or (len(indexes)>1 and bool(selected))
             if len(selected)>len(indexes):return {'status':'UNSUPPORTED','reason':'multiple_selections_per_member','authorization':'NOT_GRANTED','group_revision':group[1]}
             if len(selected)!=len(indexes):all_have_one=False
             for dish,quantity,_ in selected:original[dish]=original.get(dish,0)+quantity
             # Match existing locked choices to compatible slots before scoring
             # preservation. Never infer that an unmatched lock may be removed.
-            possible=[]
-            for positions in permutations(indexes,len(selected)):
-                if any(locked and (dish not in slots[i]['candidates'] or slots[i]['quantity']!=quantity)
-                       for (dish,quantity,locked),i in zip(selected,positions)):continue
-                score=sum(dish in slots[i]['candidates'] and slots[i]['quantity']==quantity for (dish,quantity,_),i in zip(selected,positions))
-                possible.append((score,positions))
-            if selected and not possible:
+            positions=None
+            if len(indexes)<=6:
+                possible=[]
+                for candidate_positions in permutations(indexes,len(selected)):
+                    if any(locked and (dish not in slots[i]['candidates'] or slots[i]['quantity']!=quantity)
+                           for (dish,quantity,locked),i in zip(selected,candidate_positions)):continue
+                    score=sum(dish in slots[i]['candidates'] and slots[i]['quantity']==quantity for (dish,quantity,_),i in zip(selected,candidate_positions))
+                    possible.append((score,candidate_positions))
+                if possible:_,positions=max(possible,key=lambda x:(x[0],tuple(-i for i in x[1])))
+            else:
+                matching_heuristic=matching_heuristic or bool(selected)
+                positions=_bounded_assignment(selected,indexes,slots)
+            if selected and positions is None:
                 return {'status':'NO_VERIFIED_ALLOCATION','reason':'locked_selection','authorization':'NOT_GRANTED','group_revision':group[1]}
             if selected:
-                _,positions=max(possible,key=lambda x:(x[0],tuple(-i for i in x[1])))
                 for (dish,quantity,locked),index in zip(selected,positions):
                     previous[index]={'dish_id':dish,'quantity':quantity,'locked':bool(locked)}
                     original_assignment[index]=dish;original_quantities[index]=quantity
@@ -64,10 +95,16 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repa
         result=planning.plan_basket(user,conf,restaurants,[s['candidates'] for s in slots],
             max_combinations=max_combinations,quantities=[s['quantity'] for s in slots],slot_validator=verify_choice,
             original=original if all_have_one or _repair else None,original_assignment=original_assignment if all_have_one or _repair else None,
-            original_quantities=original_quantities if all_have_one or _repair else None,return_alternatives=all_have_one or _repair)
+            original_quantities=original_quantities if all_have_one or _repair else None,return_alternatives=all_have_one or _repair,
+            hybrid=len(slots)>4,max_slots=20)
         output={'status':result['status'],'bindings':group_allocation_verifier.current_bindings(db,uid,group_id,expected_revision),
                 'group_revision':group[1],'catalog_revision':catalog_revision.current(db),
                 'solver_contract':result['solver_contract'],'authorization':'NOT_GRANTED','checkout_available':False}
+        matching_not_global=multiple_original_slots and (all_have_one or _repair)
+        if matching_not_global:
+            output['solver_contract']['original_slot_matching']=('BOUNDED_HEURISTIC_NOT_GLOBALLY_OPTIMIZED' if matching_heuristic else 'COMPATIBILITY_MATCHING_NOT_GLOBALLY_OPTIMIZED')
+            if output['solver_contract']['optimality_scope']=='DECLARED_SPACE_ONLY':
+                output['solver_contract']['optimality_scope']='FIXED_SLOT_MAPPING_ONLY'
         if _repair and result['status']!='FEASIBLE':
             # Counts are observed solver rejection categories, not a proven
             # minimal conflict or a reason to relax another person's policy.
@@ -125,7 +162,7 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repa
                     'proposed_subtotal_paise':check['subtotal_paise'],
                     'current_listed_subtotal_delta_paise':None if before_total is None else check['subtotal_paise']-before_total,
                     'price_basis':'CURRENT_LISTINGS_NOT_HISTORICAL',
-                    'minimum_change_proven':bool(result.get('minimum_change_proven')),
+                    'minimum_change_proven':bool(result.get('minimum_change_proven')) and not matching_not_global,
                     'minimum_change_scope':'DECLARED_CANDIDATE_POOL_ONLY',
                     'objective':'lexicographic changed assigned portions, aggregate quantity changes, listed similarity and subtotal',
                     'authorization':'NOT_GRANTED',
@@ -136,7 +173,7 @@ def plan(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,_repa
 def repair(path,uid,group_id,expected_revision,slots,*,max_combinations=1000):
     """Read-only repair review using the bounded solver and current-state verifier.
 
-    At least one explicit slot per current member; supports multiple selections within the four-slot bound.
+    At least one explicit slot per member; supports up to 20 slots and portions.
     Captured bindings must be reverified before any later consequential action.
     This function does not apply choices or grant participant/checkout approval.
     """

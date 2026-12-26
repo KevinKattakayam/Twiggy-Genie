@@ -32,7 +32,7 @@ def verify_in_transaction(db,uid,group_id,expected_revision,slots,assignment,*,c
     members=db.execute('SELECT user_id,member_id,budget_paise FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall()
     member_map={member_id:(member_uid,budget) for member_uid,member_id,budget in members}
     if (not isinstance(slots,list) or not isinstance(assignment,(list,tuple)) or len(slots)!=len(assignment)
-            or len(slots)==0 or len(slots)>4
+            or len(slots)==0 or len(slots)>20
             or any(not isinstance(x,dict) or set(x)!={'member_id','quantity','candidates'} for x in slots)):
         return {'status':'INVALID','reasons':['participant_coverage']}
     if any(not isinstance(x.get('member_id'),str) or type(x.get('quantity')) is not int or not 1<=x['quantity']<=20

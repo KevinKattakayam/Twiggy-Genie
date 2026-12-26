@@ -25,6 +25,8 @@ class GuardedConnection(sqlite3.Connection):
 
 
 def connect(path, *, mode='create', timeout=10):
+    from backend.storage_config import require_sqlite
+    require_sqlite()
     if mode not in ('create','rw','ro'):
         raise ValueError('Invalid database mode')
     reference=os.environ.get('TWIGGY_RECOVERY_REFERENCE')

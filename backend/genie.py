@@ -216,6 +216,10 @@ class CheckpointRequest(BaseModel):
     expected_checkpoint_revision: int = Field(strict=True,ge=1)
 
 
+class CheckpointClarification(CheckpointRequest):
+    batch: request_intelligence.DraftRequirementBatch
+
+
 @router.get('/provider-workflows')
 async def inspect_provider_workflows(twiggy_session: str | None = Cookie(default=None)):
     """Owner-only evidence; this endpoint never retries an attempt."""
@@ -360,6 +364,34 @@ async def resume_request_checkpoint(request_id: str, body: CheckpointRequest, re
     return {**result,'checkpoint_state_changed':checkpoint['state_changed'],
             'previous_provider_unresolved':checkpoint['previous_provider_unresolved'],
             'resumed_from_checkpoint':True,'prior_approval_restored':False}
+
+
+@router.post('/request-checkpoints/{request_id}/clarify')
+async def clarify_request_checkpoint(request_id: str, body: CheckpointClarification, request: Request,
+                                     x_twiggy_request: str | None = Header(default=None),
+                                     twiggy_session: str | None = Cookie(default=None)):
+    """Apply only explicit draft edits under a fresh owner-bound workflow."""
+    from backend import approval_workflow_fences, request_checkpoint
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s);require_resolved(s)
+        try:
+            # Preflight avoids creating a durable workflow for invalid or
+            # foreign checkpoint IDs. The write transaction revalidates it.
+            request_checkpoint.authorize_resume(DB,s['uid'],request_id,body.expected_checkpoint_revision)
+            authority=approval_workflow_fences.start(DB,s['uid'],twiggy_session)
+            result=request_checkpoint.continue_clarification(DB,s['uid'],request_id,
+                body.expected_checkpoint_revision,body.batch.model_dump(),bearer=s['token'],
+                session=twiggy_session,authority=authority)
+            if (s.get('recommendation_context') or {}).get('request_id')==request_id:
+                s.pop('recommendation_context',None)
+            s['proposal_ids']=set()
+            if s.get('approval') in {'AWAITING_ORDER_APPROVAL','AWAITING_HIGH_VALUE_APPROVAL'}:clear_pending(s)
+            return result
+        except (commerce.Rejected,ValidationError,ValueError):
+            raise HTTPException(409,'Saved request changed, expired or needs an earlier operation checked.') from None
+        except Exception:
+            raise HTTPException(503,'Saved clarification is unavailable.') from None
 
 
 @router.post('/request-checkpoints/{request_id}/delete')
@@ -979,19 +1011,28 @@ async def call(session, name, args):
     # collector is opt-in and receives no arguments or provider text here.
     diagnostic_tool = name if name in diagnostics.TOOLS else None
     diagnostics.emit({'event':'mcp_transport_start','tool':diagnostic_tool})
+    started=time.monotonic_ns();outcome='interrupted'
     try:
-        result = await asyncio.wait_for(session.call_tool(name, args), timeout=timeout)
-    except Exception:
-        diagnostics.emit({'event':'mcp_transport_failure','tool':diagnostic_tool})
-        raise
-    if result.isError or not isinstance(result.structuredContent, dict):
-        diagnostics.emit({'event':'mcp_transport_failure','tool':diagnostic_tool})
-        raise RuntimeError('Tool request failed')
-    status = result.structuredContent.get('status')
-    diagnostics.emit({'event':'mcp_transport_result','tool':diagnostic_tool,
-                      'status':status if isinstance(status,str) and status in diagnostics.STATUSES else None})
-    if context is not None:context.finish_tool(name,result.structuredContent)
-    return result.structuredContent
+        try:
+            result = await asyncio.wait_for(session.call_tool(name, args), timeout=timeout)
+        except asyncio.TimeoutError:
+            outcome='timeout';diagnostics.emit({'event':'mcp_transport_failure','tool':diagnostic_tool});raise
+        except Exception:
+            outcome='failure';diagnostics.emit({'event':'mcp_transport_failure','tool':diagnostic_tool});raise
+        if result.isError or not isinstance(result.structuredContent, dict):
+            outcome='failure';diagnostics.emit({'event':'mcp_transport_failure','tool':diagnostic_tool})
+            raise RuntimeError('Tool request failed')
+        status = result.structuredContent.get('status')
+        diagnostics.emit({'event':'mcp_transport_result','tool':diagnostic_tool,
+                          'status':status if isinstance(status,str) and status in diagnostics.STATUSES else None})
+        if context is not None:context.finish_tool(name,result.structuredContent)
+        outcome='success' if status=='OK' else 'rejected'
+        return result.structuredContent
+    finally:
+        try:
+            from backend import runtime_observability
+            runtime_observability.observe('tool',name,outcome,time.monotonic_ns()-started)
+        except Exception:pass
 
 async def view(session):
     result = await call(session, 'view_cart', {})
@@ -1273,10 +1314,11 @@ async def group_orders(group_id: str,twiggy_session: str | None=Cookie(default=N
 
 @router.get('/groups/{group_id}/orders/{order_id}')
 async def group_order_track(group_id: str,order_id: str,twiggy_session: str | None=Cookie(default=None)):
-    from backend import group_checkout,group_outbox
+    from backend import group_checkout,group_outbox,order_lifecycle_outbox
     uid=group_owner(twiggy_session)
     result=group_call(group_checkout.track,uid,group_id,order_id)
     result['local_event']=group_call(group_outbox.customer_status,uid,group_id,order_id)['status']
+    result['local_lifecycle_event']=group_call(order_lifecycle_outbox.customer_status,uid,order_id)['status']
     return result
 
 

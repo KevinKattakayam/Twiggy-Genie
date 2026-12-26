@@ -31,7 +31,7 @@ function providerLabel(provider) {
   let cart = null, busy = false, approval = null, lastOrder = null;
   const cartMarker = () => 'twiggy-cart-edit:' + currentCartScope;
   const requestMarker = () => 'twiggy-request:' + currentCartScope;
-  async function restoreRequestDraft(force=false, requestId=null) {
+  async function restoreRequestDraft(force=false, requestId=null, checkpoint=null) {
     if (!currentCartScope) return;
     let id=requestId; if (!id) { try { id=localStorage.getItem(requestMarker()); } catch (_) { return; } }
     if (!id) return;
@@ -42,6 +42,7 @@ function providerLabel(provider) {
       if (response.status === 404) { localStorage.removeItem(requestMarker()); return; }
       if (!response.ok) return;
       const draft=await response.json(), root=$('recommendations');
+      if (checkpoint && draft.revision!==checkpoint.request_revision) { announce('The saved request changed. Refresh it before editing.');return; }
       if (root.childNodes.length && !force) return;
       root.replaceChildren(node('p',force ? 'Edit this search and check current choices again. Your existing cart and approvals do not change.' : 'An earlier request is available for reference. Search again for current choices; previous recommendations and approvals have expired.','fine'));
       const names={diet:'Diet',allergens:'Exclusions',quantity:'Portions',min_spice_level:'Minimum spice',max_spice_level:'Maximum spice',max_eta_minutes:'ETA limit',budget_paise:'Budget (paise)',budget_scope:'Budget scope',cuisine:'Cuisine',restaurant:'Restaurant',required_kind:'Dish type'};
@@ -110,9 +111,12 @@ function providerLabel(provider) {
         if (!edits.length) { announce('No changes to the search request.'); return; }
         save.disabled=true;
         try {
-          await post('requests/'+encodeURIComponent(id)+'/refine',{expected_revision:draft.revision,edits});
+          if (checkpoint) await post('request-checkpoints/'+encodeURIComponent(id)+'/clarify',{
+            expected_checkpoint_revision:checkpoint.checkpoint_revision,batch:{expected_revision:draft.revision,edits}});
+          else await post('requests/'+encodeURIComponent(id)+'/refine',{expected_revision:draft.revision,edits});
           if (scope!==currentCartScope) return;
-          root.replaceChildren(); await restoreRequestDraft(); announce('Search updated. Review any order changes separately.');
+          if(checkpoint){$('preview').hidden=true;$('proposal').hidden=true;approval=null;}
+          root.replaceChildren(); await restoreRequestDraft(true,id); announce('Search updated. Review current choices and any order changes separately.');
         } catch(error) { announce(error.message); save.disabled=false; }
       };
       root.append(form);
@@ -1606,6 +1610,10 @@ function providerLabel(provider) {
             {expected_checkpoint_revision:checkpoint.checkpoint_revision});
           if(scope===currentCartScope){announce(result.message);$('checkpoint-refresh').click();}
         } catch(error){announce(error.message);remove.disabled=false;}};
+        if(checkpoint.stage==='AWAITING_CLARIFICATION'){
+          const clarify=node('button','Continue saved clarification','secondary');clarify.type='button';
+          clarify.onclick=async()=>{if(scope!==currentCartScope)return;await restoreRequestDraft(true,checkpoint.request_id,checkpoint);};row.append(clarify);
+        }
         row.append(resume,remove);root.append(row);
       }
     } catch(error){if(scope===currentCartScope)announce(error.message);}
@@ -2001,7 +2009,7 @@ function providerLabel(provider) {
     root.append(listReviews,reviews);
     if (state.role==='HOST') {
       const allocation=node('form',undefined,'form-grid'), rows=[];
-      allocation.append(node('h3','Compare a group basket'),node('p','For every participant, enter one meal slot per line: quantity, followed by candidate dish IDs separated by commas. This bounded check supports four slots and 20 portions in total. It does not change selections or authorize checkout.','fine'));
+      allocation.append(node('h3','Compare a group basket'),node('p','For every participant, enter one meal slot per line: quantity, followed by candidate dish IDs separated by commas. This bounded check supports up to 20 slots and 20 portions in total. Search can be incomplete. It does not change selections or authorize checkout.','fine'));
       for(const [index,member] of state.members.entries()){
         const label=node('label',`${member.mine?'You':'Participant '+(index+1)} meal slots `), candidates=node('textarea');
         candidates.value=member.items.map(item=>`${item.quantity}, ${item.dish_id}`).join('\n')||'1, ';candidates.maxLength=1000;candidates.rows=2;label.append(candidates);
@@ -2076,7 +2084,7 @@ function providerLabel(provider) {
     const response=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders`,{cache:'no-store'});if(!response.ok)throw Error('Group orders unavailable.');
     const data=await response.json();if(!data.orders.length)root.append(node('p','No committed group order is available.','fine'));
     for(const entry of data.orders){if(entry.status!=='COMMITTED'){root.append(node('p','An order needs reconciliation.','fine'));continue;}
-      const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const tracked=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();const localEvent={pending:'Local order update pending.',recorded:'Local order update recorded.',intervention_required:'Local order update needs attention.',unknown:'Local order update unavailable.'}[info.local_event]||'Local order update unavailable.';root.append(node('p',`Simulated order: ${info.state}. ${localEvent} No payment or delivery.`));}catch(_){announce('Group order status unavailable.');}};root.append(button);}
+      const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const tracked=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();const localEvent={pending:'Local order history update pending.',recorded:'Local order history recorded.',intervention_required:'Local order history needs attention.',unknown:'Local order history unavailable.'}[info.local_lifecycle_event]||'Local order history unavailable.';root.append(node('p',`Simulated order: ${info.state}. ${localEvent} No payment or delivery.`));}catch(_){announce('Group order status unavailable.');}};root.append(button);}
   }catch(error){announce(error.message||'Group order status unavailable.');}};
   $('group-join').onclick=async()=>{try{const g=await post('groups/join',{token:$('group-token').value.trim()});$('group-token').value='';await showGroup(g.group_id);$('group-status').textContent='Joined group.';}catch(_){$('group-status').textContent='Invitation unavailable. Sign in or request another link.';}};
   $('multilingual-form').addEventListener('submit', async event=>{
