@@ -57,6 +57,18 @@ class PreferencesTest(unittest.TestCase):
         self.assertEqual(rows[0]['status'],'VERIFIED')
         self.assertEqual(next(row for row in rows if row['candidate_id']=='ck-100')['status'],'REJECTED')
 
+    def test_preferred_subtotal_considers_the_existing_cart(self):
+        from backend import commerce
+        with closing(connect(self.db)) as db:catalog=commerce.catalog(db)
+        commerce.update_cart(self.db,1,catalog,'ck-100',1,'add',None,None,None,None,False)
+        prefs.save(self.db,1,{'expected_revision':0,'enabled':True,'preferred_budget_paise':35500})
+        results={'restaurants':[{'id':'v-21','matching_dishes':[{'id':x} for x in ('ck-103','ck-105')]}]}
+        session={'uid':1};ref=assurance.issue(self.db,session,results,now=10)
+        rows=assurance.verify(self.db,session,{'context_id':ref['context_id'],'candidate_ids':ref['candidate_ids']},now=11)['candidates']
+        self.assertEqual([row['candidate_id'] for row in rows],['ck-105','ck-103'])
+        self.assertEqual([row['cart_total_if_added_paise'] for row in rows],[35500,37000])
+        self.assertTrue(all(row['status']=='VERIFIED' for row in rows))
+
 class PreferenceApplicationTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self): PreferencesTest.setUp(self)
     def tearDown(self): PreferencesTest.tearDown(self)

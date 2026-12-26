@@ -1,5 +1,11 @@
 # Twiggy Genie — development foundation
 
+> Organizer-focused V15 status, customer entry points, exact local checks and
+> outstanding live/browser/deployment gates are tracked in the
+> [organizer acceptance matrix](docs/ORGANIZER_V15_ACCEPTANCE.md). This is a
+> simulated ordering application; current-source live model and external HTTPS
+> acceptance have not been established.
+
 > The status overview immediately below describes this publication candidate. Later references to the “latest” run or unavailable organizer data are historical descriptions of their respective development checkpoints, not current-source acceptance.
 
 The FastAPI app provides a connected Genie interface, server-side approval flow, authenticated MCP client and a synthetic cart-to-order simulator. It is not a real-payment commerce system. A deterministic scripted provider is available for development.

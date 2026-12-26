@@ -19,7 +19,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount
 from backend.dev_api import connect, initialize
 from backend.eta import dish_eta
-from backend.search import query_match
+from backend.search import query_match, rating_matches
 from backend.policy import catalog_facts, evaluate, valid_price
 from backend import accounts, commerce, proposals, recovery, restore_lab
 from backend.http_observability import HTTPMetrics
@@ -145,7 +145,7 @@ def authority_for(ctx: Context):
     return ctx.request_context.request.scope['state'].get('twiggy_bearer_digest','')
 
 @mcp.tool()
-def search_restaurants(ctx: Context, query: str = '', cuisine: str = '', max_price_paise: int | None = None, min_rating: float | None = None, max_eta_minutes: Annotated[int, Field(ge=0, le=1440)] | None = None, food_query: Annotated[str, Field(max_length=200)] = '', restaurant_query: Annotated[str, Field(max_length=120)] = '', min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None, max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None) -> Result:
+def search_restaurants(ctx: Context, query: Annotated[str, Field(max_length=200)] = '', cuisine: Annotated[str, Field(max_length=120)] = '', max_price_paise: Annotated[int, Field(strict=True, ge=0)] | None = None, min_rating: Annotated[float, Field(strict=True, ge=0, le=5, allow_inf_nan=False)] | None = None, max_eta_minutes: Annotated[int, Field(strict=True, ge=0, le=1440)] | None = None, food_query: Annotated[str, Field(max_length=200)] = '', restaurant_query: Annotated[str, Field(max_length=120)] = '', min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None, max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None) -> Result:
     """Search the user's city; food_query and restaurant_query are separate literal name filters."""
     user = user_for(ctx)
     if postgres_enabled():
@@ -166,7 +166,7 @@ def search_restaurants(ctx: Context, query: str = '', cuisine: str = '', max_pri
         return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurants':[], 'source':source})
     matches = []
     for r in restaurants:
-        if r['city'].casefold() != user['city'].casefold() or r.get('open') is not True or (restaurant_query and restaurant_query.casefold() not in r['name'].casefold()) or (cuisine and cuisine.casefold() not in r['cuisine'].casefold()) or (min_rating is not None and r['rating'] < min_rating):
+        if r['city'].casefold() != user['city'].casefold() or r.get('open') is not True or (restaurant_query and restaurant_query.casefold() not in r['name'].casefold()) or (cuisine and cuisine.casefold() not in r['cuisine'].casefold()) or not rating_matches(r.get('rating'), min_rating):
             continue
         dishes = [d for d in r['dishes'] if allowed(user, d) and evaluate(user['diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed and (not conf['request_diet'] or evaluate(conf['request_diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed) and (item_cap is None or d['price_paise'] <= item_cap) and (not food_query or food_query.casefold() in d['name'].casefold()) and (max_price_paise is None or d['price_paise'] <= max_price_paise) and query_match(query, r['name'], d['name']) is not None]
         spice_minimums = [v for v in (min_spice_level, conf.get('min_spice_level')) if v is not None]
@@ -190,7 +190,7 @@ def search_restaurants(ctx: Context, query: str = '', cuisine: str = '', max_pri
 
 @mcp.tool()
 def get_menu(restaurant_id: str, ctx: Context, min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None, max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None) -> Result:
-    """Return eligible synthetic menu items for one restaurant."""
+    """Return eligible catalog menu items for one restaurant, with source provenance."""
     user = user_for(ctx)
     if postgres_enabled():
         from backend import postgres_app_storage

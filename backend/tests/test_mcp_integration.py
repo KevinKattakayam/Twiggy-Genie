@@ -434,6 +434,44 @@ class MCPIntegration(unittest.TestCase):
                 self.assertEqual((await call('view_cart',{}))['data']['items'][0]['quantity'],1)
         asyncio.run(verify())
 
+    def test_rating_filter_handles_unknown_catalog_rating_over_mcp(self):
+        with sqlite3.connect(self.db) as db:
+            original = db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0]
+            catalog = json.loads(original)
+            restaurant_id = catalog[0]['id']
+            catalog[0]['rating'] = None
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1', (json.dumps(catalog),))
+        try:
+            async def verify():
+                async with self.client(self.token()) as client:
+                    unfiltered = await client.call_tool('search_restaurants', {})
+                    self.assertFalse(unfiltered.isError)
+                    restaurants = unfiltered.structuredContent['data']['restaurants']
+                    self.assertIn(restaurant_id, [r['id'] for r in restaurants])
+                    self.assertIsNone(next(r['rating'] for r in restaurants if r['id']==restaurant_id))
+                    filtered = await client.call_tool('search_restaurants', {'min_rating':4})
+                    self.assertFalse(filtered.isError)
+                    self.assertEqual(filtered.structuredContent['status'], 'OK')
+                    self.assertNotIn(restaurant_id, [r['id'] for r in filtered.structuredContent['data']['restaurants']])
+            asyncio.run(verify())
+        finally:
+            with sqlite3.connect(self.db) as db:
+                db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1', (original,))
+
+    def test_search_filter_schema_rejects_invalid_bounds(self):
+        async def verify():
+            async with self.client(self.token()) as client:
+                listing = await client.list_tools()
+                schema = next(tool.inputSchema for tool in listing.tools if tool.name=='search_restaurants')
+                self.assertEqual(schema['properties']['min_rating']['anyOf'][0]['maximum'], 5)
+                for arguments in ({'min_rating':6}, {'min_rating':-1}, {'min_rating':True},
+                                  {'max_price_paise':-1}, {'max_price_paise':True},
+                                  {'max_eta_minutes':True}, {'query':'x'*201}):
+                    response = await client.call_tool('search_restaurants', arguments)
+                    self.assertTrue(response.isError, arguments)
+                self.assertFalse((await client.call_tool('search_restaurants', {'min_rating':4})).isError)
+        asyncio.run(verify())
+
     def test_structured_intent_search_and_review_over_real_mcp(self):
         from hashlib import sha256
         from backend import genie, proposals

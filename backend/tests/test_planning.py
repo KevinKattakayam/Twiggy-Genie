@@ -212,6 +212,21 @@ class PlanningTest(unittest.TestCase):
         self.assertEqual(single_limit_alternatives(self.user, conf, catalog, {}, query='missing')['status'], 'NO_ALTERNATIVE')
         self.assertEqual(single_limit_alternatives(self.user, conf, catalog, {}, cuisine='Italian')['status'], 'NO_ALTERNATIVE')
 
+    def test_rating_filter_preserves_unknown_instead_of_assuming_infeasibility(self):
+        catalog = copy.deepcopy(self.catalog)
+        catalog[0]['rating'] = None
+        result = single_limit_alternatives(self.user, self.conf, catalog, {}, min_rating=4)
+        self.assertEqual(result['status'], 'UNKNOWN')
+        self.assertTrue(result['insufficient_data_observed'])
+        self.assertEqual(result['alternatives'], [])
+        catalog[0]['rating'] = 3.5
+        result = single_limit_alternatives(self.user, self.conf, catalog, {}, min_rating=4)
+        self.assertEqual(result['status'], 'NO_ALTERNATIVE')
+        self.assertFalse(result['insufficient_data_observed'])
+        for invalid in (-1, 6, True, float('nan'), float('inf')):
+            with self.assertRaises(ValueError):
+                single_limit_alternatives(self.user, self.conf, catalog, {}, min_rating=invalid)
+
     def test_default_budget_can_be_reviewed_as_order_override(self):
         catalog = copy.deepcopy(self.catalog)
         catalog[0]['dishes'] = [catalog[0]['dishes'][1]]

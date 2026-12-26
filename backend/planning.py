@@ -10,7 +10,7 @@ from collections import Counter
 
 from backend import commerce
 from backend.policy import catalog_facts, evaluate, valid_price
-from backend.search import query_match
+from backend.search import query_match, rating_matches
 
 
 def _catalog_index(restaurants):
@@ -348,18 +348,23 @@ def single_limit_alternatives(user, constraints, restaurants, items, *, max_cand
         raise ValueError('Invalid candidate limit.')
     if type(quantity) is not int or not 1 <= quantity <= 20:
         raise ValueError('Invalid candidate quantity.')
-    entries = sorted(((restaurant['id'], dish['id']) for restaurant in restaurants
+    if min_rating is not None and (type(min_rating) not in (int, float) or not 0 <= min_rating <= 5):
+        raise ValueError('Invalid minimum rating.')
+    relevant = [(restaurant, dish) for restaurant in restaurants
                       if (not cuisine or cuisine.casefold() in restaurant.get('cuisine', '').casefold())
                       and (not restaurant_query or restaurant_query.casefold() in restaurant.get('name', '').casefold())
-                      and (min_rating is None or restaurant.get('rating', -1) >= min_rating)
                       for dish in restaurant['dishes']
                       if (not food_query or food_query.casefold() in dish.get('name', '').casefold())
-                      if query_match(query, restaurant.get('name', ''), dish.get('name', '')) is not None))
+                      if query_match(query, restaurant.get('name', ''), dish.get('name', '')) is not None]
+    entries = sorted((restaurant['id'],dish['id']) for restaurant,dish in relevant
+                     if rating_matches(restaurant.get('rating'),min_rating))
     candidates = []
     exact = False
     indexed_dishes = {dish['id']:dish for restaurant in restaurants for dish in restaurant['dishes']}
     numeric_spice = _numeric_spice_bound(constraints)
-    unknown = bool(constraints.get('spice_required')) or any(
+    unknown_rating = min_rating is not None and any(
+        not rating_matches(restaurant.get('rating'),0) for restaurant,_ in relevant)
+    unknown = unknown_rating or bool(constraints.get('spice_required')) or any(
         dish_id in indexed_dishes and not valid_price(indexed_dishes[dish_id]) for dish_id in items)
     if numeric_spice and any(not _known_spice(indexed_dishes.get(dish_id)) for dish_id in items):
         unknown = True

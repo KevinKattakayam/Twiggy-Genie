@@ -69,6 +69,31 @@ class ContextRecommendationTest(unittest.TestCase):
         expired=assurance.verify(self.db,session,proposal,now=now+1)['candidates']
         self.assertEqual([x['candidate_id'] for x in initial],[x['candidate_id'] for x in expired])
 
+    def test_rain_changes_ranking_only_when_fresh_and_saved_preference_wins(self):
+        from backend import recommendation_assurance as assurance, customer_preferences
+        import time
+        now=time.time();local=datetime.fromtimestamp(now,timezone.utc)
+        session={'uid':1};results={'restaurants':[{'id':'v-21','matching_dishes':[{'id':'ck-103'}]},
+                 {'id':'synthetic-venue-24','matching_dishes':[{'id':'synthetic-dish-24'}]}]}
+        ref=assurance.issue(self.db,session,results,now=now)
+        proposal={'context_id':ref['context_id'],'candidate_ids':ref['candidate_ids']}
+        baseline=assurance.verify(self.db,session,proposal,now=now+1)['candidates']
+        session['context_ranking_context']={'local_time':local.isoformat(),'timezone':'UTC',
+            'meal_period':context._meal_period(local.hour),'weather':{'status':'FRESH','usable_for_context':True,
+            'valid_at':local.isoformat(),'precipitation_mm':0.3,'weather_code':61}}
+        session['context_ranking_rules']=[{'trigger':'rain','cuisine':'Noodles'}]
+        rainy=assurance.verify(self.db,session,proposal,now=now+1)['candidates']
+        self.assertEqual(rainy[0]['candidate_id'],'synthetic-dish-24')
+        self.assertEqual({x['candidate_id']:x['status'] for x in baseline},
+                         {x['candidate_id']:x['status'] for x in rainy})
+        customer_preferences.save(self.db,1,{'expected_revision':0,'enabled':True,'cuisines':['South Indian']})
+        preferred=assurance.verify(self.db,session,proposal,now=now+1)['candidates']
+        self.assertEqual(preferred[0]['candidate_id'],'ck-103')
+        customer_preferences.delete(self.db,1,1)
+        session['context_ranking_context']['weather']['status']='STALE'
+        stale=assurance.verify(self.db,session,proposal,now=now+1)['candidates']
+        self.assertEqual([x['candidate_id'] for x in baseline],[x['candidate_id'] for x in stale])
+
 class ContextApplicationTest(unittest.IsolatedAsyncioTestCase):
     async def test_customer_rule_consent_and_withdrawal(self):
         import asyncio

@@ -5,6 +5,9 @@ function providerLabel(provider) {
   const $ = id => document.getElementById(id);
   let mealChoices = [];
   let currentMealIntent = null;
+  // Display labels come only from dishes already returned by the catalog path.
+  const knownGroupDishes = new Map();
+  const groupDishLabel = id => knownGroupDishes.get(id) || `Dish ${id}`;
   fetch('/api/catalog/source').then(r => { if (!r.ok) throw Error('Catalog source unavailable'); return r.json(); }).then(info => {
     if (!info || typeof info.source !== 'string' || !info.source) throw Error('Catalog source unavailable');
     const label = info.source === 'organizer-v1' ? 'Organizer catalog' :
@@ -1283,6 +1286,7 @@ function providerLabel(provider) {
     const choices = [];
     restaurants.forEach(restaurant => restaurant.matching_dishes.forEach(dish => {
       choices.push(dish);
+      if (typeof dish.id === 'string' && typeof dish.name === 'string') knownGroupDishes.set(dish.id, dish.name);
       const card = node('article', undefined, 'card dish-result');
       const art = node('div', '✳', 'dish-art'); art.setAttribute('aria-hidden', 'true');
       const body = node('div', undefined, 'dish-body');
@@ -1314,6 +1318,22 @@ function providerLabel(provider) {
         const button = node('button', hasRequest ? 'Review selection' : 'Add to cart');
         button.onclick = () => hasRequest ? reviewGroundedSelection(dish) : edit(dish.id, 1, 'add', dish.recommendation_context || null);
         body.append(button);
+        const groupButton=node('button','Add to my group basket','secondary'); groupButton.type='button';
+        groupButton.onclick=async()=>{
+          if(!groupReady()){ $('group-planning').open=true; announce('Open your group first, then choose a dish.'); return; }
+          const scope=groupScope, id=groupState.group_id, mine=groupState.members.find(member=>member.mine);
+          try {
+            const items=window.twiggyGroupSelection.add(mine?.items,dish.id);
+            if(items===null){announce('That dish is already in your group basket. Change its quantity in the group controls.');return;}
+            groupButton.disabled=true;
+            await post(`groups/${encodeURIComponent(id)}/selections`,{expected_revision:groupState.revision,
+              expected_selection_revision:groupState.selection_revision,items});
+            if(scope!==currentCartScope)return;
+            await showGroup(id); $('group-planning').open=true;
+            $('group-status').textContent='Dish added to your group selections. Review the group basket before checkout.';
+          } catch (_) { if(scope===currentCartScope) announce('The selection change could not be confirmed. Refresh the group and check your requirements before retrying.'); }
+          finally { groupButton.disabled=false; }
+        }; body.append(groupButton);
         if (currentMealIntent?.slots?.some(slot => !slot.locked)) {
           const selectionRevision=currentMealIntent.revision;
           const label=node('label','Select for meal');
@@ -1950,6 +1970,16 @@ function providerLabel(provider) {
       }
     } catch (error) { announce(error.message); }
   };
+  $('context-location').onclick=async()=>{
+    const button=$('context-location'),form=$('context-form');button.disabled=true;
+    $('context-result').textContent='Requesting approximate device location…';
+    try {
+      const position=await window.twiggyContextLocation.approximate(navigator.geolocation);
+      form.elements.latitude.value=String(position.latitude);form.elements.longitude.value=String(position.longitude);
+      $('context-result').textContent='Approximate coordinates are ready. Select Request weather and submit to send them to the provider.';
+    } catch (_) {$('context-result').textContent='Device location unavailable. You can enter coordinates or continue without weather.';}
+    finally {button.disabled=false;}
+  };
   $('context-form').addEventListener('submit', async event => {
     event.preventDefault(); const form=event.currentTarget, weather=form.elements.weather.checked;
     const lat=form.elements.latitude.value, lon=form.elements.longitude.value;
@@ -1964,11 +1994,22 @@ function providerLabel(provider) {
       if (weather) detail += context.weather.status === 'FRESH' ? ` Weather: ${context.weather.temperature_c}°C, provider ${context.weather.source}, reported ${context.weather.valid_at}.` : ` Weather: ${context.weather.status.toLowerCase().replaceAll('_',' ')}.`;
       if(context.ranking_rule_count) detail+=' Your temporary cuisine rule applies only when its context is current.';
       $('context-result').textContent=detail;
+      if (weather && context.weather.status === 'FRESH' && context.weather.source === 'Open-Meteo') {
+        const attribution=node('a',' Weather data by Open-Meteo'); attribution.href='https://open-meteo.com/';
+        attribution.target='_blank'; attribution.rel='noopener noreferrer'; $('context-result').append(attribution);
+        const license=node('a',' (CC BY 4.0)');license.href='https://creativecommons.org/licenses/by/4.0/';
+        license.target='_blank';license.rel='noopener noreferrer';$('context-result').append(license);
+      }
     } catch (error) { $('context-result').textContent='Context is unavailable. You can continue ordering.'; }
   });
   let groupState=null, groupScope=null, groupInviteId=null;
-  const fragment=location.hash.match(/^#group-invite=([A-Za-z0-9_-]{20,80})$/);
-  if (fragment) { $('group-token').value=fragment[1]; history.replaceState(null,'',location.pathname+location.search); $('group-planning').open=true; }
+  let invitationStorage=null;
+  try {invitationStorage=window.sessionStorage;} catch (_) { /* The URL fragment remains until joining. */ }
+  const pendingInvite=window.twiggyGroupInvitation.capture(location,history,invitationStorage);
+  if (pendingInvite) { $('group-token').value=pendingInvite; $('group-planning').open=true; }
+  const discardInvite=node('button','Discard invitation','secondary');discardInvite.type='button';
+  discardInvite.onclick=()=>{window.twiggyGroupInvitation.clear(location,history,invitationStorage);$('group-token').value='';$('group-status').textContent='Invitation discarded.';};
+  $('group-token').parentElement.insertAdjacentElement('afterend',discardInvite);
   function groupReady() { return groupState && groupScope===currentCartScope; }
   async function showGroup(id) {
     const scope=currentCartScope; groupState=null; groupScope=null;
@@ -1988,7 +2029,7 @@ function providerLabel(provider) {
     }
     for (const member of state.members) {
       const box=node('div'); box.append(node('p',(member.mine?'Your selections':'Participant')+' · '+member.status.toLowerCase().replaceAll('_',' ')));
-      for (const item of member.items) box.append(node('p',`${item.dish_id} × ${item.quantity}${item.locked?' (locked)':''}`,'fine'));
+      for (const item of member.items) box.append(node('p',`${groupDishLabel(item.dish_id)} × ${item.quantity}${item.locked?' (locked)':''}`,'fine'));
       if (state.role==='HOST' && !member.mine) { const remove=node('button','Remove participant','secondary'); remove.type='button'; remove.onclick=async()=>{if(!groupReady())return; try{await post(`groups/${state.group_id}/members/${member.member_id}/remove`,{expected_revision:groupState.revision});await showGroup(state.group_id);}catch(_){$('group-status').textContent='Could not remove participant. Refresh the group.';}}; box.append(remove); }
       root.append(box);
     }
@@ -2016,7 +2057,30 @@ function providerLabel(provider) {
     }catch(_){$('group-status').textContent='Requirements could not be saved. Check values and refresh the group.';}};
     root.append(requirementForm);
     const mine=state.members.find(x=>x.mine); const form=node('form',undefined,'form-grid');
-    form.append(node('p','Edit your own selections, one per line: dish ID, quantity, locked (yes or no). Unlock a protected selection in a separate save before changing it.'));
+    if (mine?.items?.length) {
+      const controls=node('div'); controls.append(node('h3','Your group selections'));
+      for (const item of mine.items) {
+        const line=node('div'); line.append(node('span',`${groupDishLabel(item.dish_id)} × ${item.quantity}${item.locked?' (locked)':''} `));
+        for (const [action,label] of [['decrease','−'],['increase','+'],['remove','Remove'],['lock',item.locked?'Unlock':'Lock']]) {
+          const button=node('button',label,'secondary'); button.type='button';
+          button.setAttribute('aria-label',`${label} ${groupDishLabel(item.dish_id)}`);
+          button.disabled=item.locked && action!=='lock';
+          button.onclick=async()=>{if(!groupReady())return;
+            if(action==='lock' && item.locked && !window.confirm('Unlock this protected selection? It can then be changed in a separate step.'))return;
+            try {
+              const items=window.twiggyGroupSelection.change(mine.items,item.dish_id,action);
+              button.disabled=true;
+              await post(`groups/${state.group_id}/selections`,{expected_revision:groupState.revision,expected_selection_revision:groupState.selection_revision,items});
+              await showGroup(state.group_id);$('group-status').textContent='Group selections saved. Review the basket.';
+            } catch (_) {$('group-status').textContent='The selection change could not be confirmed. Refresh the group before retrying.';}
+            finally {button.disabled=false;}
+          }; line.append(button);
+        }
+        controls.append(line);
+      }
+      root.append(controls);
+    }
+    form.append(node('p','Advanced editor: one selection per line as dish ID, quantity, locked (yes or no). Unlock a protected selection in a separate save before changing it.'));
     const choices=node('textarea');choices.rows=3;choices.maxLength=4000;choices.setAttribute('aria-label','My group selections');
     choices.value=(mine?.items || []).map(item=>`${item.dish_id},${item.quantity},${item.locked?'yes':'no'}`).join('\n');
     form.append(choices,node('button','Save my selections','secondary'));
@@ -2029,7 +2093,7 @@ function providerLabel(provider) {
       await post(`groups/${state.group_id}/selections`,{expected_revision:groupState.revision,expected_selection_revision:groupState.selection_revision,items});
       await showGroup(state.group_id);$('group-status').textContent='Selections saved.';
     }catch(_){$('group-status').textContent='Selections could not be saved. Check the format, refresh and review requirements.';}};
-    root.append(form);
+    const advancedSelections=node('details');advancedSelections.append(node('summary','Advanced selection editor'),form);root.append(advancedSelections);
     const budgetForm=node('form',undefined,'form-grid');
     const budgetLabel=node('label','Budget in rupees (blank removes the selected limit) '),budgetInput=node('input');
     budgetInput.type='number';budgetInput.min='0';budgetInput.max='10000000';budgetInput.step='0.01';budgetLabel.append(budgetInput);
@@ -2055,12 +2119,14 @@ function providerLabel(provider) {
     root.append(listReviews,reviews);
     if (state.role==='HOST') {
       const allocation=node('form',undefined,'form-grid'), rows=[];
-      allocation.append(node('h3','Compare a group basket'),node('p','For every participant, enter one meal slot per line: quantity, followed by candidate dish IDs separated by commas. This bounded check supports up to 20 slots and 20 portions in total. Search can be incomplete. It does not change selections or authorize checkout.','fine'));
+      allocation.append(node('h3','Compare a group basket'),node('p','Check the selections each person has saved. The bounded check supports up to 20 slots and 20 portions. It does not change selections or authorize checkout.','fine'));
+      const candidateEditor=node('details');candidateEditor.append(node('summary','Customize candidate dishes (advanced)'),node('p','For each participant, enter one meal slot per line: quantity, followed by candidate dish IDs separated by commas. Search can be incomplete.','fine'));
       for(const [index,member] of state.members.entries()){
         const label=node('label',`${member.mine?'You':'Participant '+(index+1)} meal slots `), candidates=node('textarea');
         candidates.value=member.items.map(item=>`${item.quantity}, ${item.dish_id}`).join('\n')||'1, ';candidates.maxLength=1000;candidates.rows=2;label.append(candidates);
-        allocation.append(label);rows.push({member,candidates});
+        candidateEditor.append(label);rows.push({member,candidates});
       }
+      allocation.append(candidateEditor);
       const resultArea=node('div');resultArea.setAttribute('aria-live','polite');
       const planButton=node('button','Check allocation','secondary');planButton.value='allocation';const repairButton=node('button','Check repair','secondary');repairButton.value='repair';allocation.append(planButton,repairButton,resultArea);
       allocation.onsubmit=async event=>{event.preventDefault();if(!groupReady())return;try{
@@ -2083,7 +2149,7 @@ function providerLabel(provider) {
           const createReview=node('button','Request participant review','secondary');createReview.type='button';createReview.onclick=async()=>{try{const proposal=await post(`groups/${state.group_id}/proposals`,{expected_revision:result.group_revision,slots,assignment:result.assignments.map(item=>item.dish_id),expected_bindings:result.bindings});await showReview(proposal.proposal_id);}catch(_){$('group-status').textContent='Unable to create review. Refresh the group and check again.';}};resultArea.append(createReview);
           const verify=node('button','Check this basket again','secondary');verify.type='button';verify.onclick=async()=>{try{const checked=await post(`groups/${state.group_id}/allocation/verify`,{expected_revision:result.group_revision,slots,assignment:result.assignments.map(item=>item.dish_id),expected_bindings:result.bindings});$('group-status').textContent=checked.status==='VERIFIED'?'Basket rechecked; this does not authorize checkout.':'Basket needs a fresh review.';}catch(_){$('group-status').textContent='Could not recheck. Refresh the group.';}};resultArea.append(verify);
         }
-      }catch(_){resultArea.replaceChildren(node('p','Allocation could not be checked. Include every member and refresh the group.'));}};
+      }catch(_){resultArea.replaceChildren(node('p','Allocation could not be checked. Ask each participant to save at least one selection, check the candidate choices, and refresh the group.'));}};
       root.append(allocation);
       const checkout=node('button','Review simulated group checkout','secondary');checkout.type='button';
       checkout.onclick=async()=>{if(!groupReady())return;const checkoutScope=currentCartScope;checkout.disabled=true;try{
@@ -2153,7 +2219,7 @@ function providerLabel(provider) {
             if(scope!==currentCartScope)return;button.remove();remove.remove();root.append(node('p','Shared evidence removed from the active database. Orders are unchanged; backups may retain copies.','fine'));
           }catch(_){if(scope===currentCartScope)announce('Group evidence could not be removed.');}finally{remove.disabled=false;}};root.append(remove);}
     }catch(error){if(scope===currentCartScope)announce(error.message);}};
-  $('group-join').onclick=async()=>{try{const g=await post('groups/join',{token:$('group-token').value.trim()});$('group-token').value='';await showGroup(g.group_id);$('group-status').textContent='Joined group.';}catch(_){$('group-status').textContent='Invitation unavailable. Sign in or request another link.';}};
+  $('group-join').onclick=async()=>{let joined=false;try{const g=await post('groups/join',{token:$('group-token').value.trim()});joined=true;$('group-id').value=g.group_id;window.twiggyGroupInvitation.clear(location,history,invitationStorage);$('group-token').value='';await showGroup(g.group_id);$('group-status').textContent='Joined group.';}catch(_){$('group-status').textContent=joined?'Joined the group, but it could not be opened. Use the saved group reference to try again.':'Joining could not be confirmed. Sign in and ask the host for the group reference before retrying.';}};
   const multilingualFollowupLabel=node('label',' Interpret as a follow-up to my saved search draft ');
   const multilingualFollowup=node('input');multilingualFollowup.type='checkbox';multilingualFollowupLabel.prepend(multilingualFollowup);
   $('multilingual-form').append(multilingualFollowupLabel);

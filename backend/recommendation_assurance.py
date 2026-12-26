@@ -308,7 +308,9 @@ def verify(db_path, session, proposal, *, now=None):
             spice=row.get('spice_level');target=preferences['preferred_spice']
             spice_unknown=target is not None and type(spice) is not int
             spice_distance=abs(spice-target) if target is not None and type(spice) is int else 0
-            price=row.get('food_subtotal_paise');budget=preferences['preferred_budget_paise']
+            # The preference and learned historical median both represent a
+            # whole food subtotal, not just the newly suggested dish.
+            price=row.get('cart_total_if_added_paise');budget=preferences['preferred_budget_paise']
             budget_penalty=0 if budget is None or type(price) is int and price<=budget else 1
             context_penalty=0 if not active_context or isinstance(cuisine,str) and any(cuisine.casefold()==rule['cuisine'] for rule in active_context) else 1
             inferred_cuisine_penalty=0 if not inferred_cuisines or isinstance(cuisine,str) and cuisine.casefold() in inferred_cuisines else 1

@@ -566,3 +566,14 @@ See [the V14 work register](ENTERPRISE_V14_WORK_REGISTER.md) for the actual impl
 | J / L | Optional Ed25519 authentication covers existing reconstructable cart evidence and committed order event references, with bounded rotation and historical verification. | Order/proposal post-state reconstruction, independent storage and evidence completeness remain open; the unknown tail is not inferred. |
 | B3 / C / F / H | An actual three-account multi-restaurant disruption/repair/approval/checkout path is checked, and applied-proposal receipt change totals are independently recomputed. | Shared portion and cost splitting, partial child cancellation and general optimality remain open. |
 | K | Explicitly enabled local OpenTelemetry metrics and traces include bounded request, provider, MCP, cart-reconciliation and outbox measurements. | Full distributed correlation, remote collection and measured SLOs remain open. |
+
+## V15 organizer-focused integration
+
+The [V15 organizer acceptance matrix](ORGANIZER_V15_ACCEPTANCE.md) maps each requested organizer feature to its customer entry point, evidence and remaining acceptance. The participant-specific exact brief remains unverified; no restricted archive content is published. The A–M roadmap and provisional 226-cluster inventory remain unchanged.
+
+| Requirement | Implemented scope | Remaining gate |
+|---|---|---|
+| M2 / M3 | Official MCP discovery and bounded planning handle unknown catalog ratings without inventing them; input bounds reject invalid search arguments. | Organizer-specific authoritative tool schema, live product and external HTTPS MCP remain unverified. |
+| G2 | Consent-gated learning uses uncancelled delivered simulated orders, and budget affinity uses prospective whole-cart subtotal. Synthetic independent owner, reset and constraint cases check ranking. | Live model and browser recommendation-quality acceptance remain open. |
+| B3 | Tab-scoped invitation handoff survives login reload; users can add discovered dishes and edit their own selections through the existing revision-checked group API. | Real multi-session browser acceptance and shared-dish portion splitting remain open. |
+| B4 | Opt-in approximate device location is separated from weather consent; provider attribution is visible. A single synthetic-location Open-Meteo request returned a fresh observation. | Real-device, weather-driven ranking and applicable provider terms remain open. |

@@ -1,8 +1,9 @@
 """Consent-gated, bounded and ephemeral signals from the owner's order history.
 
-Only uncancelled orders placed after explicit opt-in and within 90 days are
-considered. No inferred profile or order content is persisted here. A reset or
-withdrawal advances the cutoff and prevents earlier orders reappearing.
+Only uncancelled, simulator-delivered orders placed after explicit opt-in and
+within 90 days are considered. No inferred profile or order content is
+persisted here. A reset or withdrawal advances the cutoff and prevents earlier
+orders reappearing.
 """
 from collections import Counter
 from contextlib import closing
@@ -41,10 +42,16 @@ def change(path,uid,revision,enabled,*,now=None):
 def infer_in_transaction(db,uid,*,now=None):
     now=time.time() if now is None else now
     config=settings(db,uid)
-    result={'settings':config,'source':'owner_uncancelled_orders','window_days':90,'order_count':0,'frequent_dishes':[],'frequent_cuisines':[],'preferred_spice':None,'median_food_subtotal_paise':None}
+    result={'settings':config,'source':'owner_completed_simulated_orders','window_days':90,'order_count':0,'frequent_dishes':[],'frequent_cuisines':[],'preferred_spice':None,'median_food_subtotal_paise':None}
     if not config['enabled']:return result
+    # The SQLite simulator derives its authoritative delivery state from the
+    # elapsed transition intervals. A just-placed or still-preparing order must
+    # not be mistaken for completed history, and cancelled orders are excluded
+    # even if enough time has subsequently elapsed.
+    from backend import commerce
+    delivered_before=now-(len(commerce.STATES)-1)*commerce.STEP_SECONDS
     rows=db.execute('''SELECT snapshot FROM orders WHERE user_id=? AND cancelled_at IS NULL AND placed_at>? AND placed_at<=?
-        ORDER BY placed_at DESC,id DESC LIMIT ?''',(uid,max(config['since'],now-WINDOW),now,MAX_ORDERS)).fetchall()
+        ORDER BY placed_at DESC,id DESC LIMIT ?''',(uid,max(config['since'],now-WINDOW),delivered_before,MAX_ORDERS)).fetchall()
     counts=Counter();cuisines=Counter();spices=Counter();totals=[]
     for (raw,) in rows:
         try: snapshot=json.loads(raw)
@@ -53,6 +60,7 @@ def infer_in_transaction(db,uid,*,now=None):
         items=snapshot.get('items');total=snapshot.get('total_paise')
         if not isinstance(items,list) or len(items)>100:continue
         ids={item['dish_id'] for item in items if isinstance(item,dict) and isinstance(item.get('dish_id'),str) and 1<=len(item['dish_id'])<=120}
+        if not ids:continue
         counts.update(ids)
         # Count each listed observation at most once per order. Historical
         # snapshots lacking a field remain unknown; never fill from today's catalog.
