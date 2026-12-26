@@ -1551,6 +1551,47 @@ function providerLabel(provider) {
     finally { button.disabled=false; }
   };
   $('entry').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const data=await post('session',{city:String(f.get('city')).trim(),diet:f.get('diet'),allergens:String(f.get('allergens')).split(',').map(x=>x.trim()).filter(Boolean),budget:Number(f.get('budget')),use_demo_location:f.has('use_demo_location')});$('onboarding').hidden=true;$('account').hidden=true;$('settings').hidden=true;$('chat-panel').hidden=false;document.body.classList.add('in-session');$('session-label').textContent='TEMPORARY SESSION';$('location-mode').hidden=!data.profile.use_demo_location;$('provider').textContent=providerLabel(data.provider);renderCart(data.cart);if(!checkCartMarker(data.cart_scope)) announce(data.profile.use_demo_location ? 'Temporary session started with a synthetic Pune delivery point.' : 'Temporary development session started.');void refreshPendingCartOperations();}catch(err){announce(err.message)}};
+  $('checkpoint-purge').onclick=async()=>{
+    try {
+      const result=await post('request-checkpoints/purge-expired');
+      announce(`Removed ${result.deleted} expired saved search(es).`+(result.has_more ? ' More remain; repeat to remove them.' : ''));
+      $('checkpoint-refresh').click();
+    } catch(error){announce(error.message);}
+  };
+  $('checkpoint-refresh').onclick=async()=>{
+    const root=$('checkpoint-list'),scope=currentCartScope;
+    if (!scope) { announce('Start a session first.');return; }
+    try {
+      const response=await fetch('/api/genie/request-checkpoints',{cache:'no-store'});
+      if (!response.ok) throw Error('Saved searches are unavailable.');
+      const data=await response.json();if(scope!==currentCartScope)return;
+      root.replaceChildren();
+      if (!data.checkpoints.length) root.append(node('p','No saved searches are available.','fine'));
+      for (const checkpoint of data.checkpoints) {
+        const row=node('div');
+        row.append(node('p',(checkpoint.stage==='AWAITING_CLARIFICATION' ? 'Needs a detail' : 'Ready for a fresh search')+
+          ' · '+new Date(checkpoint.created_at*1000).toLocaleString(),'fine'));
+        const resume=node('button','Search again','secondary'), remove=node('button','Delete saved search','secondary');
+        resume.type='button';remove.type='button';
+        resume.onclick=async()=>{resume.disabled=true;try {
+          const result=await post('request-checkpoints/'+encodeURIComponent(checkpoint.request_id)+'/resume',
+            {expected_checkpoint_revision:checkpoint.checkpoint_revision});
+          if(scope!==currentCartScope)return;
+          if(result.status==='OK') groundedRecommendations(result);
+          if(result.previous_provider_unresolved) root.append(node('p','An earlier assistant request remains unconfirmed. This fresh search did not repeat it.','fine'));
+          announce(result.status==='OK' ? (result.checkpoint_state_changed ?
+            'Your account, cart or menu changed. Current information was checked; review any choice again.' :
+            'Search refreshed using current information. Review any choice again.') : result.message);
+        } catch(error){announce(error.message);} finally{resume.disabled=false;}};
+        remove.onclick=async()=>{remove.disabled=true;try {
+          const result=await post('request-checkpoints/'+encodeURIComponent(checkpoint.request_id)+'/delete',
+            {expected_checkpoint_revision:checkpoint.checkpoint_revision});
+          if(scope===currentCartScope){announce(result.message);$('checkpoint-refresh').click();}
+        } catch(error){announce(error.message);remove.disabled=false;}};
+        row.append(resume,remove);root.append(row);
+      }
+    } catch(error){if(scope===currentCartScope)announce(error.message);}
+  };
   $('workflow-refresh').onclick=async()=>{
     const root=$('workflow-list'),scope=currentCartScope;
     if (!scope) { announce('Start a session first.');return; }

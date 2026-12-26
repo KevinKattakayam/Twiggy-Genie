@@ -114,6 +114,11 @@ class ResumeRequest(BaseModel):
     expected_revision: int = Field(strict=True,ge=1)
 
 
+class CheckpointRequest(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    expected_checkpoint_revision: int = Field(strict=True,ge=1)
+
+
 @router.get('/provider-workflows')
 async def inspect_provider_workflows(twiggy_session: str | None = Cookie(default=None)):
     """Owner-only evidence; this endpoint never retries an attempt."""
@@ -189,6 +194,12 @@ async def resume_commerce_request(request_id: str, body: ResumeRequest, request:
     async with s['lock']:
         ensure_active(s); require_resolved(s)
         try:
+            from backend import request_checkpoint
+            with closing(connect(DB,mode='ro')) as checkpoint_db:
+                saved=(checkpoint_db.execute('SELECT checkpoint_revision FROM request_checkpoints_v1 WHERE request_id=? AND owner_id=?',
+                                              (request_id,s['uid'])).fetchone() if request_checkpoint.available(checkpoint_db) else None)
+            if saved is not None:
+                request_checkpoint.authorize_resume(DB,s['uid'],request_id,saved[0])
             draft=request_store.read(DB,s['uid'],request_id)
             if draft['revision'] != body.expected_revision: raise commerce.Rejected('Request changed.')
             state=request_intelligence.RequestState.model_validate(draft['state'])
@@ -210,6 +221,57 @@ async def resume_commerce_request(request_id: str, body: ResumeRequest, request:
             raise HTTPException(409,'This request changed, expired or needs a new search.') from None
         except Exception:
             raise HTTPException(503,'Could not complete the fresh search. Try again.') from None
+
+
+@router.get('/request-checkpoints')
+async def list_request_checkpoints(twiggy_session: str | None = Cookie(default=None)):
+    from backend import request_checkpoint
+    s=session_for(twiggy_session);ensure_active(s)
+    try:return {'checkpoints':request_checkpoint.list_owner(DB,s['uid'])}
+    except Exception:raise HTTPException(503,'Saved searches are unavailable.') from None
+
+
+@router.post('/request-checkpoints/purge-expired')
+async def purge_expired_request_checkpoints(request: Request,
+                                    x_twiggy_request: str | None = Header(default=None),
+                                    twiggy_session: str | None = Cookie(default=None)):
+    from backend import request_checkpoint
+    guard(request,x_twiggy_request);s=session_for(twiggy_session);ensure_active(s)
+    try:return request_checkpoint.purge_expired(DB,s['uid'])
+    except Exception:raise HTTPException(503,'Expired searches could not be removed.') from None
+
+
+@router.post('/request-checkpoints/{request_id}/resume')
+async def resume_request_checkpoint(request_id: str, body: CheckpointRequest, request: Request,
+                                    x_twiggy_request: str | None = Header(default=None),
+                                    twiggy_session: str | None = Cookie(default=None)):
+    from backend import request_checkpoint
+    guard(request,x_twiggy_request);s=session_for(twiggy_session);ensure_active(s);require_resolved(s)
+    try:
+        checkpoint=request_checkpoint.authorize_resume(DB,s['uid'],request_id,body.expected_checkpoint_revision)
+    except commerce.Rejected:
+        raise HTTPException(409,'Saved search changed, expired or needs an earlier operation checked.') from None
+    except Exception:
+        raise HTTPException(503,'Saved search is unavailable.') from None
+    # This calls the existing owner-locked, current-policy discovery path. No
+    # provider request, old candidate reference or approval is replayed.
+    result=await resume_commerce_request(request_id,ResumeRequest(expected_revision=checkpoint['request_revision']),
+                                         request,x_twiggy_request,twiggy_session)
+    return {**result,'checkpoint_state_changed':checkpoint['state_changed'],
+            'previous_provider_unresolved':checkpoint['previous_provider_unresolved'],
+            'resumed_from_checkpoint':True,'prior_approval_restored':False}
+
+
+@router.post('/request-checkpoints/{request_id}/delete')
+async def delete_request_checkpoint(request_id: str, body: CheckpointRequest, request: Request,
+                                    x_twiggy_request: str | None = Header(default=None),
+                                    twiggy_session: str | None = Cookie(default=None)):
+    from backend import request_checkpoint
+    guard(request,x_twiggy_request);s=session_for(twiggy_session);ensure_active(s)
+    try:request_checkpoint.delete(DB,s['uid'],request_id,body.expected_checkpoint_revision)
+    except commerce.Rejected:raise HTTPException(409,'Saved search changed or is unavailable.') from None
+    except Exception:raise HTTPException(503,'Saved search is unavailable.') from None
+    return {'status':'OK','message':'Saved-search reference removed.'}
 
 
 class CityRecommendationRequest(BaseModel):

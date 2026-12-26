@@ -49,6 +49,8 @@ def create(db_path, uid, state, *, now=None):
         request_id = secrets.token_urlsafe(24)
         db.execute('INSERT INTO commerce_requests VALUES(?,?,?,?,?,?)',
                    (request_id, uid, 1, state.model_dump_json(), stamp + TTL_SECONDS, 'active'))
+        from backend import request_checkpoint
+        request_checkpoint.record(db,uid,request_id,1,state.model_dump(),stamp+TTL_SECONDS,stamp)
     return {'request_id':request_id, 'revision':1, 'expires_at':stamp + TTL_SECONDS}
 
 
@@ -85,6 +87,8 @@ def revise(db_path, uid, request_id, expected_revision, state, *, now=None):
             raise commerce.Rejected('Request changed; review it again.')
         db.execute('UPDATE commerce_requests SET revision=?,state=? WHERE request_id=? AND user_id=?',
                    (state.revision, state.model_dump_json(), request_id, uid))
+        from backend import request_checkpoint
+        request_checkpoint.record(db,uid,request_id,state.revision,state.model_dump(),current['expires_at'],stamp,previous_revision=expected_revision)
     return {'request_id':request_id, 'revision':state.revision, 'expires_at':current['expires_at'],
             'state':state.model_dump()}
 
@@ -97,6 +101,8 @@ def close(db_path, uid, request_id, expected_revision, *, now=None):
         if type(expected_revision) is not int or current['revision'] != expected_revision:
             raise commerce.Rejected('Request changed; review it again.')
         db.execute("UPDATE commerce_requests SET status='closed' WHERE request_id=? AND user_id=?", (request_id,uid))
+        from backend import request_checkpoint
+        if request_checkpoint.available(db):db.execute('DELETE FROM request_checkpoints_v1 WHERE request_id=? AND owner_id=?',(request_id,uid))
     return {'request_id':request_id, 'status':'closed'}
 
 
@@ -126,5 +132,7 @@ def edit_draft(db_path, uid, request_id, batch, *, now=None):
             raise commerce.Rejected(str(error)) from None
         db.execute('UPDATE commerce_requests SET revision=?,state=? WHERE request_id=? AND user_id=?',
                    (revised.revision,revised.model_dump_json(),request_id,uid))
+        from backend import request_checkpoint
+        request_checkpoint.record(db,uid,request_id,revised.revision,revised.model_dump(),current['expires_at'],stamp,previous_revision=batch.expected_revision)
     return {'request_id':request_id,'revision':revised.revision,'expires_at':current['expires_at'],
             'state':revised.model_dump(),'composition':composition}
