@@ -119,10 +119,28 @@ async def inspect_provider_workflows(twiggy_session: str | None = Cookie(default
     """Owner-only evidence; this endpoint never retries an attempt."""
     from backend import durable_provider_attempts
     s=session_for(twiggy_session)
-    async with s['lock']:
-        ensure_active(s)
-        try:return {'workflows':durable_provider_attempts.list_owner(DB,s['uid'])}
-        except Exception:raise HTTPException(503,'Provider workflow evidence is unavailable.') from None
+    ensure_active(s)
+    try:return {'workflows':durable_provider_attempts.list_owner(DB,s['uid'])}
+    except Exception:raise HTTPException(503,'Provider workflow evidence is unavailable.') from None
+
+
+@router.post('/provider-workflows/{workflow_id}/cancel')
+async def cancel_provider_workflow(workflow_id: str, request: Request,
+                                   x_twiggy_request: str | None = Header(default=None),
+                                   twiggy_session: str | None = Cookie(default=None)):
+    """Stop subsequent admissions; already dispatched work can still complete."""
+    from backend import durable_provider_attempts
+    guard(request,x_twiggy_request)
+    s=session_for(twiggy_session);ensure_active(s)
+    if not re.fullmatch(r'[A-Za-z0-9_-]{16,100}',workflow_id):
+        raise HTTPException(404,'Workflow unavailable.')
+    try:
+        status=durable_provider_attempts.cancel(DB,workflow_id,s['uid'])
+    except durable_provider_attempts.AdmissionError:
+        raise HTTPException(404,'Workflow unavailable.') from None
+    except Exception:
+        raise HTTPException(503,'Workflow cancellation is unavailable.') from None
+    return {'status':status,'message':'Already dispatched work may still complete. Check your cart and orders.'}
 
 
 @router.get('/requests/{request_id}')

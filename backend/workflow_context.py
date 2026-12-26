@@ -41,6 +41,8 @@ class Workflow:
     journal_attempt: str | None=None
     estimated_input: int=0
     attempt_limit: int=5
+    tool_limit: int=32
+    journal_tool: str | None=None
 
     @classmethod
     def start(cls,owner_id,*,seconds=None,attempts=None,per_attempt_seconds=None,mcp_calls=None,observed_token_limit=None,estimated_token_limit=None,estimate_bytes_per_token=None,reserved_output_tokens=None,clock=time.monotonic,recovery_binding=None):
@@ -77,7 +79,7 @@ class Workflow:
         now=clock();budget=provider_orchestration.Budget.start(seconds=seconds,attempts=attempts,
                                                                per_attempt_seconds=per_attempt_seconds,clock=clock)
         return cls(secrets.token_urlsafe(18),owner_id,now,budget,mcp_calls,recovery_binding=recovery_binding,observed_token_limit=observed_token_limit,attempt_limit=attempts,
-                   estimated_token_limit=estimated_token_limit,estimate_bytes_per_token=estimate_bytes_per_token,reserved_output_tokens=reserved_output_tokens)
+                   estimated_token_limit=estimated_token_limit,estimate_bytes_per_token=estimate_bytes_per_token,reserved_output_tokens=reserved_output_tokens,tool_limit=mcp_calls)
 
     def provider_output_limit(self, provider_max):
         if type(provider_max) is not int or provider_max<1:raise ValueError('Invalid provider output limit')
@@ -136,6 +138,13 @@ class Workflow:
             raise provider_orchestration.Exhausted('Workflow tool admission exhausted')
         if self.mutation_state=='UNKNOWN_MUTATION_OUTCOME' and name not in READ_ONLY:
             raise provider_orchestration.Exhausted('Mutation outcome requires reconciliation')
+        if self.journal_started:
+            from backend import durable_provider_attempts as journal
+            try:
+                self.journal_tool=journal.admit_tool(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,
+                                                      self.recovery_binding,name,self.tool_limit)
+            except Exception as error:
+                raise provider_orchestration.Exhausted('Durable tool admission unavailable or cancelled') from error
         self.remaining_mcp_calls-=1
         if name not in READ_ONLY:self.mutation_state='UNKNOWN_MUTATION_OUTCOME'
         return max(0.001,self.provider_budget.deadline-self.provider_budget.clock())
@@ -144,6 +153,14 @@ class Workflow:
         # An OK tool response is an observed result, not a reusable durable
         # idempotency key. A non-OK response does not prove noncommitment.
         status=result.get('status') if isinstance(result,dict) else None
+        if self.journal_tool is not None:
+            from backend import durable_provider_attempts as journal
+            try:
+                journal.observe_tool(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,
+                                     self.recovery_binding,self.journal_tool,status)
+            except Exception as error:
+                raise provider_orchestration.Exhausted('Tool outcome could not be durably recorded; check current state') from error
+            self.journal_tool=None
         self.completed_tools.append((name,status))
         if name not in READ_ONLY and status=='OK':self.mutation_state='CONFIRMED_COMMITTED'
         elif name in READ_ONLY and self.mutation_state=='PRE_MUTATION':self.mutation_state='READ_ONLY'

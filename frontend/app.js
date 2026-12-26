@@ -1551,6 +1551,31 @@ function providerLabel(provider) {
     finally { button.disabled=false; }
   };
   $('entry').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const data=await post('session',{city:String(f.get('city')).trim(),diet:f.get('diet'),allergens:String(f.get('allergens')).split(',').map(x=>x.trim()).filter(Boolean),budget:Number(f.get('budget')),use_demo_location:f.has('use_demo_location')});$('onboarding').hidden=true;$('account').hidden=true;$('settings').hidden=true;$('chat-panel').hidden=false;document.body.classList.add('in-session');$('session-label').textContent='TEMPORARY SESSION';$('location-mode').hidden=!data.profile.use_demo_location;$('provider').textContent=providerLabel(data.provider);renderCart(data.cart);if(!checkCartMarker(data.cart_scope)) announce(data.profile.use_demo_location ? 'Temporary session started with a synthetic Pune delivery point.' : 'Temporary development session started.');void refreshPendingCartOperations();}catch(err){announce(err.message)}};
+  $('workflow-refresh').onclick=async()=>{
+    const root=$('workflow-list'),scope=currentCartScope;
+    if (!scope) { announce('Start a session first.');return; }
+    try {
+      const response=await fetch('/api/genie/provider-workflows',{cache:'no-store'});
+      if (!response.ok) throw Error('Recent requests are unavailable.');
+      const data=await response.json();if(scope!==currentCartScope)return;
+      root.replaceChildren();
+      if (!data.workflows.length) root.append(node('p','No recorded assistant requests.','fine'));
+      for(const workflow of data.workflows) {
+        const row=node('div');
+        const label=workflow.cancellation_requested ? 'Stop requested' : workflow.state==='ACTIVE' ? 'Started; status may need checking' : workflow.state==='FINISHED' ? 'Finished' : 'Interrupted; outcome may need checking';
+        row.append(node('p',label+' · '+new Date(workflow.created*1000).toLocaleString(),'fine'));
+        if(workflow.state==='ACTIVE'&&!workflow.cancellation_requested){
+          const stop=node('button','Stop later steps','secondary');stop.type='button';
+          stop.onclick=async()=>{stop.disabled=true;try {
+            const result=await post('provider-workflows/'+encodeURIComponent(workflow.workflow_id)+'/cancel');
+            announce(result.message);$('workflow-refresh').click();
+          } catch(error){announce(error.message);stop.disabled=false;}};
+          row.append(stop);
+        }
+        root.append(row);
+      }
+    } catch(error){if(scope===currentCartScope)announce(error.message);}
+  };
   document.querySelectorAll('.quick-prompts [data-prompt]').forEach(button => {
     button.addEventListener('click', () => { $('message').value = button.dataset.prompt; $('message').focus(); });
   });

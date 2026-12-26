@@ -27,6 +27,16 @@ def _reserve_and_wait(path, output):
     time.sleep(30)
 
 
+def _cancel_or_admit(path, barrier, output, cancel):
+    barrier.wait()
+    try:
+        value=(journal.cancel(path,'workflow',1) if cancel else
+               journal.admit_tool(path,'workflow',1,'session',None,'add_to_cart',1))
+        output.put('cancelled' if cancel else 'admitted')
+    except journal.AdmissionError:
+        output.put('rejected')
+
+
 class DurableProviderAttemptTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
@@ -93,8 +103,78 @@ class DurableProviderAttemptTest(unittest.TestCase):
         with self.assertRaises(journal.AdmissionError):journal.reserve(self.path,'workflow',1,'session',None,'groq','model',6,5)
         journal.reserve(self.path,'workflow',1,'session',None,'groq','model',5,5)
 
+    def test_cancellation_is_owner_scoped_idempotent_and_blocks_admission(self):
+        with self.assertRaises(journal.AdmissionError):journal.cancel(self.path,'workflow',2)
+        self.assertEqual(journal.cancel(self.path,'workflow',1),'CANCELLATION_REQUESTED')
+        self.assertEqual(journal.cancel(self.path,'workflow',1),'CANCELLATION_REQUESTED')
+        with self.assertRaises(journal.AdmissionError):
+            journal.reserve(self.path,'workflow',1,'session',None,'groq','model',1,1)
+        with self.assertRaises(journal.AdmissionError):
+            journal.admit_tool(self.path,'workflow',1,'session',None,'add_to_cart',4)
+        self.assertTrue(journal.list_owner(self.path,1)[0]['cancellation_requested'])
+        self.assertEqual(journal.list_owner(self.path,2),[])
+
+    def test_cancellation_after_admission_does_not_assert_noncommit(self):
+        invocation=journal.admit_tool(self.path,'workflow',1,'session',None,'add_to_cart',4)
+        journal.cancel(self.path,'workflow',1)
+        journal.finish(self.path,'workflow',1,'session',None)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT state FROM provider_workflows_v1').fetchone()[0],'INTERRUPTED')
+            self.assertEqual(db.execute('SELECT state,result_status FROM provider_tool_admissions_v1 WHERE invocation_id=?',(invocation,)).fetchone(),('ADMITTED',None))
+
+    def test_tool_admission_is_owner_bound_budgeted_and_recorded_without_arguments(self):
+        with self.assertRaises(journal.AdmissionError):journal.admit_tool(self.path,'workflow',2,'session',None,'view_cart',1)
+        invocation=journal.admit_tool(self.path,'workflow',1,'session',None,'view_cart',1)
+        journal.observe_tool(self.path,'workflow',1,'session',None,invocation,'OK')
+        with self.assertRaises(journal.AdmissionError):journal.observe_tool(self.path,'workflow',1,'session',None,invocation,'OK')
+        with self.assertRaises(journal.AdmissionError):journal.admit_tool(self.path,'workflow',1,'session',None,'view_cart',1)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT tool,state,result_status FROM provider_tool_admissions_v1').fetchone(),('view_cart','OBSERVED','OK'))
+
+    def test_competing_processes_serialize_cancellation_and_tool_admission(self):
+        ctx=multiprocessing.get_context('spawn');barrier=ctx.Barrier(2);output=ctx.Queue()
+        workers=[ctx.Process(target=_cancel_or_admit,args=(self.path,barrier,output,value)) for value in (True,False)]
+        for process in workers:process.start()
+        try:
+            for process in workers:process.join(15)
+            self.assertTrue(all(process.exitcode==0 for process in workers))
+            outcomes=[output.get(timeout=3),output.get(timeout=3)]
+            self.assertIn('cancelled',outcomes)
+            with sqlite3.connect(self.path) as db:
+                controls=db.execute('SELECT count(*) FROM provider_workflow_controls_v1').fetchone()[0]
+                admitted=db.execute('SELECT count(*) FROM provider_tool_admissions_v1').fetchone()[0]
+            self.assertEqual(controls,1)
+            self.assertEqual(admitted,1 if 'admitted' in outcomes else 0)
+            with self.assertRaises(journal.AdmissionError):journal.admit_tool(self.path,'workflow',1,'session',None,'view_cart',2)
+        finally:
+            for process in workers:
+                if process.is_alive():process.terminate();process.join(3)
+
 
 class IntegratedProviderAttemptTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_endpoint_does_not_wait_on_active_chat_lock(self):
+        from backend import genie
+        from fastapi import HTTPException
+        from starlette.requests import Request
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            path=str(Path(tmp)/'db');sqlite3.connect(path).close()
+            workflow='workflow_1234567890'
+            journal.create(path,workflow,1,'session',None,time.time()+60,2,100)
+            lock=asyncio.Lock();await lock.acquire()
+            owner={'uid':1,'lock':lock};other={'uid':2,'lock':asyncio.Lock()}
+            request=Request({'type':'http','method':'POST','scheme':'http','path':'/',
+                             'query_string':b'','headers':[]})
+            try:
+                with patch.object(genie,'DB',path),patch.object(genie,'guard'),patch.object(genie,'ensure_active'), \
+                     patch.object(genie,'session_for',side_effect=[other,owner]):
+                    with self.assertRaises(HTTPException) as denied:
+                        await genie.cancel_provider_workflow(workflow,request,'1','other')
+                    self.assertEqual(denied.exception.status_code,404)
+                    result=await asyncio.wait_for(genie.cancel_provider_workflow(workflow,request,'1','owner'),timeout=1)
+                    self.assertEqual(result['status'],'CANCELLATION_REQUESTED')
+            finally:lock.release()
+
     async def test_provider_dispatch_is_journaled_before_and_after_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=str(Path(tmp)/'db');sqlite3.connect(path).close()
@@ -160,6 +240,15 @@ class ConnectedProviderProcessTest(unittest.TestCase):
                             if request.done():self.fail('Chat finished before provider dispatch')
                             time.sleep(.05)
                         else:self.fail('Synthetic provider was not called')
+                        # An independently connected browser session can request
+                        # cancellation while the chat holds its session lock.
+                        with httpx.Client(base_url=base,headers={'X-Twiggy-Request':'1'},
+                                          cookies=client.cookies,timeout=5) as control:
+                            workflows=control.get('/api/genie/provider-workflows').json()['workflows']
+                            self.assertEqual(len(workflows),1)
+                            stopped=control.post('/api/genie/provider-workflows/'+workflows[0]['workflow_id']+'/cancel')
+                            self.assertEqual(stopped.status_code,200)
+                            self.assertEqual(stopped.json()['status'],'CANCELLATION_REQUESTED')
                         server.kill();server.wait(timeout=5)
                         server.stderr.close()
                         try:request.result(timeout=5)
@@ -186,6 +275,7 @@ class ConnectedProviderProcessTest(unittest.TestCase):
                     items=client.get('/api/genie/provider-workflows').json()['workflows']
                     self.assertEqual(len(items),1)
                     self.assertEqual(items[0]['latest_attempt'],'DISPATCH_POSSIBLE')
+                    self.assertTrue(items[0]['cancellation_requested'])
                     self.assertFalse(items[0]['continuation_available'])
                 other={'username':'attempt_other','password':'synthetic-password-only'}
                 with httpx.Client(base_url=base,headers={'X-Twiggy-Request':'1'},timeout=10) as client:

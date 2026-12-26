@@ -37,6 +37,13 @@ def _schema(db):
         reported_input INTEGER, reported_output INTEGER, created REAL NOT NULL)''')
     db.execute('CREATE INDEX IF NOT EXISTS provider_workflows_owner_v1 ON provider_workflows_v1(owner_id,created DESC)')
     db.execute('CREATE INDEX IF NOT EXISTS provider_attempts_workflow_v1 ON provider_attempts_v1(workflow_id,created DESC)')
+    db.execute('''CREATE TABLE IF NOT EXISTS provider_workflow_controls_v1 (
+        workflow_id TEXT PRIMARY KEY REFERENCES provider_workflows_v1(workflow_id),
+        cancelled_at REAL NOT NULL)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS provider_tool_admissions_v1 (
+        invocation_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL REFERENCES provider_workflows_v1(workflow_id),
+        tool TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('ADMITTED','OBSERVED')),
+        result_status TEXT, created REAL NOT NULL)''')
 
 
 def create(path, workflow_id, owner_id, session_id, recovery_binding, deadline, attempts, token_limit):
@@ -69,6 +76,8 @@ def reserve(path, workflow_id, owner_id, session_id, recovery_binding, provider,
             digest=hashlib.sha256(session_id.encode()).hexdigest()
             row=db.execute('SELECT state,deadline,attempt_limit,token_limit FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=? AND session_digest=?',(workflow_id,owner_id,digest)).fetchone()
             if row is None or row[0]!='ACTIVE' or time.time()>=row[1]:raise AdmissionError('Workflow unavailable or expired')
+            if db.execute('SELECT 1 FROM provider_workflow_controls_v1 WHERE workflow_id=?',(workflow_id,)).fetchone():
+                raise AdmissionError('Workflow cancellation requested')
             attempts=db.execute('SELECT state,estimated_input,reserved_output,reported_input,reported_output FROM provider_attempts_v1 WHERE workflow_id=?',(workflow_id,)).fetchall()
             if len(attempts)>=row[2]:raise AdmissionError('Provider attempt budget exhausted')
             if row[3] is not None:
@@ -80,6 +89,67 @@ def reserve(path, workflow_id, owner_id, session_id, recovery_binding, provider,
                        (attempt_id,workflow_id,provider,model,'DISPATCH_POSSIBLE',estimated_input,reserved_output,None,None,time.time()))
             db.execute('UPDATE provider_workflows_v1 SET revision=revision+1 WHERE workflow_id=?',(workflow_id,))
             db.commit();return attempt_id
+        except BaseException:
+            db.rollback();raise
+
+
+def cancel(path, workflow_id, owner_id):
+    """Block future admissions, without claiming to stop already admitted work."""
+    with closing(_connect(path)) as db:
+        _schema(db)
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            row=db.execute('SELECT state FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=?',
+                           (workflow_id,owner_id)).fetchone()
+            if row is None:raise AdmissionError('Workflow unavailable')
+            if row[0]!='ACTIVE':return 'ALREADY_ENDED'
+            inserted=db.execute('INSERT OR IGNORE INTO provider_workflow_controls_v1 VALUES(?,?)',
+                                (workflow_id,time.time())).rowcount
+            if inserted:db.execute('UPDATE provider_workflows_v1 SET revision=revision+1 WHERE workflow_id=?',(workflow_id,))
+            db.commit()
+            return 'CANCELLATION_REQUESTED'
+        except BaseException:
+            db.rollback();raise
+
+
+def admit_tool(path, workflow_id, owner_id, session_id, recovery_binding, name, limit):
+    """Serialize cancellation and tool admission; admission is not a commit."""
+    if name not in ('view_cart','search_restaurants','get_menu','add_to_cart','preview_order','place_order','track_order','cancel_order'):
+        raise AdmissionError('Unsupported tool')
+    with closing(_connect(path)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
+            row=db.execute('SELECT state,deadline FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=? AND session_digest=?',
+                           (workflow_id,owner_id,hashlib.sha256(session_id.encode()).hexdigest())).fetchone()
+            if not row or row[0]!='ACTIVE' or time.time()>=row[1]:raise AdmissionError('Workflow unavailable or expired')
+            if db.execute('SELECT 1 FROM provider_workflow_controls_v1 WHERE workflow_id=?',(workflow_id,)).fetchone():
+                raise AdmissionError('Workflow cancellation requested')
+            if db.execute('SELECT count(*) FROM provider_tool_admissions_v1 WHERE workflow_id=?',(workflow_id,)).fetchone()[0]>=limit:
+                raise AdmissionError('Workflow tool budget exhausted')
+            invocation=secrets.token_urlsafe(18)
+            db.execute('INSERT INTO provider_tool_admissions_v1 VALUES(?,?,?,?,?,?)',
+                       (invocation,workflow_id,name,'ADMITTED',None,time.time()))
+            db.execute('UPDATE provider_workflows_v1 SET revision=revision+1 WHERE workflow_id=?',(workflow_id,))
+            db.commit();return invocation
+        except BaseException:
+            db.rollback();raise
+
+
+def observe_tool(path,workflow_id,owner_id,session_id,recovery_binding,invocation,status):
+    """Record a bounded observed response, not proof of a committed effect."""
+    value=status if status in ('OK','REJECTED','NOT_FOUND','UNKNOWN') else 'OTHER'
+    with closing(_connect(path)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
+            changed=db.execute('''UPDATE provider_tool_admissions_v1 SET state='OBSERVED',result_status=?
+                WHERE invocation_id=? AND workflow_id=? AND state='ADMITTED' AND EXISTS
+                (SELECT 1 FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=? AND session_digest=?)''',
+                (value,invocation,workflow_id,workflow_id,owner_id,hashlib.sha256(session_id.encode()).hexdigest())).rowcount
+            if changed!=1:raise AdmissionError('Stale tool admission')
+            db.execute('UPDATE provider_workflows_v1 SET revision=revision+1 WHERE workflow_id=?',(workflow_id,))
+            db.commit()
         except BaseException:
             db.rollback();raise
 
@@ -112,6 +182,7 @@ def finish(path,workflow_id,owner_id,session_id,recovery_binding):
         try:
             if getattr(db,'recovery_binding',None)!=recovery_binding:raise AdmissionError('Recovery generation changed')
             unresolved=db.execute("SELECT 1 FROM provider_attempts_v1 WHERE workflow_id=? AND state!='REPORTED' LIMIT 1",(workflow_id,)).fetchone()
+            unresolved = unresolved or db.execute("SELECT 1 FROM provider_tool_admissions_v1 WHERE workflow_id=? AND state='ADMITTED' LIMIT 1",(workflow_id,)).fetchone()
             db.execute("UPDATE provider_workflows_v1 SET state=?,revision=revision+1 WHERE workflow_id=? AND owner_id=? AND session_digest=? AND state='ACTIVE'",
                        ('INTERRUPTED' if unresolved else 'FINISHED',workflow_id,owner_id,hashlib.sha256(session_id.encode()).hexdigest()))
             db.commit()
@@ -123,9 +194,12 @@ def list_owner(path,owner_id):
     """Inspection only; neither a continuation nor proof of a business outcome."""
     with closing(recovery_admission.connect(path,mode='ro')) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_workflows_v1'").fetchone() is None:return []
+        controls=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_workflow_controls_v1'").fetchone()
+        cancellation = "EXISTS(SELECT 1 FROM provider_workflow_controls_v1 c WHERE c.workflow_id=w.workflow_id)" if controls else '0'
         rows=db.execute('''SELECT w.workflow_id,w.state,w.revision,w.created,
           (SELECT count(*) FROM provider_attempts_v1 a WHERE a.workflow_id=w.workflow_id),
-          (SELECT a.state FROM provider_attempts_v1 a WHERE a.workflow_id=w.workflow_id ORDER BY a.created DESC,a.attempt_id DESC LIMIT 1)
+          (SELECT a.state FROM provider_attempts_v1 a WHERE a.workflow_id=w.workflow_id ORDER BY a.created DESC,a.attempt_id DESC LIMIT 1), '''+cancellation+'''
           FROM provider_workflows_v1 w WHERE w.owner_id=? ORDER BY w.created DESC LIMIT 20''',(owner_id,)).fetchall()
         return [{'workflow_id':row[0],'state':row[1],'revision':row[2],'created':row[3],
-                 'attempt_count':row[4],'latest_attempt':row[5],'continuation_available':False} for row in rows]
+                 'attempt_count':row[4],'latest_attempt':row[5],'cancellation_requested':bool(row[6]),
+                 'continuation_available':False} for row in rows]
