@@ -521,3 +521,14 @@ These entries supersede the narrower V6 limitations above; they describe local s
 | C / B3 | Migrations `032` and the group evidence module atomically capture private facts with applied group proposals and simulated orders. Authenticated members receive only aggregate verification summaries, checked against captured facts and linked local operation evidence. | No current-state freshness or authenticity is claimed. Evidence is unsigned, contains private policy facts in the database, and does not cover all planning, repair, cancellation or multi-restaurant decisions. Retention/deletion remains open. |
 | J / M4 | Migration `033` saves bounded, server-observed references to independently checked recommendation choices. A fresh authorized session can recheck a saved review after restart, with no restored context, selection or checkout authority. | This is read-only continuation for one review state, not arbitrary conversation replay or live multilingual acceptance. |
 | J provider usage | Authenticated owners can inspect recorded estimates, reservations, reported usage and unresolved usage without releasing the reservation. | Unknown provider usage cannot be authoritatively reconciled without a trustworthy attempt-to-provider-request binding and an audited evidence source. The estimate is not a billing cap. |
+
+## V11 bounded integration work
+
+See [the V11 work register](ENTERPRISE_V11_WORK_REGISTER.md) for the exact evidence, migrations and outstanding acceptance. The existing provisional requirement inventory is unchanged.
+
+| Requirement | Implemented scope | Remaining gate |
+|---|---|---|
+| J / L | Opt-in minimal order lifecycle evidence references are exported by the actual fenced local outbox; migration 034 prevents acknowledgment without a recorded export once enabled. A synthetic worker is killed after export and recovered. | Independent storage, complete evidence, generalized reconstruction, primary-loss acceptance and production recovery remain open. Separate writes have an unavoidable evidence-loss window. |
+| C / I / B3 | Migration 035 and the authenticated receipt route support participant-requested logical deletion of shared group receipts, with an explicit customer warning. | Physical deletion from WAL, free pages and backups is not established. Alternative, conflict and cancellation receipts and broader collaborative acceptance remain open. |
+| A / B / E / B2 | The actual metered Genie multilingual review can propose follow-up changes to an existing request draft, with explicit review, revision CAS and account/cart fingerprint revalidation. | Mocked-provider tests do not establish live multilingual accuracy, unrestricted multi-turn conversation, browser acceptance or checkout authority. |
+| D | A transaction call graph and fail-closed backend-selection tests document the PostgreSQL integration dependency. | Application storage remains SQLite; no actual PostgreSQL application journey was completed. |

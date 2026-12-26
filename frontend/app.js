@@ -2121,17 +2121,58 @@ function providerLabel(provider) {
           if(!result.ok)throw Error('Group evidence is unavailable.');const evidence=await result.json();if(scope!==currentCartScope)return;
           const message=evidence.status==='VERIFIED_AGAINST_CAPTURED_EVIDENCE'?`Captured facts checked for ${evidence.participant_count} participants; food subtotal ${money(evidence.subtotal_paise)}.`:'The captured evidence or operation could not be verified.';
           root.append(node('p',message+' Current state and authenticity have not been established.','fine'));
-        }catch(error){announce(error.message);}finally{button.disabled=false;}};root.append(button);}
+        }catch(error){announce(error.message);}finally{button.disabled=false;}};root.append(button);
+        const remove=node('button','Remove shared evidence','secondary');remove.type='button';remove.onclick=async()=>{
+          if(!window.confirm('Remove this evidence for every participant? This does not change the order. Backup copies may retain the evidence until their retention period expires.'))return;
+          remove.disabled=true;try{await post(`groups/${encodeURIComponent(groupId)}/receipts/${encodeURIComponent(receipt.receipt_id)}/delete`,{});
+            if(scope!==currentCartScope)return;button.remove();remove.remove();root.append(node('p','Shared evidence removed from the active database. Orders are unchanged; backups may retain copies.','fine'));
+          }catch(_){if(scope===currentCartScope)announce('Group evidence could not be removed.');}finally{remove.disabled=false;}};root.append(remove);}
     }catch(error){if(scope===currentCartScope)announce(error.message);}};
   $('group-join').onclick=async()=>{try{const g=await post('groups/join',{token:$('group-token').value.trim()});$('group-token').value='';await showGroup(g.group_id);$('group-status').textContent='Joined group.';}catch(_){$('group-status').textContent='Invitation unavailable. Sign in or request another link.';}};
+  const multilingualFollowupLabel=node('label',' Interpret as a follow-up to my saved search draft ');
+  const multilingualFollowup=node('input');multilingualFollowup.type='checkbox';multilingualFollowupLabel.prepend(multilingualFollowup);
+  $('multilingual-form').append(multilingualFollowupLabel);
   $('multilingual-form').addEventListener('submit', async event=>{
     event.preventDefault();const scope=currentCartScope,root=$('multilingual-results'),status=$('multilingual-status');
     if(!scope){status.textContent='Start a session first.';return;}
     root.replaceChildren();status.textContent='Interpreting your request for review…';
     const button=event.currentTarget.querySelector('button');button.disabled=true;
     try {
-      const draft=await post('multilingual/interpret',{message:$('multilingual-message').value});
+      const payload={message:$('multilingual-message').value};
+      if(multilingualFollowup.checked){
+        try{payload.request_id=localStorage.getItem(requestMarker());}catch(_){}
+        if(!payload.request_id)throw Error('Save a search draft before requesting a follow-up.');
+      }
+      const draft=await post('multilingual/interpret',payload);
       if(scope!==currentCartScope)return;
+      if(draft.base_revision){
+        root.append(node('p','Review proposed changes. Saved requirements not selected here remain unchanged. This does not authorize an order.','fine'));
+        const form=node('form',undefined,'form-grid'),choices=[];
+        for(const [index,item] of draft.review_items.entries()){
+          const label=node('label'),selected=node('input');selected.type='checkbox';
+          const before=item.previous_value===null?'not specified':JSON.stringify(item.previous_value);
+          const after=item.action==='remove'?'remove':JSON.stringify(item.requirement.value);
+          label.append(selected,document.createTextNode(` ${item.requirement.field}: ${before} → ${after} · Your words: ${item.evidence}`));
+          form.append(label);choices.push({index,selected});
+        }
+        const unresolved=(draft.state.unresolved||[]).filter(x=>!['interpretation_review','correction'].includes(x));
+        if(unresolved.length)form.append(node('p','Further clarification may be needed: '+unresolved.join(', ')+'.','fine'));
+        if((draft.provider_clarifications||[]).length){
+          form.append(node('p','Please clarify: '+draft.provider_clarifications.join(', ')+'. Then interpret your follow-up again.','fine'));
+          root.append(form);status.textContent='Clarification is needed before applying these changes.';return;
+        }
+        if(!choices.length){status.textContent='No changes proposed. Please clarify your request.';return;}
+        form.append(node('button','Apply selected draft changes','secondary'));
+        form.onsubmit=async e=>{e.preventDefault();if(scope!==currentCartScope){status.textContent='Your session changed. Interpret again.';return;}
+          const approved_indices=choices.filter(x=>x.selected.checked).map(x=>x.index);
+          if(!approved_indices.length){status.textContent='Select a change to apply.';return;}
+          try{const result=await post('multilingual/followup-review',{review_id:draft.review_id,approved_indices});
+            if(scope!==currentCartScope)return;root.replaceChildren();status.textContent='Draft updated. Review a fresh search before choosing food.';
+            await restoreRequestDraft(true,result.request_id);
+          }catch(error){status.textContent=error.message||'Could not apply the review.';}
+        };
+        root.append(form);status.textContent='Select only the changes you approve.';return;
+      }
       root.append(node('p','This is an AI interpretation, not an order. Check the original wording and edit or omit every incorrect detail.','fine'));
       const unresolved=(draft.state.unresolved||[]).filter(x=>x!=='interpretation_review');
       if(unresolved.length)root.append(node('p','Additional clarification remains: '+unresolved.join(', ')+'. This draft may need a new search.','fine'));

@@ -133,6 +133,7 @@ class ResumeRequest(BaseModel):
 class MultilingualInterpretation(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
     message: str = Field(min_length=1,max_length=4000)
+    request_id: str | None = Field(default=None,min_length=16,max_length=100)
 
 
 class ReviewedSearchRequirement(BaseModel):
@@ -150,12 +151,18 @@ class MultilingualReview(BaseModel):
     restaurant_query: str = Field(default='',max_length=120)
 
 
+class MultilingualFollowupReview(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    review_id: str = Field(min_length=16,max_length=100)
+    approved_indices: list[int] = Field(min_length=1,max_length=12)
+
+
 @router.post('/multilingual/interpret')
 async def multilingual_interpret(body: MultilingualInterpretation,request: Request,
                                  x_twiggy_request: str | None=Header(default=None),
                                  twiggy_session: str | None=Cookie(default=None)):
     """Explicit, review-only provider interpretation; never dispatch commerce."""
-    from backend import multilingual_draft,provider_orchestration as orchestration,workflow_context
+    from backend import multilingual_draft,multilingual_continuation_v11,provider_orchestration as orchestration,workflow_context
     guard(request,x_twiggy_request);s=session_for(twiggy_session)
     async with s['lock']:
         ensure_active(s);require_resolved(s)
@@ -165,6 +172,9 @@ async def multilingual_interpret(body: MultilingualInterpretation,request: Reque
             raise HTTPException(503,'Multilingual interpretation requires a configured Groq provider.')
         try:
             fingerprint=proposals.clarification_fingerprint(DB,s['uid'])
+            prior=None
+            if body.request_id:
+                prior=request_store.read(DB,s['uid'],body.request_id)
             binding=None
             if os.environ.get('TWIGGY_RECOVERY_REFERENCE'):
                 with closing(connect(DB)) as db:binding=getattr(db,'recovery_binding',None)
@@ -182,16 +192,48 @@ async def multilingual_interpret(body: MultilingualInterpretation,request: Reque
                         execution.record_usage(usage,'prompt_tokens','completion_tokens')
                         execution.check_observed_token_limit()
                         return assistant,usage
-                    draft=await multilingual_draft.interpret(body.message,1,complete)
+                    if prior:
+                        state=request_intelligence.RequestState.model_validate(prior['state'])
+                        draft=await multilingual_continuation_v11.interpret(body.message,state,complete)
+                    else:
+                        draft=await multilingual_draft.interpret(body.message,1,complete)
             finally:
                 try:execution.finish_journal()
                 finally:workflow_context.CURRENT.reset(marker)
             review_id=secrets.token_urlsafe(24)
             s['multilingual_review']={'id':review_id,'fingerprint':fingerprint,'created':time.monotonic(),
                                       'unresolved':draft['state']['unresolved']}
+            if prior:
+                s['multilingual_review'].update({'request_id':body.request_id,'draft':draft})
             return {'review_id':review_id,**draft,'expires_in_seconds':300}
         except Exception:
             raise HTTPException(503,'Could not interpret this request. You can type or refine it normally.') from None
+
+
+@router.post('/multilingual/followup-review')
+async def multilingual_followup_review(body: MultilingualFollowupReview,request: Request,
+                                       x_twiggy_request: str | None=Header(default=None),
+                                       twiggy_session: str | None=Cookie(default=None)):
+    """Apply only explicitly selected, server-stored edits to a request draft."""
+    from backend import multilingual_continuation_v11
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s);require_resolved(s)
+        review=s.get('multilingual_review')
+        if (not review or not review.get('request_id') or
+                not secrets.compare_digest(review['id'],body.review_id) or
+                time.monotonic()-review['created']>=300):
+            raise HTTPException(409,'The interpretation expired. Request a new review.')
+        try:
+            current=request_store.read(DB,s['uid'],review['request_id'])
+            state=request_intelligence.RequestState.model_validate(current['state'])
+            batch=multilingual_continuation_v11.reviewed_batch(state,review['draft'],body.approved_indices)
+            result=request_store.edit_draft(DB,s['uid'],review['request_id'],batch,
+                                            expected_fingerprint=review['fingerprint'])
+        except (ValueError,ValidationError,commerce.Rejected):
+            raise HTTPException(409,'The request, account or cart changed. Review again.') from None
+        s.pop('multilingual_review',None)
+        return {**result,'status':'OK','requires_fresh_search':True,'selection_authorized':False,'cart_changed':False}
 
 
 @router.post('/multilingual/review')
@@ -203,7 +245,7 @@ async def multilingual_review(body: MultilingualReview,request: Request,
     async with s['lock']:
         ensure_active(s);require_resolved(s)
         review=s.get('multilingual_review')
-        if not review or not secrets.compare_digest(review['id'],body.review_id) or time.monotonic()-review['created']>=300:
+        if not review or review.get('request_id') or not secrets.compare_digest(review['id'],body.review_id) or time.monotonic()-review['created']>=300:
             raise HTTPException(409,'The interpretation expired. Request a new review.')
         try:
             if len({item.field for item in body.requirements})!=len(body.requirements):raise ValueError('Duplicate requirements')
@@ -1397,6 +1439,13 @@ async def group_receipt_inspect(group_id: str,receipt_id: str,twiggy_session: st
     from backend import group_decision_receipts
     uid=group_owner(twiggy_session);s=session_for(twiggy_session)
     return group_call(group_decision_receipts.inspect,uid,s['token'],group_id,receipt_id)
+
+
+@router.post('/groups/{group_id}/receipts/{receipt_id}/delete')
+async def group_receipt_delete(group_id: str,receipt_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_decision_receipts
+    guard(request,x_twiggy_request);uid=group_owner(twiggy_session);s=session_for(twiggy_session)
+    return group_call(group_decision_receipts.erase,uid,s['token'],group_id,receipt_id)
 
 
 class GroupProposalCreate(GroupAllocationVerification):

@@ -9,6 +9,7 @@ from collections import Counter
 from contextlib import closing
 from hashlib import sha256
 import json
+import math
 import secrets
 import time
 from backend import allocation_verifier, collaborative_groups as groups, commerce, group_allocation_verifier, request_intelligence
@@ -124,6 +125,9 @@ def _verify(payload):
 def store(db,payload):
     """Persist in the existing operation transaction; do not expose private facts."""
     if not db.in_transaction or _verify(payload)!='VERIFIED':raise groups.GroupConflict('Group evidence unavailable.')
+    if db.execute('SELECT 1 FROM group_receipt_retirements_v1 WHERE group_id=? AND event_type=? AND operation_ref=?',
+                  (payload['group_id'],payload['event'],payload['operation_ref'])).fetchone():
+        raise groups.GroupConflict('Group evidence was retired.')
     raw=_canonical(payload)
     if len(raw.encode())>MAX_BYTES:raise groups.GroupConflict('Group evidence is too large.')
     prior=db.execute('SELECT receipt_id,payload_sha256 FROM group_decision_receipts_v1 WHERE group_id=? AND event_type=? AND operation_ref=?',
@@ -223,3 +227,60 @@ def inspect(path,uid,bearer,group_id,receipt_id):
                 'catalog_revision':payload['bindings']['catalog_revision'],
                 'historical_scope':'SELECTED_FACTS_ONLY','current_state':'NOT_CHECKED',
                 'authenticity':'NOT_ESTABLISHED','authorization':'NOT_GRANTED'}
+
+
+def _retire(db, row, reason, requested_by, now):
+    """Remove private captured facts and retain only an operation retirement marker."""
+    rid,group_id,event,ref=row
+    db.execute('INSERT INTO group_receipt_retirements_v1 VALUES(?,?,?,?,?,?,?)',
+               (rid,group_id,event,ref,now,reason,requested_by))
+    db.execute('DELETE FROM group_receipt_members_v1 WHERE receipt_id=?',(rid,))
+    db.execute('DELETE FROM group_decision_receipts_v1 WHERE receipt_id=?',(rid,))
+
+
+def erase(path,uid,bearer,group_id,receipt_id):
+    """A captured participant may remove shared evidence, including after leaving.
+
+    This removes the whole shared receipt for every participant; it does not
+    erase copies in backups or alter any order, approval, or operation result.
+    """
+    from backend import approval_workflow_fences
+    groups._id(group_id)
+    with closing(connect(path)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        if not isinstance(bearer,str) or not bearer or not approval_workflow_fences._bearer_current(db,uid,sha256(bearer.encode()).hexdigest()):
+            raise groups.GroupConflict('Group evidence unavailable.')
+        row=db.execute('SELECT r.receipt_id,r.group_id,r.event_type,r.operation_ref FROM group_decision_receipts_v1 r JOIN group_receipt_members_v1 m ON m.receipt_id=r.receipt_id WHERE r.group_id=? AND r.receipt_id=? AND m.user_id=?',
+                       (group_id,receipt_id,uid)).fetchone()
+        if row:
+            _retire(db,row,'PARTICIPANT_REQUEST',uid,time.time())
+            db.commit()
+            return {'status':'REMOVED','order_changed':False}
+        prior=db.execute("SELECT 1 FROM group_receipt_retirements_v1 WHERE group_id=? AND receipt_id=? AND requested_by=? AND reason='PARTICIPANT_REQUEST'",
+                         (group_id,receipt_id,uid)).fetchone()
+        if prior:
+            db.commit()
+            return {'status':'ALREADY_REMOVED','order_changed':False}
+        raise groups.GroupConflict('Group evidence unavailable.')
+
+
+def purge_expired(path, *, retention_seconds, now=None, limit=50):
+    """Trusted local operator action; no automatic retention period is assumed.
+
+    Bounded transactions avoid deleting historical evidence without a configured
+    policy. Independent backups require their own retention and erasure process.
+    """
+    if type(retention_seconds) is not int or not 86400<=retention_seconds<=315576000:
+        raise ValueError('retention_seconds must be between one day and ten years')
+    if type(limit) is not int or not 1<=limit<=100:
+        raise ValueError('limit must be between 1 and 100')
+    if now is None:now=time.time()
+    if isinstance(now,bool) or not isinstance(now,(int,float)) or not math.isfinite(now) or now<0:
+        raise ValueError('invalid current time')
+    with closing(connect(path)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        rows=db.execute('SELECT receipt_id,group_id,event_type,operation_ref FROM group_decision_receipts_v1 WHERE created_at<=? ORDER BY created_at,receipt_id LIMIT ?',
+                        (now-retention_seconds,limit+1)).fetchall()
+        for row in rows[:limit]:_retire(db,row,'RETENTION_EXPIRED',None,now)
+        db.commit()
+        return {'retired':min(len(rows),limit),'has_more':len(rows)>limit}

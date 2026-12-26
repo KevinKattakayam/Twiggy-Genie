@@ -113,12 +113,24 @@ def close(db_path, uid, request_id, expected_revision, *, now=None):
     return {'request_id':request_id, 'status':'closed'}
 
 
-def edit_draft(db_path, uid, request_id, batch, *, now=None):
+def edit_draft(db_path, uid, request_id, batch, *, now=None, expected_fingerprint=None):
     """Atomically revise a temporary request without mutating cart or policies."""
     stamp=time.time() if now is None else now
     batch=request_intelligence.DraftRequirementBatch.model_validate(batch)
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if expected_fingerprint is not None:
+            from backend import proposals
+            # Reading settings may lazily create an empty settings row.  Keep
+            # review-only edits free of incidental commerce writes.
+            db.execute('SAVEPOINT fingerprint_policy_read')
+            try:
+                current_fingerprint=proposals.current(db, uid)[-1]
+            finally:
+                db.execute('ROLLBACK TO fingerprint_policy_read')
+                db.execute('RELEASE fingerprint_policy_read')
+            if current_fingerprint != expected_fingerprint:
+                raise commerce.Rejected('Account or cart changed; review again.')
         current=_load(db,uid,request_id,stamp)
         state=request_intelligence.RequestState.model_validate(current['state'])
         try:
