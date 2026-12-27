@@ -291,9 +291,15 @@ async def multilingual_interpret(body: MultilingualInterpretation,request: Reque
     async with s['lock']:
         ensure_active(s);require_resolved(s)
         s.pop('multilingual_review',None)
-        key,model=os.environ.get('GROQ_API_KEY'),os.environ.get('GROQ_MODEL')
-        if os.environ.get('TWIGGY_PROVIDER')!='groq' or not key or not model:
-            raise HTTPException(503,'Multilingual interpretation requires a configured Groq provider.')
+        provider=os.environ.get('TWIGGY_PROVIDER','').strip().lower()
+        if provider=='groq':
+            key,model=os.environ.get('GROQ_API_KEY'),os.environ.get('GROQ_MODEL')
+        elif provider=='openai':
+            key,model=os.environ.get('OPENAI_API_KEY'),os.environ.get('OPENAI_MODEL')
+        else:
+            key=model=None
+        if not key or not model:
+            raise HTTPException(503,'Multilingual interpretation requires a configured supported provider.')
         try:
             fingerprint=proposals.clarification_fingerprint(DB,s['uid'])
             prior=None
@@ -309,8 +315,12 @@ async def multilingual_interpret(body: MultilingualInterpretation,request: Reque
                 async with httpx.AsyncClient(timeout=httpx.Timeout(15,connect=5),follow_redirects=False) as http:
                     async def complete(messages,tools):
                         execution.admit_provider_request({'messages':messages,'tools':tools},groq.MAX_COMPLETION_TOKENS)
-                        adapter=orchestration.Adapter('groq',model,frozenset({'structured_tools'}),
-                            lambda:resilient_groq_complete(http,key,model,messages,tools))
+                        if provider=='groq':
+                            invoke=lambda:resilient_groq_complete(http,key,model,messages,tools)
+                        else:
+                            from backend import provider_openai_normalized
+                            invoke=lambda:provider_openai_normalized.complete(http,key,model,messages,tools)
+                        adapter=orchestration.Adapter(provider,model,frozenset({'structured_tools'}),invoke)
                         _,_,(assistant,usage)=await orchestration.choose([adapter],frozenset({'structured_tools'}),
                             orchestration.ExecutionState.PRE_MUTATION,execution.provider_budget)
                         execution.record_usage(usage,'prompt_tokens','completion_tokens')

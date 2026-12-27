@@ -14,6 +14,28 @@ ROOT = Path(__file__).parents[2]
 
 
 class CatalogBoundaryTest(unittest.TestCase):
+    def test_mapped_unmatched_and_ambiguous_owners_are_audited(self):
+        mapping={'entities':{'restaurant':{key:key for key in ('id','name','city','cuisine','open')},
+                  'dish':{key:key for key in ('id','restaurant_id','name','kind','price_paise','allergens','available')}}}
+        venue=lambda ident,name:{'id':ident,'name':name,'city':'Harbor','cuisine':'Seasonal','open':True}
+        dish=lambda ident,owner:{'id':ident,'restaurant_id':owner,'name':'Meal '+ident,
+                                  'kind':'veg','price_paise':12500,'allergens':[],'available':True}
+        rows={'restaurants':[venue('duplicate','A'),venue('duplicate','B'),venue('unique','C'),None],
+              'dishes':[dish('ambiguous','duplicate'),dish('orphan','absent'),dish('valid','unique'),None]}
+        for records in (rows,{'restaurants':list(reversed(rows['restaurants'])),'dishes':list(reversed(rows['dishes']))}):
+            catalog,audit=validate_canonical(mapped_records(records,mapping),source='independent-generalization')
+            self.assertEqual(audit['dishes_input'],4)
+            self.assertEqual(audit['dishes_accepted'],1)
+            self.assertEqual(audit['rejected']['dish_unknown_restaurant'],1)
+            self.assertEqual(audit['rejected']['dish_ambiguous_restaurant'],1)
+            self.assertEqual(audit['rejected']['dish_not_object'],1)
+            self.assertEqual({d['id'] for r in catalog['restaurants'] for d in r['dishes']},{'valid'})
+        mapped=mapped_records(rows,mapping)
+        next(r for r in mapped if isinstance(r,dict) and r['id']=='unique')['dishes'].append(dish('added','unique'))
+        catalog,audit=validate_canonical(mapped,source='independent-generalization')
+        self.assertEqual(audit['dishes_input'],5)
+        self.assertEqual({d['id'] for r in catalog['restaurants'] for d in r['dishes']},{'valid','added'})
+
     def test_import_prices_require_exact_integral_paise(self):
         mapping = {'price_unit':'rupees', 'entities':{
             'restaurant':{'id':'id','name':'name','city':'city','cuisine':'cuisine','open':'open'},
@@ -115,14 +137,49 @@ class CatalogBoundaryTest(unittest.TestCase):
             with connect(db_path) as db:
                 db.execute('CREATE TABLE development_catalog (id INTEGER PRIMARY KEY, restaurants TEXT NOT NULL)')
                 db.execute('INSERT INTO development_catalog VALUES(1,?)',(json.dumps(source_data),))
-            commerce.setup(db_path, source_data, source='organizer-v1')
+                db.execute('CREATE TABLE catalog_provenance (source TEXT NOT NULL)')
+                db.execute('INSERT INTO catalog_provenance VALUES(?)',('independent-legacy',))
+            commerce.setup(db_path, source_data, source='independent-legacy')
             with connect(db_path) as db:
                 stored = json.loads(db.execute('SELECT restaurants FROM development_catalog').fetchone()[0])
                 source = db.execute('SELECT source FROM development_catalog').fetchone()[0]
             self.assertNotIn('catalog_source',stored[0])
-            self.assertEqual(source,'organizer-v1')
+            self.assertEqual(source,'independent-legacy')
             with closing(connect(db_path)) as db:
-                self.assertEqual(commerce.catalog(db)[0]['catalog_source'],'organizer-v1')
+                self.assertEqual(commerce.catalog(db)[0]['catalog_source'],'independent-legacy')
+
+    def test_legacy_source_is_not_guessed_from_availability_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path=str(Path(folder)/'legacy.sqlite3');initialize(db_path)
+            source_data=[{'id':'v','name':'Venue','city':'X','cuisine':'Food','open':True,'dishes':[
+                {'id':'d','name':'Meal','kind':'veg','price_paise':100,'allergens':[],
+                 'available':True,'availability_source':'simulated-listed'}]}]
+            self.assertEqual(commerce.catalog_label(source_data),'unattributed-catalog')
+            with connect(db_path) as db:
+                db.execute('CREATE TABLE development_catalog (id INTEGER PRIMARY KEY, restaurants TEXT NOT NULL)')
+                db.execute('INSERT INTO development_catalog VALUES(1,?)',(json.dumps(source_data),))
+                self.assertEqual(commerce.catalog(db)[0]['catalog_source'],'unattributed-catalog')
+            commerce.setup(db_path,source_data)
+            with closing(connect(db_path)) as db:
+                self.assertEqual(commerce.catalog(db)[0]['catalog_source'],'unattributed-catalog')
+                from backend.app import catalog_source_in
+                self.assertEqual(catalog_source_in(db),'unattributed-catalog')
+            with self.assertRaises(ValueError):commerce.setup(db_path,source_data,source='claimed-source')
+
+    def test_conflicting_or_malformed_source_metadata_is_never_guessed(self):
+        self.assertEqual(commerce.catalog_label([{'catalog_source':['invalid']}]),'unattributed-catalog')
+        self.assertEqual(commerce.catalog_label([{'catalog_source':'a'},{'catalog_source':'b'}]),'unattributed-catalog')
+        with tempfile.TemporaryDirectory() as folder:
+            db_path=str(Path(folder)/'metadata.sqlite3');initialize(db_path)
+            with closing(connect(db_path)) as db,db:
+                db.execute('CREATE TABLE catalog_provenance (source TEXT NOT NULL)')
+                db.executemany('INSERT INTO catalog_provenance VALUES(?)',[('source-a',),('source-b',)])
+                from backend.app import catalog_source_in
+                with self.assertRaises(RuntimeError):catalog_source_in(db)
+                db.execute("DELETE FROM catalog_provenance WHERE source='source-b'")
+                db.execute('CREATE TABLE development_catalog (id INTEGER PRIMARY KEY,restaurants TEXT NOT NULL,source TEXT NOT NULL)')
+                db.execute('INSERT INTO development_catalog VALUES(1,?,?)',('[]','different-source'))
+                with self.assertRaises(RuntimeError):catalog_source_in(db)
 
 
 if __name__ == '__main__':

@@ -48,6 +48,22 @@ class CompoundCartTest(unittest.TestCase):
         self.assertIsNone(compound_cart.extract('add one Menu cloud and remove Menu sun without sesame'))
         self.assertEqual({i['dish_id']:i['quantity'] for i in commerce.view(self.db,1,self.catalog)['items']},{'sun':1,'fern':1})
 
+    def test_same_named_dish_in_another_city_does_not_create_local_ambiguity(self):
+        with connect(self.db) as db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            catalog[0]['city']='Rivérhaven'
+            elsewhere=copy.deepcopy(catalog[0])
+            elsewhere.update(id='other-venue',city='Farwater')
+            elsewhere['dishes']=[copy.deepcopy(next(dish for dish in catalog[0]['dishes'] if dish['id']=='cloud'))]
+            elsewhere['dishes'][0]['id']='other-cloud'
+            catalog.append(elsewhere)
+            db.execute('UPDATE users SET city=? WHERE id=1',('Rive\u0301rhaven',))
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(commerce.canonical(catalog),))
+        proposal=self.review('add one Menu cloud and remove Menu sun')
+        self.assertEqual({i['dish_id']:i['quantity'] for i in proposal['review']['snapshot']['items']},{'cloud':1,'fern':1})
+        applied=proposals.apply(self.db,1,proposal['proposal_id'])
+        self.assertEqual({i['dish_id']:i['quantity'] for i in applied['items']},{'cloud':1,'fern':1})
+
     def test_compound_restrictions_and_cart_are_reviewed_and_committed_together(self):
         before=commerce.view(self.db,1,self.catalog)
         proposal=self.review('set Menu fern to two and remove Menu sun and avoid sesame and spice level at most 3 and budget under ₹500 total')

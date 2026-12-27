@@ -2570,7 +2570,7 @@ function providerLabel(provider) {
     root.append(basketOpen,basketArea);
     const mixedBase=`groups/${encodeURIComponent(state.group_id)}/mixed-basket/reviews`,mixedArea=node('div');
     if(state.role==='HOST'){
-      const discover=node('button','Find mixed basket repairs','secondary');discover.type='button';
+      const discover=node('button','Find group basket repairs','secondary');discover.type='button';
       discover.onclick=async()=>{discover.disabled=true;try{
         if(scope!==currentCartScope||!groupReady()||groupState.revision!==state.revision)return;
         const result=await post(`groups/${encodeURIComponent(state.group_id)}/mixed-basket/repair`,{expected_revision:state.revision});

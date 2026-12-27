@@ -2,6 +2,7 @@
 from collections import Counter
 from backend.policy import catalog_facts, evaluate, valid_price
 from backend.eta import dish_eta
+from backend.search import normalized
 
 
 def verify(user, constraints, restaurants, slots, assignment, *, allow_multiple_restaurants=False):
@@ -16,7 +17,7 @@ def verify(user, constraints, restaurants, slots, assignment, *, allow_multiple_
         found=indexed.get(dish_id)
         if not found: unknown.append('dish_missing'); continue
         restaurant,dish=found
-        if restaurant.get('open') is not True or dish.get('available') is not True or restaurant['city'].casefold()!=user['city'].casefold():
+        if restaurant.get('open') is not True or dish.get('available') is not True or normalized(restaurant['city'])!=normalized(user['city']):
             reasons.append('availability')
         if not allow_multiple_restaurants and restaurant_id is not None and restaurant_id!=restaurant['id']: reasons.append('restaurant_intersection')
         restaurant_id=restaurant['id']

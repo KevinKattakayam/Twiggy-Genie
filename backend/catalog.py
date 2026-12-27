@@ -8,6 +8,13 @@ from decimal import Decimal, DecimalException, localcontext
 import re
 
 
+class MappedCatalog(list):
+    """Restaurant rows plus mapped dishes with no matching source owner."""
+    def __init__(self):
+        super().__init__()
+        self.unassigned_dishes = []
+
+
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
@@ -24,6 +31,8 @@ def validate_canonical(restaurants, *, source, availability_policy='strict'):
         raise ValueError('Catalog source label is required')
     issues, rejected, details = Counter(), Counter(), []
     accepted, restaurant_ids, dish_ids = [], set(), set()
+    restaurant_counts=Counter(raw['id'] for raw in restaurants
+                              if isinstance(raw,dict) and _text(raw.get('id')))
     def record(bucket, reason, kind, identifier=None):
         bucket[reason] += 1
         details.append({'reason':reason, 'type':kind, 'id':identifier if _text(identifier) else None})
@@ -55,12 +64,11 @@ def validate_canonical(restaurants, *, source, availability_policy='strict'):
         accepted.append(out)
     indexed = {r['id']:r for r in accepted}
     # Source adapters may provide nested dishes or a flat dish list.
-    flat = []
+    flat=[]
     for restaurant in restaurants:
         if isinstance(restaurant, dict):
             flat.extend(restaurant.get('dishes', []) if isinstance(restaurant.get('dishes', []), list) else [])
-    if not flat:
-        flat = []
+    if isinstance(restaurants,MappedCatalog):flat.extend(restaurants.unassigned_dishes)
     for raw in flat:
         if not isinstance(raw, dict):
             record(rejected, 'dish_not_object', 'dish'); continue
@@ -70,6 +78,8 @@ def validate_canonical(restaurants, *, source, availability_policy='strict'):
         dish_ids.add(did)
         if not _text(rid) or rid not in indexed:
             record(rejected, 'dish_unknown_restaurant', 'dish', did); continue
+        if restaurant_counts[rid]!=1:
+            record(rejected, 'dish_ambiguous_restaurant', 'dish', did); continue
         if not _text(raw.get('name')):
             record(rejected, 'dish_required_field_invalid', 'dish', did); continue
         kind = raw.get('kind')
@@ -138,13 +148,22 @@ def mapped_records(records, mapping):
                 return [part.strip() for part in str(value).split(spec['delimiter']) if part.strip()]
             return value
         return row.get(spec) if spec else None
-    restaurants = []
+    restaurants = MappedCatalog()
+    restaurant_index={}
     for row in records['restaurants']:
+        if not isinstance(row,dict):
+            restaurants.append(row)
+            continue
         item = {target:get(row, source) for target,source in entities['restaurant'].items()}
         item['dishes'] = []
         restaurants.append(item)
+        if _text(item.get('id')):
+            restaurant_index.setdefault(item['id'],item)
     dish_map = entities['dish']
     for row in records['dishes']:
+        if not isinstance(row,dict):
+            restaurants.unassigned_dishes.append(row)
+            continue
         item = {target:get(row, source) for target,source in dish_map.items()}
         if item.get('price_paise') is not None:
             try:
@@ -167,7 +186,9 @@ def mapped_records(records, mapping):
                     item[field] = int(number) if number.is_integer() else number
                 except (ValueError, OverflowError):
                     pass
-        next((r for r in restaurants if r['id'] == item.get('restaurant_id')), {}).get('dishes', []).append(item)
+        owner=restaurant_index.get(item.get('restaurant_id')) if _text(item.get('restaurant_id')) else None
+        if owner is not None:owner['dishes'].append(item)
+        else:restaurants.unassigned_dishes.append(item)
     return restaurants
 
 

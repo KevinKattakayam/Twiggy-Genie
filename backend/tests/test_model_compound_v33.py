@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import copy
 import socket
 import subprocess
 import sys
@@ -72,6 +73,17 @@ class ModelCompoundHTTPTest(unittest.TestCase):
                 '--dishes','data/fixtures/independent_catalog/dishes.json',
                 '--source','independent-synthetic-v1','--availability','strict',
                 '--database',database,'--audit',str(path/'audit.json')],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
+            # A same-named dish in another city must not make the local
+            # interpretation ambiguous. The test catalog is disposable.
+            from backend.dev_api import connect
+            with connect(database) as db:
+                menu=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+                other=copy.deepcopy(next(r for r in menu if any(d['id']=='ck-105' for d in r['dishes'])))
+                other.update(id='unfamiliar-venue',city='Zemúna')
+                other['dishes']=[d for d in other['dishes'] if d['id']=='ck-105']
+                other['dishes'][0]['id']='unfamiliar-item'
+                menu.append(other)
+                db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(menu,ensure_ascii=False),))
             with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
             url=f'http://127.0.0.1:{port}';bootstrap=path/'controlled.py'
             bootstrap.write_text('''import json,uvicorn\nfrom backend import genie\nasync def fake(http,key,model,messages,tools):\n data={"operations":[{"operation":"add","target":"Golden Lentil Millet","quantity":1,"evidence":"add one Golden Lentil Millet"},{"operation":"add","target":"Garden Millet Bowl","quantity":1,"evidence":"add one Garden Millet Bowl"}]}\n return ({"role":"assistant","content":None,"tool_calls":[{"id":"fixture","type":"function","function":{"name":"review_compound_cart","arguments":json.dumps(data)}}]}, {})\ngenie.resilient_groq_complete=fake\nuvicorn.run("backend.app:app",host="127.0.0.1",port=%d,ws="none",access_log=False)\n'''%port)

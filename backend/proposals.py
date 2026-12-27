@@ -10,6 +10,7 @@ import time
 from backend import commerce, planning, food_continuation, contract_recovery, allocation_verifier, meal_intent, request_store, request_intelligence
 from backend.dev_api import connect
 from backend.policy import normalize_allergen
+from backend.search import normalized
 
 TTL = 300
 PROCESS_ID = secrets.token_urlsafe(24)
@@ -522,7 +523,6 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                         'intent_revision':recommendation['intent_revision'], 'approval_required':True}]
         elif kind == 'compound_cart':
             from backend.compound_cart import Intent
-            from backend.search import normalized
             parsed=Intent.model_validate({'operations':compound_operations,'requirements':compound_requirements})
             meal_revision_guard=ordinary_repair_meal_revision(db,uid)
             requirements=parsed.requirements.model_dump() if parsed.requirements else None
@@ -531,10 +531,16 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             for restaurant in catalog:
                 for dish in restaurant['dishes']:
                     counts[dish['id']]=counts.get(dish['id'],0)+1
-                    indexed.setdefault(normalized(dish['name'].strip()),[]).append(dish['id'])
+                    indexed.setdefault(normalized(dish['name'].strip()),[]).append((dish['id'],restaurant.get('city')))
             proposed=dict(items)
             def resolve(name, *, current_only):
-                choices=[did for did in indexed.get(normalized(name.strip()),[]) if counts[did]==1 and (not current_only or did in proposed)]
+                # Existing items may need removal after a location change.
+                # New choices, however, must be resolved in the customer's
+                # actual city; a same-named dish elsewhere is not a local
+                # ambiguity and must not prevent a valid reviewed edit.
+                choices=[did for did,city in indexed.get(normalized(name.strip()),[])
+                         if counts[did]==1 and (did in proposed if current_only else
+                             isinstance(city,str) and normalized(city)==normalized(user['city']))]
                 if len(choices)!=1: raise commerce.Rejected('A named dish is missing or ambiguous. Please specify the exact item.')
                 return choices[0]
             for op in parsed.operations:
@@ -599,18 +605,18 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             if target not in indexed:raise commerce.Rejected('Current item is unavailable for comparison.')
             old=indexed[target][1]; old_price=old.get('price_paise');old_spice=old.get('spice_level')
             missing=(filters.get('lower_price') and (type(old_price) is not int or old_price<0)) or (filters.get('lower_spice') and (type(old_spice) is not int or not 1<=old_spice<=5))
-            eligible=sorted(((r,d) for r in catalog if r.get('open') is True and r.get('city','').casefold()==user['city'].casefold()
+            eligible=sorted(((r,d) for r in catalog if r.get('open') is True and isinstance(r.get('city'),str) and normalized(r['city'])==normalized(user['city'])
                 for d in r['dishes'] if d.get('available') is True and d['id']!=target and occurrences[d['id']]==1),key=lambda pair:pair[1]['id'])
             candidates=eligible[:targeted_candidate_limit()];checked_count=0; choices=[]
             unknown=bool(missing) or any(count>1 for count in occurrences.values()) or any(
-                r.get('city','').casefold()==user['city'].casefold() and (r.get('open') is None or any(d.get('available') is None for d in r['dishes'])) for r in catalog)
+                isinstance(r.get('city'),str) and normalized(r['city'])==normalized(user['city']) and (r.get('open') is None or any(d.get('available') is None for d in r['dishes'])) for r in catalog)
             try:before=commerce.snapshot(user,conf,items,catalog,require_items=False)
             except commerce.Rejected as error:before=commerce.cart_for_review(user,conf,items,catalog,error)
             if not missing:
                 for restaurant,dish in candidates:
                     if filters.get('cuisine'):
                         if not isinstance(restaurant.get('cuisine'),str):unknown=True;continue
-                        if restaurant['cuisine'].casefold()!=filters['cuisine'].strip().casefold():continue
+                        if normalized(restaurant['cuisine'])!=normalized(filters['cuisine'].strip()):continue
                     price=dish.get('price_paise');spice=dish.get('spice_level')
                     if filters.get('lower_price'):
                         if type(price) is not int or price<0:unknown=True;continue

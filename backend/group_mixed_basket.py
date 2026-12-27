@@ -17,9 +17,35 @@ import time
 from backend import collaborative_groups as groups, commerce, group_allocation_verifier, group_proposals
 from backend import group_shared_basket as basket, group_shared_dishes as shared
 from backend.dev_api import connect
+from backend.search import normalized
 
 SCHEMA = 'MIXED_BASKET_V33'
 TTL = shared.SHARED_REVIEW_TTL
+
+
+def _repair_candidate_order(original, candidate):
+    """Rank comparable listings by available continuity facts, not their IDs.
+
+    This is a bounded discovery heuristic, not a feasibility check or an
+    optimality claim. Missing metadata is never treated as a match.
+    """
+    venue,dish=candidate
+    def text(value):return normalized(value.strip()) if isinstance(value,str) and value.strip() else ''
+    if original:
+        old_venue,old_dish=original
+        old_id=old_venue.get('id');venue_id=venue.get('id')
+        same_venue=0 if isinstance(old_id,str) and old_id and old_id==venue_id else 1
+        old_cuisine=text(old_venue.get('cuisine')); cuisine=text(venue.get('cuisine'))
+        same_cuisine=0 if old_cuisine and old_cuisine==cuisine else 1
+        old_kind=old_dish.get('kind');kind=dish.get('kind')
+        same_kind=0 if old_kind in ('veg','egg','meat') and old_kind==kind else 1
+        old_price=old_dish.get('price_paise');price=dish.get('price_paise')
+        price_rank=((0,abs(price-old_price)) if type(price) is int and price>=0 and type(old_price) is int and old_price>=0
+                    else (1,price) if type(price) is int and price>=0 else (2,0))
+    else:
+        same_venue=same_cuisine=same_kind=0;price=dish.get('price_paise')
+        price_rank=(0,price) if type(price) is int and price>=0 else (1,0)
+    return (same_venue,same_cuisine,same_kind,price_rank,text(venue.get('name')),text(dish.get('name')),dish['id'])
 
 
 def _departure_candidates(base, affected):
@@ -151,7 +177,13 @@ def _candidate(db,host,group_id,revision,before,after,items,previous):
 def _payload(db,host,group_id,revision,personal,items,*,departure_member_id=None):
     groups._group(db,host,group_id,revision,host=True)
     members=_members(db,group_id);before=_personal(db,group_id,members);after=_desired(before,personal)
-    previous=basket._active(db,group_id);items=_shared_items(previous,items,allow_empty=departure_member_id is not None)
+    previous=basket._active(db,group_id)
+    if not previous:raise groups.GroupConflict('An active basket is required.')
+    try:
+        saved=json.loads(previous[1])
+        individual_only=saved.get('schema')==basket.SCHEMA and saved.get('individual_only') is True and saved.get('items')==[]
+    except (ValueError,TypeError,AttributeError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
+    items=_shared_items(previous,items,allow_empty=departure_member_id is not None or individual_only)
     candidate=_candidate(db,host,group_id,revision,before,after,items,previous)
     try: old=json.loads(previous[1]);old_items=old['items'] if old.get('schema')==basket.SCHEMA else [{**old,'selection_id':previous[0]}]
     except (ValueError,KeyError,TypeError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
@@ -241,15 +273,18 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             old=json.loads(previous[1]);shared_items=old['items'] if old.get('schema')==basket.SCHEMA else [{**old,'selection_id':previous[0]}]
             shared_requests=basket._request_items(shared_items)
         except (ValueError,TypeError,KeyError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
-        if not shared_requests:raise groups.GroupConflict('An active shared basket is required.')
+        if not shared_requests and old.get('individual_only') is not True:
+            raise groups.GroupConflict('An active reviewed basket is required.')
         pending=db.execute("SELECT count(*) FROM group_mixed_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]
         alternative_limit=min(alternative_limit,10-pending)
         if alternative_limit<1:raise groups.GroupConflict('Too many pending mixed reviews.')
         catalog=commerce.catalog(db);counts=Counter(d['id'] for r in catalog for d in r['dishes'])
-        city_by_dish={d['id']:r.get('city').casefold() for r in catalog
+        listings={d['id']:(r,d) for r in catalog for d in r['dishes'] if counts[d['id']]==1}
+        city_by_dish={d['id']:normalized(r['city']) for r in catalog
                       if r.get('open') is True and isinstance(r.get('city'),str) and r['city'].strip()
                       for d in r['dishes'] if d.get('available') is True and counts[d['id']]==1}
-        choices=sorted(city_by_dish)
+        by_city={}
+        for dish,city in city_by_dish.items():by_city.setdefault(city,[]).append(dish)
         locks={lock['selection_id'] for lock in basket._locks(db,group_id)}
         member_by_id={m[1]:m[0] for m in members};contexts={}
         for member_uid,member_id,_ in members:
@@ -276,6 +311,8 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
                 return {'status':'NEEDS_CUSTOMER_DECISION','reason':'shared_participant_unavailable','checkout_authorization':'NOT_GRANTED'}
             slots.append({'kind':'shared','selection_id':item['selection_id'],'dish_id':item['dish_id'],
                           'quantity':item['quantity'],'locked':item['selection_id'] in locks,'affected':affected})
+        if not slots:
+            return {'status':'NEEDS_CUSTOMER_DECISION','reason':'empty_basket','checkout_authorization':'NOT_GRANTED'}
         if len(slots)>20 or sum(slot['quantity'] for slot in slots)>20:
             return {'status':'NEEDS_CUSTOMER_DECISION','reason':'basket_capacity','checkout_authorization':'NOT_GRANTED'}
         if scan_limit<len(slots):raise groups.GroupConflict('Mixed candidate limit is below selection count.')
@@ -288,11 +325,21 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             raw_cities=[contexts[member][0].get('city') for member in slot['affected']]
             if any(not isinstance(value,str) or not value.strip() for value in raw_cities):
                 return {'status':'NEEDS_CUSTOMER_DECISION','reason':'participant_city_unavailable','checkout_authorization':'NOT_GRANTED'}
-            cities={value.casefold() for value in raw_cities}
+            cities={normalized(value) for value in raw_cities}
             if len(cities)!=1 or not next(iter(cities)):
                 return {'status':'NEEDS_CUSTOMER_DECISION','reason':'participant_city_unavailable','checkout_authorization':'NOT_GRANTED'}
             city=next(iter(cities))
-            ordered=[slot['dish_id']] if slot['locked'] else [slot['dish_id']]+[dish for dish in choices if dish!=slot['dish_id'] and city_by_dish[dish]==city]
+            if slot['locked']:
+                ordered=[slot['dish_id']]
+            else:
+                local=by_city.get(city,[]);original=listings.get(slot['dish_id'])
+                # Bound the candidate working set to the verification budget;
+                # skipped listings make completeness explicitly unknown.
+                choices=heapq.nsmallest(max(0,scan_per_slot-1),
+                    (dish for dish in local if dish!=slot['dish_id']),
+                    key=lambda dish:_repair_candidate_order(original,listings[dish]))
+                if len(local)-(1 if city_by_dish.get(slot['dish_id'])==city else 0)>len(choices):incomplete=True
+                ordered=[slot['dish_id']]+choices
             valid=[]
             for position,dish in enumerate(ordered):
                 if position>=scan_per_slot:incomplete=True;break

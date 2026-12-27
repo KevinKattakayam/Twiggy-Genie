@@ -20,7 +20,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount
 from backend.dev_api import connect, initialize
 from backend.eta import dish_eta
-from backend.search import literal_contains, query_match, rating_matches
+from backend.search import literal_contains, normalized, query_match, rating_matches
 from backend.policy import catalog_facts, evaluate, valid_price
 from backend import accounts, commerce, proposals, recovery, restore_lab
 from backend.http_observability import HTTPMetrics
@@ -42,11 +42,21 @@ def fixture():
 def catalog_source_in(db):
     table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_provenance'").fetchone()
     if table:
-        row = db.execute('SELECT source FROM catalog_provenance').fetchone()
-        if not row or not isinstance(row[0], str) or not row[0]:
+        rows = db.execute('SELECT source FROM catalog_provenance LIMIT 2').fetchall()
+        if len(rows)!=1 or not isinstance(rows[0][0], str) or not rows[0][0].strip():
             raise RuntimeError('Catalog provenance is invalid')
-        return row[0]
-    return 'synthetic-development-only'
+        catalog=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='development_catalog'").fetchone()
+        if catalog and 'source' in {row[1] for row in db.execute('PRAGMA table_info(development_catalog)')}:
+            current=db.execute('SELECT source FROM development_catalog WHERE id=1').fetchone()
+            if current and current[0]!=rows[0][0]:raise RuntimeError('Catalog provenance does not match the stored catalog')
+        return rows[0][0]
+    table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='development_catalog'").fetchone()
+    if table:
+        columns={row[1] for row in db.execute('PRAGMA table_info(development_catalog)')}
+        if 'source' in columns:
+            row=db.execute('SELECT source FROM development_catalog WHERE id=1').fetchone()
+            if row and isinstance(row[0],str) and row[0].strip():return row[0]
+    return 'unattributed-catalog'
 
 def catalog_source():
     if postgres_enabled():
@@ -81,8 +91,7 @@ def setup():
     initialize(DB)
     with closing(connect(DB)) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS cart_items (user_id INTEGER NOT NULL REFERENCES users(id), dish_id TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity > 0), PRIMARY KEY(user_id,dish_id))')
-    selected_source = expected or 'synthetic-development-only'
-    commerce.setup(DB, json.loads((ROOT / 'data/fixtures/restaurants.json').read_text())['restaurants'], source=selected_source)
+    commerce.setup(DB, json.loads((ROOT / 'data/fixtures/restaurants.json').read_text())['restaurants'], source=expected)
     recovery.setup(DB)
     accounts.migration(DB)
     if expected and catalog_source() != expected:
@@ -169,7 +178,7 @@ def search_restaurants(ctx: Context, query: Annotated[str, Field(max_length=200)
         return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurants':[], 'source':source})
     matches = []
     for r in restaurants:
-        if r['city'].casefold() != user['city'].casefold() or r.get('open') is not True or (restaurant_query and not literal_contains(r['name'], restaurant_query)) or (cuisine and not literal_contains(r['cuisine'], cuisine)) or not rating_matches(r.get('rating'), min_rating):
+        if normalized(r['city']) != normalized(user['city']) or r.get('open') is not True or (restaurant_query and not literal_contains(r['name'], restaurant_query)) or (cuisine and not literal_contains(r['cuisine'], cuisine)) or not rating_matches(r.get('rating'), min_rating):
             continue
         dishes = [d for d in r['dishes'] if allowed(user, d) and evaluate(user['diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed and (not conf['request_diet'] or evaluate(conf['request_diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed) and (item_cap is None or d['price_paise'] <= item_cap) and (not food_query or literal_contains(d['name'], food_query)) and (max_price_paise is None or d['price_paise'] <= max_price_paise) and query_match(query, r['name'], d['name']) is not None]
         spice_minimums = [v for v in (min_spice_level, conf.get('min_spice_level')) if v is not None]
@@ -211,7 +220,7 @@ def get_menu(restaurant_id: str, ctx: Context, min_spice_level: Annotated[int, F
     item_cap = conf['per_item_budget_paise']
     if conf['spice_required']:
         return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurant_id':restaurant_id, 'dishes':[], 'source':source})
-    restaurant = next((r for r in restaurants if r['id'] == restaurant_id and r['city'].casefold() == user['city'].casefold()), None)
+    restaurant = next((r for r in restaurants if r['id'] == restaurant_id and normalized(r['city']) == normalized(user['city'])), None)
     if not restaurant or restaurant.get('open') is not True:
         return Result(status='NOT_FOUND', message='Restaurant not found')
     dishes = [{**public_dish(d), 'eta_minutes': dish_eta(user, restaurant, d)}

@@ -1,8 +1,10 @@
 """Departure discovers and reviews whole-basket reallocations."""
+import json
 import unittest
 
 from backend import collaborative_groups as groups, group_mixed_basket as mixed
 from backend import group_shared_basket as basket
+from backend.dev_api import connect
 from backend.tests import test_group_mixed_basket_v33 as fixture
 
 
@@ -19,6 +21,55 @@ class DepartureAllocationTest(unittest.TestCase):
         for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
         revision=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])['group_revision']
         return revision,basket.inspect_active(self.db,1,self.gid,bearer_digest=self.digests[1])['items'][0]['selection_id']
+
+    def _individual_after_departure(self):
+        revision,_=self._activate((2,3))
+        proposal=mixed.departure_repair(self.db,2,self.gid,revision,bearer_digest=self.digests[2])['alternatives'][0]['review_id']
+        for uid in (1,2,3):mixed.approve(self.db,uid,self.gid,proposal,bearer_digest=self.digests[uid])
+        revision=mixed.apply(self.db,1,self.gid,proposal,bearer_digest=self.digests[1])['group_revision']
+        revision=groups.leave_reviewed(self.db,2,self.gid,revision,bearer_digest=self.digests[2])['group_revision']
+        review=basket.rereview_current(self.db,1,self.gid,revision,bearer_digest=self.digests[1])['review_id']
+        for uid in (1,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        return basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])['group_revision']
+
+    def test_individual_only_repair_obeys_changed_allergen_and_unanimous_approval(self):
+        from backend import group_fractional_checkout as checkout
+        from backend.tests import test_group_checkout_v7 as checkout_fixture
+        revision=self._individual_after_departure()
+        with connect(self.db) as db:db.execute('UPDATE users SET allergens=? WHERE id=3',(json.dumps(['milk']),))
+        with self.assertRaises(groups.GroupConflict):checkout.preview(self.db,1,checkout_fixture.TOKENS[1],checkout_fixture.SESSION,self.gid,revision)
+        result=mixed.automatic_repair(self.db,1,self.gid,revision,bearer_digest=self.digests[1])
+        self.assertEqual(result['status'],'PREPARED',result)
+        rid=result['alternatives'][0]['review_id']
+        view=mixed.inspect(self.db,3,self.gid,rid,bearer_digest=self.digests[3])
+        self.assertEqual(view['after_shared'],[])
+        self.assertEqual([item['dish_id'] for item in view['before_personal']],['d1'])
+        self.assertEqual(len(view['after_personal']),1)
+        replacement=view['after_personal'][0]['dish_id']
+        with connect(self.db) as db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+        selected=next(dish for restaurant in catalog for dish in restaurant['dishes'] if dish['id']==replacement)
+        self.assertNotIn('milk',selected['allergens'])
+        current=groups.inspect(self.db,3,self.gid)
+        self.assertEqual(next(member for member in current['members'] if member['mine'])['items'],
+                         [{'dish_id':'d1','quantity':1,'locked':False}])
+        mixed.approve(self.db,1,self.gid,rid,bearer_digest=self.digests[1])
+        with self.assertRaises(groups.GroupConflict):mixed.apply(self.db,1,self.gid,rid,bearer_digest=self.digests[1])
+        mixed.approve(self.db,3,self.gid,rid,bearer_digest=self.digests[3])
+        revision=mixed.apply(self.db,1,self.gid,rid,bearer_digest=self.digests[1])['group_revision']
+        self.assertEqual(checkout.preview(self.db,1,checkout_fixture.TOKENS[1],checkout_fixture.SESSION,self.gid,revision)['snapshot']['items'][0]['dish_id'],replacement)
+
+    def test_individual_only_repair_never_replaces_locked_selection(self):
+        revision=self._individual_after_departure();state=groups.inspect(self.db,3,self.gid)
+        revision=groups.select(self.db,3,self.gid,revision,state['selection_revision'],
+            [{'dish_id':'d1','quantity':1,'locked':True}],bearer_digest=self.digests[3])['revision']
+        with connect(self.db) as db:db.execute('UPDATE users SET allergens=? WHERE id=3',(json.dumps(['milk']),))
+        result=mixed.automatic_repair(self.db,1,self.gid,revision,bearer_digest=self.digests[1])
+        self.assertEqual(result['status'],'NEEDS_CUSTOMER_DECISION')
+        self.assertFalse(result.get('alternatives'))
+        state=groups.inspect(self.db,3,self.gid)
+        self.assertEqual(next(member for member in state['members'] if member['mine'])['items'],
+                         [{'dish_id':'d1','quantity':1,'locked':True}])
 
     def test_two_shared_selections_reallocate_under_changed_budget(self):
         state=groups.inspect(self.db,1,self.gid)

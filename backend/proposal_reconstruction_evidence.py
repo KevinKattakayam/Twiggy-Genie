@@ -153,7 +153,9 @@ def capture_committed(db,uid,ident,before):
     if covered:body.update(kind=outcome[1],original_state_hash=outcome[0],after=after,committed_at=outcome[3])
     else:body['coverage']='PRECONDITIONS_OR_KIND_NOT_IN_BACKUP'
     _validate(body)
-    db.execute('INSERT INTO proposal_reconstruction_evidence_v1(user_id,proposal_hash,payload,payload_sha256) VALUES(?,?,?,?)',(uid,ident,_canonical(body),_hash(body)))
+    cursor=db.execute('INSERT INTO proposal_reconstruction_evidence_v1(user_id,proposal_hash,payload,payload_sha256) VALUES(?,?,?,?)',(uid,ident,_canonical(body),_hash(body)))
+    from backend import ordered_reconstruction
+    ordered_reconstruction.capture(db,'proposal',cursor.lastrowid,_id(uid,ident),_hash(body),body['before'],not covered)
 
 
 def _validate(body):

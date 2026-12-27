@@ -40,4 +40,12 @@ class TargetedRepairTest(unittest.TestCase):
    self.assertFalse(self.review(lower_price=True)['search_complete'])
   with patch.dict('os.environ',{'TWIGGY_TARGETED_REPAIR_CANDIDATES':'1001'}):
    with self.assertRaises(commerce.Rejected):self.review(lower_price=True)
+ def test_equivalent_unicode_city_and_cuisine_are_matched(self):
+  with connect(self.db) as db:
+   catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+   catalog[0].update(city='Rivérhaven',cuisine='Café local')
+   db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(commerce.canonical(catalog),))
+   db.execute('UPDATE users SET city=? WHERE id=1',('Rive\u0301rhaven',))
+  result=self.review(lower_price=True,cuisine='Cafe\u0301 local')
+  self.assertIn('cloud',{p['review']['targeted_replacement']['candidate_dish_id'] for p in result['proposals']})
 if __name__=='__main__':unittest.main()

@@ -1,4 +1,4 @@
-"""Opt-in ordering of eligible placement and group-checkout evidence.
+"""Opt-in ordering of eligible consequential operation evidence.
 
 The transaction journal orders only these enrolled capture paths; it does not
 claim coverage of other operations or an observed tail. Existing authenticated
@@ -6,15 +6,27 @@ handlers reconstruct the committed facts and leave admission fenced.
 """
 from contextlib import closing,contextmanager
 from hashlib import sha256
+from importlib import import_module
 import fcntl,json,os,re,stat
 from pathlib import Path
 from backend import evidence_auth_v14 as auth,order_evidence_export as dest,restore_lab
 from backend.dev_api import connect
 
-TYPES={'placement','group_checkout','cancellation'}
-TABLES={'placement':'placement_reconstruction_evidence_v1',
-        'group_checkout':'group_checkout_reconstruction_evidence_v1',
-        'cancellation':'cancel_reconstruction_evidence_v1'}
+# Source registrations are protocol capabilities, not customer-specific rules.
+# The allowlist controls SQL names, evidence identity and recovery dispatch in
+# one place; source names from a journal never become arbitrary imports or SQL.
+SOURCES={
+    'placement':('placement_reconstruction_policy_v1','placement_reconstruction_evidence_v1',
+                 'backend.placement_reconstruction_evidence',('user_id','confirmation_hash'),True),
+    'group_checkout':('group_checkout_reconstruction_policy_v1','group_checkout_reconstruction_evidence_v1',
+                      'backend.group_checkout_reconstruction',('group_id','checkout_id'),True),
+    'cancellation':('cancel_reconstruction_policy_v1','cancel_reconstruction_evidence_v1',
+                    'backend.cancellation_reconstruction_evidence',('user_id','operation_id'),False),
+    'proposal':('proposal_reconstruction_policy_v1','proposal_reconstruction_evidence_v1',
+                'backend.proposal_reconstruction_evidence',('user_id','proposal_hash'),False),
+}
+TYPES=frozenset(SOURCES)
+TABLES={name:spec[1] for name,spec in SOURCES.items()}
 
 def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False)
 def digest(value):return sha256(canonical(value).encode()).hexdigest()
@@ -40,14 +52,14 @@ def enable(path,backup_path,reference,key_directory):
             if existing:
                 if tuple(existing)!=wanted:raise dest.EvidenceError('Ordered recovery policy already configured.')
                 return {'status':'ALREADY_ENABLED','coverage':'SELECTED_STREAMS_ONLY'}
-            streams=['placement','group_checkout']
-            for table in ('placement_reconstruction_policy_v1','group_checkout_reconstruction_policy_v1'):
-                if db.execute('SELECT backup_path,backup_sha256,recovery_binding FROM '+table+' WHERE id=1').fetchone()!=wanted:
-                    raise dest.EvidenceError('Both source reconstruction policies must use the same backup.')
-            cancellation=db.execute('SELECT backup_path,backup_sha256,recovery_binding FROM cancel_reconstruction_policy_v1 WHERE id=1').fetchone()
-            if cancellation:
-                if tuple(cancellation)!=wanted:raise dest.EvidenceError('Cancellation reconstruction policy must use the same backup.')
-                streams.append('cancellation')
+            streams=[]
+            for stream,(table,_,_,_,required) in SOURCES.items():
+                policy=db.execute('SELECT backup_path,backup_sha256,recovery_binding FROM '+table+' WHERE id=1').fetchone()
+                if policy is None:
+                    if required:raise dest.EvidenceError('Required source reconstruction policy is unavailable.')
+                    continue
+                if tuple(policy)!=wanted:raise dest.EvidenceError('Source reconstruction policy must use the same backup.')
+                streams.append(stream)
             with closing(restore_lab._connect(backup)) as saved:
                 if restore_lab._metadata(saved)!=(binding['deployment'],binding['database'],binding['epoch']) or saved.execute('PRAGMA integrity_check').fetchone()!=('ok',):raise dest.EvidenceError('Backup identity differs.')
                 for table in (TABLES[stream] for stream in streams):
@@ -67,8 +79,8 @@ def capture(db,kind,source_sequence,source_id,source_checksum,before,gap):
         raise dest.EvidenceError('Ordered capture unavailable.')
     enrolled=db.execute('SELECT 1 FROM ordered_reconstruction_streams_v1 WHERE source_type=?',(kind,)).fetchone()
     if not enrolled:
-        if kind!='cancellation':raise dest.EvidenceError('Ordered source enrollment unavailable.')
-        # A cancellation source configured after ordering began cannot be
+        if SOURCES[kind][4]:raise dest.EvidenceError('Ordered source enrollment unavailable.')
+        # An optional source configured after ordering began cannot be
         # retroactively treated as complete. Preserve the effect, but make
         # the unsupported interval explicit and block later reconstruction.
         gap=True
@@ -110,17 +122,11 @@ def export(path,sequence,reference,key_directory):
         try:
             source_body=json.loads(source[0])
             if digest(source_body)!=source[1] or _source_before(source_body)!=body['before']:raise ValueError()
-            if body['kind']=='placement':
-                from backend import placement_reconstruction_evidence as source_handler
-                source_id=source_handler._id(source_body['user_id'],source_body['confirmation_hash'])
-            elif body['kind']=='group_checkout':
-                from backend import group_checkout_reconstruction as source_handler
-                source_id=source_handler._id(source_body['group_id'],source_body['checkout_id'])
-            else:
-                from backend import cancellation_reconstruction_evidence as source_handler
-                source_id=source_handler._id(source_body['user_id'],source_body['operation_id'])
+            spec=SOURCES[body['kind']]
+            source_handler=import_module(spec[2])
+            source_id=source_handler._id(*(source_body[field] for field in spec[3]))
             source_gap=bool(source_body.get('coverage'))
-            unscoped=(body['kind']=='cancellation' and not db.execute(
+            unscoped=(not spec[4] and not db.execute(
                 'SELECT 1 FROM ordered_reconstruction_streams_v1 WHERE source_type=?',(body['kind'],)).fetchone())
             if source_id!=body['source_id'] or (source_gap or unscoped)!=(body['coverage']=='GAP'):raise ValueError()
         except (ValueError,TypeError,KeyError):raise dest.EvidenceError('Ordered source evidence changed.') from None
@@ -191,13 +197,8 @@ def _source_path(directory,body):
 
 
 def _dispatch(database,reference,source,backup_path,key_directory,kind):
-    if kind=='placement':
-        from backend import placement_reconstruction_evidence as handler
-    elif kind=='group_checkout':
-        from backend import group_checkout_reconstruction as handler
-    elif kind=='cancellation':
-        from backend import cancellation_reconstruction_evidence as handler
-    else:raise restore_lab.RecoveryBlocked('Ordered operation is unsupported.')
+    if kind not in SOURCES:raise restore_lab.RecoveryBlocked('Ordered operation is unsupported.')
+    handler=import_module(SOURCES[kind][2])
     return handler.reconstruct_fenced(database,reference,source,backup_path,key_directory)
 
 

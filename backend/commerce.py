@@ -10,6 +10,7 @@ from backend.dev_api import connect
 from backend import contract_recovery
 from backend.eta import dish_eta
 from backend.policy import catalog_facts, evaluate, normalize_allergen, valid_price
+from backend.search import normalized
 
 PREVIEW_TTL_SECONDS = 300
 HIGH_VALUE_PAISE = 200_000
@@ -17,11 +18,13 @@ STEP_SECONDS = 60
 STATES = ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED')
 
 def catalog_label(restaurants):
-    if restaurants and restaurants[0].get('catalog_source'):
-        return restaurants[0]['catalog_source']
-    if any('availability_source' in dish for r in restaurants for dish in r.get('dishes', [])):
-        return 'organizer-v1'
-    return 'synthetic-development-only'
+    values=[r.get('catalog_source') for r in restaurants]
+    if any(not isinstance(value,str) or not value.strip() for value in values):return 'unattributed-catalog'
+    labels=set(values)
+    if len(labels)==1:
+        label=next(iter(labels))
+        if isinstance(label,str) and label.strip():return label
+    return 'unattributed-catalog'
 
 class Rejected(Exception):
     pass
@@ -32,7 +35,9 @@ def canonical(value):
 def timestamp(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat()
 
-def setup(db_path, restaurants, source='synthetic-development-only'):
+def setup(db_path, restaurants, source=None):
+    explicit_source=source is not None
+    if source is None:source='synthetic-development-only'
     if not isinstance(source, str) or not source.strip():
         raise ValueError('Catalog source label is required')
     with closing(connect(db_path)) as db, db:
@@ -94,13 +99,12 @@ def setup(db_path, restaurants, source='synthetic-development-only'):
             db.execute("ALTER TABLE development_catalog ADD COLUMN source TEXT NOT NULL DEFAULT 'synthetic-development-only'")
             stored = db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()
             if stored:
-                old_restaurants = json.loads(stored[0])
-                inferred = ('organizer-v1' if any('availability_source' in dish
-                            for r in old_restaurants for dish in r.get('dishes', []))
-                            else 'synthetic-development-only')
-                db.execute('UPDATE development_catalog SET source=? WHERE id=1', (inferred,))
+                provenance=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_provenance'").fetchone()
+                rows=db.execute('SELECT source FROM catalog_provenance').fetchall() if provenance else []
+                known=rows[0][0] if len(rows)==1 and isinstance(rows[0][0],str) and rows[0][0].strip() else 'unattributed-catalog'
+                db.execute('UPDATE development_catalog SET source=? WHERE id=1', (known,))
         existing = db.execute('SELECT source FROM development_catalog WHERE id=1').fetchone()
-        if existing and existing[0] != source:
+        if existing and existing[0] != source and (explicit_source or existing[0]!='unattributed-catalog'):
             raise ValueError('Catalog source does not match the existing database')
         db.execute('INSERT OR IGNORE INTO development_catalog(id,restaurants,source) VALUES(1,?,?)', (canonical(restaurants), source))
         from backend import catalog_revision
@@ -118,8 +122,7 @@ def catalog(db):
     if not row:
         raise Rejected('Catalog is unavailable.')
     restaurants = json.loads(row[0])
-    source = row[1] if len(row) > 1 else ('organizer-v1' if any('availability_source' in dish
-             for r in restaurants for dish in r.get('dishes', [])) else 'synthetic-development-only')
+    source = row[1] if len(row) > 1 else 'unattributed-catalog'
     return [{**restaurant, 'catalog_source':source} for restaurant in restaurants]
 
 def profile(db, uid):
@@ -160,7 +163,7 @@ def snapshot(user, conf, items, restaurants, require_items=True):
         if not found:
             raise Rejected('A cart dish is no longer available.')
         restaurant, dish = found
-        if (restaurant.get('open') is not True or dish.get('available') is not True or restaurant['city'].casefold() != user['city'].casefold()):
+        if (restaurant.get('open') is not True or dish.get('available') is not True or normalized(restaurant['city']) != normalized(user['city'])):
             raise Rejected('Restaurant or dish is unavailable.')
         if restaurant_id is not None and restaurant_id != restaurant['id']:
             raise Rejected('Cart must contain dishes from one restaurant.')

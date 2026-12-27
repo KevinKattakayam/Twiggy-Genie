@@ -12,7 +12,9 @@ class MixedBasketHTTPTest(unittest.TestCase):
   self._journey(True,conversion=True)
  def test_final_shared_conversion_after_automatic_repair(self):
   self._journey(True,conversion='final')
- def _journey(self,automatic,conversion=False):
+ def test_individual_only_basket_can_be_repaired_after_final_conversion(self):
+  self._journey(True,conversion='final',repair_individual=True)
+ def _journey(self,automatic,conversion=False,repair_individual=False):
   with tempfile.TemporaryDirectory() as folder:
    database=str(Path(folder)/'catalog.sqlite3')
    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -101,6 +103,29 @@ class MixedBasketHTTPTest(unittest.TestCase):
      rid=rereview.json()['review_id']
      for client in (host,others[1]):self.assertEqual(client.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{rid}/approve').status_code,200)
      final=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{rid}/apply');self.assertEqual(final.status_code,200,final.text);revision=final.json()['group_revision']
+     if repair_individual:
+      converted=review['conversions'][0]['dish_id']
+      with sqlite3.connect(database) as db:
+       catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+       for restaurant in catalog:
+        dish=next((item for item in restaurant['dishes'] if item['id']==converted),None)
+        if dish:
+         replacement=copy.deepcopy(dish);replacement.update(id='unfamiliar-repair-73',name='Unfamiliar replacement');dish['available']=False
+         restaurant['dishes'].append(replacement);break
+       else:self.fail('Converted selection missing from fixture catalog')
+       db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+      self.assertNotEqual(host.post(f'/api/genie/groups/{gid}/fractional-checkout',json={'expected_revision':revision}).status_code,200)
+      found=host.post(f'/api/genie/groups/{gid}/mixed-basket/repair',json={'expected_revision':revision})
+      self.assertEqual(found.status_code,200,found.text);self.assertEqual(found.json()['status'],'PREPARED',found.text)
+      choices=found.json()['alternatives'];chosen=None
+      for option in choices:
+       view=others[1].get(url+'/'+option['review_id']).json()
+       if any(item['dish_id']=='unfamiliar-repair-73' for item in view['after_personal']):chosen=option['review_id'];break
+      self.assertIsNotNone(chosen,'No verified repair retained the participant selection')
+      self.assertEqual(host.post(url+'/'+chosen+'/approve').status_code,200)
+      self.assertEqual(host.post(url+'/'+chosen+'/apply').status_code,409)
+      self.assertEqual(others[1].post(url+'/'+chosen+'/approve').status_code,200)
+      applied=host.post(url+'/'+chosen+'/apply');self.assertEqual(applied.status_code,200,applied.text);revision=applied.json()['group_revision']
     draft=host.post(f'/api/genie/groups/{gid}/fractional-checkout',json={'expected_revision':revision});self.assertEqual(draft.status_code,200,draft.text)
     self.assertEqual(len(draft.json()['snapshot']['restaurant_partitions']),2)
     placed=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{draft.json()["checkout_id"]}/approve',json={'stage':'order'});self.assertEqual(placed.json()['status'],'COMMITTED',placed.text)
