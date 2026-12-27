@@ -19,6 +19,19 @@ class GroupTrackingStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('not public', data)
         self.assertIn('DELIVERED', data)
 
+    async def test_partition_progress_pushes_even_when_group_state_is_unchanged(self):
+        request = type('Request', (), {'is_disconnected': AsyncMock(return_value=False)})()
+        def order(state, first):
+            return {'state':state,'restaurant_orders':[
+                {'restaurant_id':'a','state':first},{'restaurant_id':'b','state':state}]}
+        with patch.object(tracking.genie,'group_authorized_call',side_effect=[
+            order('ACCEPTED','ACCEPTED'), order('ACCEPTED','PREPARING'), order('DELIVERED','DELIVERED')]), \
+             patch.object(tracking,'_wait',new=AsyncMock()):
+            response = await tracking._stream('group','order',request,'session',False)
+            data = ''.join([chunk async for chunk in response.body_iterator])
+        self.assertEqual(data.count('event: status'),3)
+        self.assertIn('PREPARING',data)
+
     async def test_revoked_session_stops_the_stream(self):
         request = type('Request', (), {'is_disconnected': AsyncMock(return_value=False)})()
         with patch.object(tracking.genie, 'group_authorized_call', side_effect=[

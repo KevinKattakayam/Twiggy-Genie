@@ -142,5 +142,16 @@ class ContinuationHTTPTest(unittest.TestCase):
                         saved = db.execute('SELECT revision,history FROM chat_continuation_v1 WHERE user_id=?', (row[0],)).fetchone()
                     self.assertGreater(saved[0], row[1])
                     self.assertEqual(saved[1], '[]')
+                    added = client.post('/api/genie/cart', json={'dish_id':first['id'],'quantity':1}).json()
+                    self.assertEqual(added['result']['status'],'OK')
+                    self.assertIn('Which cart item',chat('make it two')['text']['text'])
+                    stop()
+                    client.cookies.clear()
+                    start(client)
+                    self.assertEqual(client.post('/api/genie/login',json=credentials).status_code,200)
+                    edit = chat(first['name'])['cart_edit_review']['proposals'][0]
+                    self.assertEqual(client.get('/api/genie/state').json()['cart']['items'][0]['quantity'],1)
+                    applied = client.post('/api/genie/proposals/apply',json={'proposal_id':edit['proposal_id']}).json()
+                    self.assertEqual(applied['cart']['items'][0]['quantity'],2)
             finally:
                 stop()

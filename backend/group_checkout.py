@@ -22,6 +22,55 @@ def _child_id(parent_order_id,restaurant_id):
     return sha256(_canonical(['group-simulated-child-v1',parent_order_id,restaurant_id]).encode()).hexdigest()
 
 
+def persist_partition(db, order_id, partition, *, independent):
+    restaurant = partition['restaurant_id']
+    db.execute('INSERT INTO group_order_partitions_v1 VALUES(?,?,?,?,?)',
+               (order_id, restaurant, _child_id(order_id,restaurant),
+                partition['subtotal_paise'], _canonical(partition)))
+    if independent:
+        # All partitions share the existing cancellation window. After
+        # acceptance, the simulator advances each venue from its own schedule.
+        portions = sum(item['quantity'] for item in partition['items'])
+        step_seconds = commerce.STEP_SECONDS + min(portions, 20) * 5
+        db.execute('INSERT INTO group_restaurant_lifecycle_v1 VALUES(?,?,?)',
+                   (order_id, restaurant, step_seconds))
+
+
+def tracked_status(db, row, now):
+    order = commerce.order_status(row, now)
+    order_id, _, placed, cancelled = row
+    children = []
+    schedules = []
+    for venue, child, subtotal, step in db.execute('''
+        SELECT p.restaurant_id,p.child_order_id,p.subtotal_paise,s.step_seconds
+        FROM group_order_partitions_v1 p LEFT JOIN group_restaurant_lifecycle_v1 s
+          ON s.parent_order_id=p.parent_order_id AND s.restaurant_id=p.restaurant_id
+        WHERE p.parent_order_id=? ORDER BY p.restaurant_id
+    ''',(order_id,)):
+        step = step or commerce.STEP_SECONDS
+        times = [placed] + [placed + commerce.STEP_SECONDS + i * step
+                            for i in range(len(commerce.STATES)-1)]
+        schedules.append(times)
+        timeline = _timeline(times, now, cancelled)
+        children.append({'restaurant_id':venue,'order_id':child,'subtotal_paise':subtotal,
+                         'state':timeline[-1]['state'],'timeline':timeline,'simulated':True})
+    if schedules:
+        # A group reaches a milestone when every venue has reached it.
+        order['timeline'] = _timeline([max(times) for times in zip(*schedules)], now, cancelled)
+        order['state'] = order['timeline'][-1]['state']
+    order['restaurant_orders'] = children
+    return order
+
+
+def _timeline(times, now, cancelled):
+    effective = cancelled if cancelled is not None else now
+    timeline = [{'state':state, 'at':commerce.timestamp(at)}
+                for i, (state, at) in enumerate(zip(commerce.STATES,times)) if i == 0 or at <= effective]
+    if cancelled is not None:
+        timeline.append({'state':'CANCELLED','at':commerce.timestamp(cancelled)})
+    return timeline
+
+
 def _partition_specs(items,slots,assignment):
     """Derive locally simulated partitions and participant attribution."""
     if len(slots)!=len(assignment):raise ValueError('Incomplete group attribution')
@@ -165,9 +214,9 @@ def approve(path,uid,bearer,session,group_id,checkout_id,stage,acknowledgement=N
             approvals=[{'type':'HOST_EXPLICIT_APPROVAL','high_value':total>commerce.HIGH_VALUE_PAISE}])
         order_id=secrets.token_urlsafe(18)
         db.execute('INSERT INTO orders(id,user_id,confirmation_hash,snapshot,placed_at) VALUES(?,?,?,?,?)',(order_id,uid,row[6],row[5],now))
-        for partition in snapshot.get('restaurant_partitions',[]):
-            db.execute('INSERT INTO group_order_partitions_v1 VALUES(?,?,?,?,?)',
-                       (order_id,partition['restaurant_id'],_child_id(order_id,partition['restaurant_id']),partition['subtotal_paise'],_canonical(partition)))
+        partitions = snapshot.get('restaurant_partitions',[])
+        for partition in partitions:
+            persist_partition(db, order_id, partition, independent=len(partitions)>1)
         if db.execute('UPDATE confirmations SET consumed=1 WHERE token_hash=? AND user_id=? AND consumed=0',(row[6],uid)).rowcount!=1:
             raise groups.GroupConflict('Confirmation changed.')
         db.executemany('INSERT INTO group_order_members_v1 VALUES(?,?,?)',[(order_id,group_id,user_id) for user_id,_ in members])
@@ -213,8 +262,4 @@ def track(path,uid,group_id,order_id,*,now=None,bearer_digest=None):
             JOIN group_checkouts_v1 c ON c.order_id=o.id AND c.group_id=g.group_id
             WHERE g.group_id=? AND g.user_id=? AND o.id=?''',(group_id,uid,order_id)).fetchone()
         if not row or not _committed(db,group_id,row[4],row[0],row[5],row[6]):raise groups.GroupConflict('Order unavailable or needs reconciliation.')
-        result=commerce.order_status(row[:4],time.time() if now is None else now)
-        result['restaurant_orders']=[{'restaurant_id':restaurant,'order_id':child,'subtotal_paise':subtotal,
-                                      'state':result['state'],'simulated':True} for restaurant,child,subtotal in
-            db.execute('SELECT restaurant_id,child_order_id,subtotal_paise FROM group_order_partitions_v1 WHERE parent_order_id=? ORDER BY restaurant_id',(order_id,)).fetchall()]
-        return result
+        return tracked_status(db,row[:4],time.time() if now is None else now)

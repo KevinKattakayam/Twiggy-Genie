@@ -527,7 +527,7 @@ def _consent_catalog(catalog):
 
 def _consent_facts(payload, member_id, listings):
     """Project the obligation a participant may explicitly allow to carry."""
-    if payload.get('departure_member_id') or payload.get('host_removal') or payload.get('conversions'):
+    if payload.get('departure_member_id') == member_id:
         return None
     candidate=payload['candidate']
     personal=next((p for p in payload['after_personal'] if p['member_id']==member_id),None)
@@ -552,6 +552,8 @@ def _consent_facts(payload, member_id, listings):
         payload['bindings'],payload['account_fingerprint'],payload['previous'],
         personal,candidate['items'],candidate.get('locks',[]),candidate.get('individual_only'),
         candidate['total_paise'],partitions,safety_counts,
+        payload.get('departure_member_id'), payload.get('host_removal') is True,
+        payload.get('conversions',[]),
     )
 
 

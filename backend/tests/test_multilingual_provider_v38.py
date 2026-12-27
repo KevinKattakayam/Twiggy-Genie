@@ -20,6 +20,12 @@ import httpx,json,sys,uvicorn
 from backend import genie, provider_openai_normalized
 async def synthetic_provider(http,key,model,messages,tools):
     text=messages[-1]['content']
+    if text.startswith('चेकआउट की समीक्षा दिखाइए'):
+        assert any(tool['function']['name']=='review_checkout' for tool in tools)
+        return ({'role':'assistant','tool_calls':[{'id':'fixture-review','type':'function','function':{
+            'name':'review_checkout','arguments':json.dumps({
+                'review_quote':'चेकआउट की समीक्षा दिखाइए','unresolved_requirements':[]})}}]},
+            {'prompt_tokens':25,'completion_tokens':12})
     if 'millet' in text and ('दो सौ' in text or 'two hundred' in text):
         assert any(tool['function']['name']=='find_matching_listings' for tool in tools)
         criteria={'food_query':'millet','requested_diet':'jain','request_allergens':['sesame'],
@@ -102,7 +108,13 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
         correction = customer.post('/api/genie/chat',json={'message':'set Golden Lentil Millet to one'})
         correction.raise_for_status()
         self.assertIn('Updated', correction.text)
-        preview = post('preview')['preview']
+        checkout = customer.post('/api/genie/chat',json={'message':'चेकआउट की समीक्षा दिखाइए'})
+        checkout.raise_for_status()
+        review = next((json.loads(frame.split('\ndata: ',1)[1]) for frame in checkout.text.split('\n\n')
+                       if frame.startswith('event: checkout_review\n')),None)
+        self.assertIsNotNone(review,checkout.text)
+        self.assertEqual(review['approval'],'AWAITING_ORDER_APPROVAL')
+        preview = review['preview']
         self.assertEqual(preview['preview']['items'][0]['quantity'], 1)
         self.assertIsNone(customer.get('/api/genie/state').json()['order_id'])
         placed = post('approve', {'stage':'order', 'review_id':preview['review_id']})

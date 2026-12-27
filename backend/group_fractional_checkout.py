@@ -223,10 +223,10 @@ def approve(path,uid,bearer,session,group_id,checkout_id,stage,acknowledgement=N
         reconstruction=group_checkout_reconstruction.capture_before(db,uid,group_id,checkout_id,row[1],current,now)
         order=secrets.token_urlsafe(18)
         db.execute('INSERT INTO orders(id,user_id,confirmation_hash,snapshot,placed_at) VALUES(?,?,?,?,?)',(order,uid,row[8],row[2],now))
-        from backend.group_checkout import _child_id
-        for partition in current['snapshot'].get('restaurant_partitions',[]):
-            db.execute('INSERT INTO group_order_partitions_v1 VALUES(?,?,?,?,?)',
-                       (order,partition['restaurant_id'],_child_id(order,partition['restaurant_id']),partition['subtotal_paise'],canonical(partition)))
+        from backend.group_checkout import persist_partition
+        partitions = current['snapshot'].get('restaurant_partitions',[])
+        for partition in partitions:
+            persist_partition(db, order, partition, independent=len(partitions)>1)
         if db.execute('UPDATE confirmations SET consumed=1 WHERE token_hash=? AND user_id=? AND consumed=0',(row[8],uid)).rowcount!=1:
             raise groups.GroupConflict('Confirmation changed.')
         db.executemany('INSERT INTO group_order_members_v1 VALUES(?,?,?)',[(order,group_id,m['user_id']) for m in current['participants']])
@@ -260,9 +260,8 @@ def inspect(path,uid,group_id,checkout_id,*,bearer_digest=None,now=None):
         own_items=[{'dish_id':i['dish_id'],'quantity':i['quantity'],'unit_price_paise':prices[i['dish_id']],
                     'subtotal_paise':prices[i['dish_id']]*i['quantity']} for i in member['items']]
         own_subtotal=sum(i['subtotal_paise'] for i in own_items)+sum(share['cost_paise'] for share in own_shares)
-        order=commerce.order_status(row[4:8],time.time() if now is None else now)
-        order['restaurant_orders']=[{'restaurant_id':r,'order_id':child,'subtotal_paise':subtotal,'state':order['state'],'simulated':True}
-              for r,child,subtotal in db.execute('SELECT restaurant_id,child_order_id,subtotal_paise FROM group_order_partitions_v1 WHERE parent_order_id=? ORDER BY restaurant_id',(row[0],)).fetchall()]
+        from backend.group_checkout import tracked_status
+        order=tracked_status(db,row[4:8],time.time() if now is None else now)
         return {'status':'COMMITTED','order':order,'my_items':own_items,'my_subtotal_paise':own_subtotal,
                 'my_shared_share':({k:v for k,v in own_shares[0].items() if k!='selection_id'} if len(own_shares)==1 else None),
                 'my_shared_shares':own_shares,

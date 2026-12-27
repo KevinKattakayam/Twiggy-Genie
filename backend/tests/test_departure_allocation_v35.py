@@ -108,7 +108,10 @@ class DepartureAllocationTest(unittest.TestCase):
         self.assertEqual(views[2]['after_personal'],[{'dish_id':'d1','quantity':1,'locked':False}])
         self.assertEqual(sum(v['my_after_paise'] for v in views),views[0]['total_paise'])
         with self.assertRaises(groups.GroupConflict):groups.leave_reviewed(self.db,2,self.gid,revision,bearer_digest=self.digests[2])
-        for uid in (1,2):mixed.approve(self.db,uid,self.gid,rid,bearer_digest=self.digests[uid])
+        mixed.approve(self.db,1,self.gid,rid,allow_equivalent=True,bearer_digest=self.digests[1])
+        mixed.approve(self.db,2,self.gid,rid,bearer_digest=self.digests[2])
+        regenerated=mixed.departure_repair(self.db,2,self.gid,revision,bearer_digest=self.digests[2])
+        self.assertEqual(regenerated['alternatives'][0]['review_id'],rid)
         with self.assertRaises(groups.GroupConflict):mixed.apply(self.db,1,self.gid,rid,bearer_digest=self.digests[1])
         mixed.approve(self.db,3,self.gid,rid,bearer_digest=self.digests[3])
         revision=mixed.apply(self.db,1,self.gid,rid,bearer_digest=self.digests[1])['group_revision']

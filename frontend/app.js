@@ -1962,6 +1962,7 @@ function providerLabel(provider) {
         if(type==='meal_basket_review')await requestProposal(data.kind,null,null,Boolean(data.choices_truncated),{},data);
         if(type==='replacement_review')await requestProposal('repair',null,null,false,{},data);
         if(type==='cart_edit_review')showConversationalCartEdit(data);
+        if(type==='checkout_review' && data.status==='OK')showPreview(data.preview,data.approval);
         if(type==='compound_cart_review')showCompoundCartReview(data);
         if(type==='search_interpretation_review'){
           const panel=$('multilingual-review'),root=$('multilingual-results'),status=$('multilingual-status');

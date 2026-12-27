@@ -226,9 +226,10 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
                 if isinstance(error,restore_lab.RecoveryBlocked):raise
                 raise restore_lab.RecoveryBlocked('Group checkout preconditions differ.') from None
             db.execute('INSERT INTO orders(id,user_id,confirmation_hash,snapshot,placed_at) VALUES(?,?,?,?,?)',(order,uid,body['confirmation_hash'],old[5],body['placed_at']))
-            from backend.group_checkout import _child_id
-            for partition in facts['snapshot'].get('restaurant_partitions',[]):
-                db.execute('INSERT INTO group_order_partitions_v1 VALUES(?,?,?,?,?)',(order,partition['restaurant_id'],_child_id(order,partition['restaurant_id']),partition['subtotal_paise'],_canonical(partition)))
+            from backend.group_checkout import persist_partition
+            partitions = facts['snapshot'].get('restaurant_partitions',[])
+            for partition in partitions:
+                persist_partition(db, order, partition, independent=len(partitions)>1)
             db.executemany('INSERT INTO group_order_members_v1 VALUES(?,?,?)',[(order,group,m['user_id']) for m in facts['participants']])
             db.execute("INSERT INTO group_order_outbox_v1 VALUES(?,?,'PENDING',?)",(body['group_event_id'],order,body['placed_at']))
             new_binding=_canonical({'deployment':record['deployment'],'database':record['database'],'epoch':record['epoch']})

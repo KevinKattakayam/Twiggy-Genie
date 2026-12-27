@@ -588,6 +588,15 @@ def order_status(row, now):
         state = 'CANCELLED'
     return {'order_id':order_id, 'state':state, 'timeline':timeline, 'snapshot':json.loads(stored), 'simulated':True}
 
+
+def order_status_in_transaction(db, row, now):
+    current = order_status(row, now)
+    if current['snapshot'].get('restaurant_partitions'):
+        from backend.group_checkout import tracked_status
+        return tracked_status(db,row,now)
+    return current
+
+
 def track(db_path, uid, order_id, now=None, cancel=False, *, bearer_digest=None):
     with closing(connect(db_path)) as db, db:
         if cancel:
@@ -601,7 +610,7 @@ def track(db_path, uid, order_id, now=None, cancel=False, *, bearer_digest=None)
         row = db.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE id=? AND user_id=?', (order_id,uid)).fetchone()
         if not row:
             raise Rejected('Order not found.')
-        current = order_status(row, now)
+        current = order_status_in_transaction(db, row, now)
         if cancel:
             # An admitted identified cancellation must be reconciled under the
             # same database lock before a separate manual cancellation begins.
@@ -611,7 +620,7 @@ def track(db_path, uid, order_id, now=None, cancel=False, *, bearer_digest=None)
             if current['state'] != 'PLACED':
                 raise Rejected('Cancellation is available only while the simulated order is PLACED.')
             db.execute('UPDATE orders SET cancelled_at=? WHERE id=? AND user_id=? AND cancelled_at IS NULL', (now,order_id,uid))
-            current = order_status((row[0],row[1],row[2],now), now)
+            current = order_status_in_transaction(db, (row[0],row[1],row[2],now), now)
         from backend import order_lifecycle_outbox
         current['local_event_delivery']=order_lifecycle_outbox.status_in_transaction(db,uid,order_id)['status']
         return current
@@ -625,4 +634,4 @@ def find_order_by_confirmation(db_path, uid, confirmation_id, *, bearer_digest=N
             from backend import transaction_authority
             if not transaction_authority.valid(db,uid,bearer_digest):raise Rejected('Authorization expired or revoked.')
         row = db.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE confirmation_hash=? AND user_id=?', (digest, uid)).fetchone()
-        return order_status(row, time.time()) if row else None
+        return order_status_in_transaction(db, row, time.time()) if row else None

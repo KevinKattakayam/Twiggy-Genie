@@ -45,6 +45,18 @@ class MultiRestaurantTest(unittest.TestCase):
         self.assertEqual(len(tracked['restaurant_orders']),2)
         self.assertEqual(sum(x['subtotal_paise'] for x in tracked['restaurant_orders']),p['snapshot']['total_paise'])
         with connect(self.db) as db:
+            placed=db.execute('SELECT placed_at FROM orders WHERE id=?',(out['order_id'],)).fetchone()[0]
+            schedules=dict(db.execute('SELECT restaurant_id,step_seconds FROM group_restaurant_lifecycle_v1'))
+        self.assertEqual(len(set(schedules.values())),2)
+        between=placed + commerce.STEP_SECONDS + min(schedules.values())
+        tracked=group_checkout.track(self.db,2,self.gid,out['order_id'],now=between)
+        self.assertEqual(tracked['state'],'ACCEPTED')
+        self.assertEqual({row['state'] for row in tracked['restaurant_orders']},{'ACCEPTED','PREPARING'})
+        self.assertEqual(commerce.track(self.db,1,out['order_id'],now=between)['timeline'],tracked['timeline'])
+        completed=group_checkout.track(self.db,2,self.gid,out['order_id'],now=between+600)
+        self.assertEqual(completed['state'],'DELIVERED')
+        self.assertTrue(all(row['state']=='DELIVERED' for row in completed['restaurant_orders']))
+        with connect(self.db) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM orders').fetchone()[0],1)
             self.assertEqual(db.execute('SELECT count(*) FROM group_order_partitions_v1').fetchone()[0],2)
             db.execute('UPDATE group_order_partitions_v1 SET child_order_id=? WHERE restaurant_id=?',('synthetic-tampered-child','r2'))

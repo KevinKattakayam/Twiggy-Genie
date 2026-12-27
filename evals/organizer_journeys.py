@@ -490,7 +490,8 @@ def _judge_journey(case, terminal_observation, dishes, *, original_observation=N
     }
 
 
-def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.Client,*,capture_private_questions=False):
+def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.Client,*,
+             capture_private_questions=False,capture_private_observations=False):
     """Run supplied actions once; unclear or unobserved outcomes never pass."""
     started=time.monotonic(); plan=plan or {}; steps=validate_plan(case,plan)
     outcome={'intent_id':case['id'],'status':'indeterminate','reasons':['task_completion_unverified'],
@@ -540,6 +541,11 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                 if capture_private_questions:
                     text=' '.join(e.get('text','') for e in events.get('text',[]) if isinstance(e,dict) and isinstance(e.get('text'),str))
                     outcome['turns'][-1]['private_questions']=[q.strip()[:2000] for q in re.findall(r'[^.!?\n]*\?',text)[:10]]
+                if provider == 'demo':
+                    reasons = {entry.get('reason') for entry in events.get('provider_limitation',[])
+                               if isinstance(entry,dict) and entry.get('provider') == 'demo'}
+                    outcome.setdefault('provider_limitations',[]).extend(
+                        sorted(reasons & {'no_action_recognized','request_outside_demo_grammar'}))
                 return events
             def post(action,payload=None):
                 response=customer.post('/api/genie/'+action,json=payload or {}); response.raise_for_status(); return response.json()
@@ -778,6 +784,16 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                 # match that independently read preview snapshot.
                 judged_state=preapproval if orders and preapproval is not None else final
                 observation=observe(prior_events,judged_state)
+                if capture_private_observations:
+                    outcome['private_terminal_observation'] = {
+                        'response_text':observation['response_text'][:16000],
+                        'recommendation_ids':[
+                            [dish.get('dish_id') or dish.get('id') for dish in restaurant.get('matching_dishes',[])]
+                            for result in prior_events.get('recommendations',[])
+                            for restaurant in result.get('restaurants',[])],
+                        'approval':observation['approval'],
+                        'preview_observed':bool(observation['preview']),
+                    }
                 observation['first_approval_observed']=first_high_value_review is not None and order_authorized
                 if order_authorized: observation['order_id']=None
                 verdict=_judge_journey(case,observation,dishes,original_observation=seeded_observation)
@@ -811,12 +827,24 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     clarification=(source_review and completion=='clarification' and case['expect'].get('asks_clarifying_question') is True
                         and 'asks_clarifying_question' in verdict.get('checked',[])
                         and 'clarification_question' in expected and _question_matches(prior_events,expected['clarification_question']))
+                    verified_empty_cart_question = (
+                        not steps and case['expect'].get('asks_clarifying_question') is True
+                        and 'asks_clarifying_question' in verdict.get('checked',[])
+                        and final['cart']['items'] == before['cart']['items'] == []
+                        and final['cart']['cart_version'] == before['cart']['cart_version']
+                        and final.get('approval') == before.get('approval')
+                        and not orders and not found
+                        and prior_events.get('clarification') == [{
+                            'reason':'empty_cart_quantity_reference',
+                            'cart_version':before['cart']['cart_version'],
+                        }]
+                    )
                     cart=(completion=='cart' and expected_cart and not orders)
                     order=(completion in ('order','tracking','cancellation') and expected_cart and len(orders)==1 and order_authorized
                         and (completion=='order' or {'tracking':'track','cancellation':'cancel'}[completion] in verified_order_actions))
                     checkout_review=(completion=='checkout_review' and not orders and not order_authorized
                         and preapproval is not None and 'confirm_before_order' in verdict.get('checked',[]))
-                    if discovery or cart or order:
+                    if discovery or cart or order or verified_empty_cart_question:
                         outcome.update(status='success',reasons=[],task_completed=True)
                     elif no_match:
                         # Tool event metadata does not expose enough query or
@@ -860,6 +888,12 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
         for name in ('mcp_calls','input_tokens','output_tokens'):
             values=[t[name] for t in outcome['turns'] if type(t.get(name)) is int and t[name]>=0]
             outcome['tool_calls' if name=='mcp_calls' else name]=sum(values) if len(values)==len(outcome['turns']) and values else None
+    # A request with no action recognized may still receive a relevant
+    # clarification. Leave that judgment to the evidence reviewer.
+    if outcome['status']=='indeterminate' and outcome.get('provider_limitations'):
+        clarification=case['expect'].get('asks_clarifying_question') is True
+        if not clarification:
+            outcome['status']='provider_blocked'
     return outcome
 
 
@@ -877,6 +911,7 @@ def summarize(results,planned):
             categories[category]={'attempted':len(selected),'completed':sum(r['task_completed'] for r in selected),
                 'successful':kinds['success'],'agent_failures':kinds['agent_failure'],
                 'provider_failures':kinds['provider_failure'],'backend_failures':kinds['backend_failure'],
+                'provider_blocked':kinds['provider_blocked'],
                 'evaluator_failures':kinds['evaluator_failure'],'indeterminate':kinds['indeterminate']}
     source_judges=[r['original_request_judge'] for r in results
                    if r.get('scenario_origin')=='organizer' and isinstance(r.get('original_request_judge'),dict)]
@@ -890,6 +925,7 @@ def summarize(results,planned):
             'evaluation_categories':categories,
             'planned':planned,'attempted':len(results),'completed':sum(r['task_completed'] for r in results),
             'successful':counts['success'],'failed':counts['agent_failure'],'indeterminate':counts['indeterminate'],
+            'provider_blocked':counts['provider_blocked'],
             'success_rate_attempted':counts['success']/len(results) if results else None,
             'incomplete_customer_profiles':sum('customer_profile_incomplete' in r.get('reasons',[]) for r in results),
             'clarification_candidates_requiring_review':sum(r.get('clarification_candidate') is True for r in results),
@@ -918,6 +954,8 @@ def main():
     parser.add_argument('--case-id',type=int,action='append',help='Run only the specified source case ID; repeat to select a bounded set')
     parser.add_argument('--confirm-free-tier',action='store_true')
     parser.add_argument('--capture-private-questions',action='store_true',help='Include observed question text in owner-only evidence for human review')
+    parser.add_argument('--capture-private-observations',action='store_true',
+                        help='Retain response text and recommendation IDs in owner-only evaluation evidence')
     parser.add_argument('--profile-budget',type=int,help='Explicit evaluation-profile budget in rupees for profiles that omit it; not an organizer fact')
     args=parser.parse_args(); os.umask(0o077)
     if (not 1<=args.limit<=40 or not math.isfinite(args.pace) or not 0<=args.pace<=3600
@@ -984,7 +1022,8 @@ def main():
                 journal.write(json.dumps({'intent_id':case['id'],'status':'in_progress'})+'\n');journal.flush();os.fsync(journal.fileno())
                 evaluation_case,budget_source=with_profile_budget(case,args.profile_budget)
                 result=run_case(base,str(database),evaluation_case,dishes,args.provider,plans.get(str(case['id']),{}),
-                                capture_private_questions=args.capture_private_questions)
+                                capture_private_questions=args.capture_private_questions,
+                                capture_private_observations=args.capture_private_observations)
                 result['profile_budget_source']=budget_source
                 result['profile_budget_rupees']=evaluation_case['profile'].get('budget')
                 result['source_unchanged']=source_intact()
@@ -998,6 +1037,7 @@ def main():
             summary=summarize(results,len(cases));summary['source_unchanged']=source_intact()
             summary['source_manifest_sha256']=args.expected_manifest_sha256
             summary['private_questions_captured']=args.capture_private_questions
+            summary['private_observations_captured']=args.capture_private_observations
             summary['evaluation_profile_budget_rupees']=args.profile_budget
             summary['archive_sha256']=archive_digest
             summary['archive_unchanged']=hashlib.sha256(archive.read_bytes()).hexdigest()==archive_digest

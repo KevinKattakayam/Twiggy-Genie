@@ -45,7 +45,7 @@ def prepare(path,uid,operation_id,workflow,order_id,session_secret,bearer_token,
             return existing[1]
         if db.execute("SELECT 1 FROM order_cancellation_operations_v1 WHERE user_id=? AND order_id=? AND state IN ('PREPARED','DISPATCH_PENDING')",(uid,order_id)).fetchone():raise Conflict('An earlier cancellation requires recovery.')
         row=db.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE id=? AND user_id=?',(order_id,uid)).fetchone()
-        if not row or commerce.order_status(row,time.time())['state']!='PLACED':raise Conflict('Order cannot be cancelled.')
+        if not row or commerce.order_status_in_transaction(db,row,time.time())['state']!='PLACED':raise Conflict('Order cannot be cancelled.')
         now=time.time();db.execute('INSERT INTO order_cancellation_operations_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(uid,operation_id,workflow,order_id,digest,_binding(db),worker,fence,bearer,'PREPARED',None,now,now))
         return 'PREPARED'
 
@@ -73,15 +73,15 @@ def apply(path,uid,operation_id,workflow,order_id,*,bearer_digest=None):
         if not order:raise Conflict('Order unavailable.')
         if row[5]=='COMMITTED':
             if row[6] is None or order[3]!=row[6]:raise Conflict('Cancellation outcome requires reconciliation.')
-            return {**commerce.order_status(order,time.time()),'operation':{'id':operation_id,'status':'COMMITTED','replayed':True}}
+            return {**commerce.order_status_in_transaction(db,order,time.time()),'operation':{'id':operation_id,'status':'COMMITTED','replayed':True}}
         if row[5]!='DISPATCH_PENDING':raise Conflict('Cancellation is not dispatchable.')
         _authority(db,uid,workflow,row[2],row[3],row[4]);now=time.time()
-        if commerce.order_status(order,now)['state']!='PLACED':raise Conflict('Order cannot be cancelled.')
+        if commerce.order_status_in_transaction(db,order,now)['state']!='PLACED':raise Conflict('Order cannot be cancelled.')
         if db.execute('UPDATE orders SET cancelled_at=? WHERE id=? AND user_id=? AND cancelled_at IS NULL',(now,order_id,uid)).rowcount!=1:raise Conflict('Order changed.')
         db.execute("UPDATE order_cancellation_operations_v1 SET state='COMMITTED',cancelled_at=?,updated_at=? WHERE user_id=? AND operation_id=?",(now,now,uid,operation_id))
         from backend import cancellation_reconstruction_evidence
         cancellation_reconstruction_evidence.capture(db,uid,operation_id,workflow,order_id,order,now)
-        return {**commerce.order_status((order[0],order[1],order[2],now),now),'operation':{'id':operation_id,'status':'COMMITTED','replayed':False}}
+        return {**commerce.order_status_in_transaction(db,(order[0],order[1],order[2],now),now),'operation':{'id':operation_id,'status':'COMMITTED','replayed':False}}
 
 
 def reconcile(path,uid,operation_id):

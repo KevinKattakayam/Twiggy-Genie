@@ -33,16 +33,26 @@ class RecommendationReferences(BaseModel):
     deadline: float
 
 
+class QuantityQuestion(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    operation: Literal['add', 'set', 'subtract', 'remove']
+    quantity: int = Field(ge=0, le=20)
+    cart_version: int = Field(ge=0)
+    deadline: float
+
+
 class PendingIntent(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     budget: BudgetQuestion | None = None
     recommendations: RecommendationReferences | None = None
+    quantity: QuantityQuestion | None = None
 
 
 def capture(session, fingerprint):
     """Copy intent and server-observed references without review capabilities."""
     pending = session.get('pending_budget')
     context = session.get('recommendation_context')
+    edit = session.get('pending_quantity')
     monotonic, wall = time.monotonic(), time.time()
     budget = recommendations = None
     if (pending and not pending.get('invalidated') and pending['state_hash'] == fingerprint
@@ -54,7 +64,13 @@ def capture(session, fingerprint):
         fields = {name: context[name] for name in RecommendationReferences.model_fields if name != 'deadline'}
         recommendations = RecommendationReferences.model_validate({
             **fields, 'deadline':wall + context['expires'] - monotonic})
-    return PendingIntent(budget=budget, recommendations=recommendations)
+    quantity = None
+    if (edit and edit.get('continuation_fingerprint') == fingerprint
+            and edit['created_at'] + 300 > monotonic):
+        quantity = QuantityQuestion(
+            operation=edit['operation'], quantity=edit['quantity'], cart_version=edit['cart_version'],
+            deadline=wall + edit['created_at'] + 300 - monotonic)
+    return PendingIntent(budget=budget, recommendations=recommendations, quantity=quantity)
 
 
 def _setup(db):
@@ -100,7 +116,7 @@ def save(path, uid, expected_revision, history, *, intent=None, expected_fingerp
     stamp = time.time() if now is None else now
     history = _history(history)
     payload = history
-    if intent is not None and (intent.budget or intent.recommendations):
+    if intent is not None and (intent.budget or intent.recommendations or intent.quantity):
         payload = {'history': history, 'intent': intent.model_dump(mode='json')}
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError('Invalid revision')

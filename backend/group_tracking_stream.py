@@ -29,6 +29,7 @@ async def _stream(group_id, reference, request, cookie, fractional):
     async def events():
         current = first
         last = None
+        last_partitions = None
         for _ in range(12):
             if await request.is_disconnected():
                 return
@@ -48,9 +49,16 @@ async def _stream(group_id, reference, request, cookie, fractional):
             if last in commerce.STATES and state in commerce.STATES and commerce.STATES.index(state) < commerce.STATES.index(last):
                 yield genie.event('error', {'message':'Group order status unavailable.'})
                 return
-            if state != last:
-                yield genie.event('status', {'state':state, 'simulated':True})
+            partitions = tuple((entry['restaurant_id'],entry['state'])
+                               for entry in current.get('restaurant_orders',[]))
+            if state != last or partitions != last_partitions:
+                payload = {'state':state, 'simulated':True}
+                if partitions:
+                    payload['restaurant_orders'] = [{'restaurant_id':venue,'state':status}
+                                                    for venue,status in partitions]
+                yield genie.event('status', payload)
                 last = state
+                last_partitions = partitions
             if state in {'CANCELLED', 'DELIVERED'}:
                 return
             yield ': keep-alive\n\n'
