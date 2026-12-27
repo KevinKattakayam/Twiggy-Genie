@@ -122,6 +122,26 @@ class LearnedPreferencesTest(unittest.TestCase):
         self.assertEqual(rows[0]['spice_level'],4)
         self.assertEqual({x['candidate_id']:x['status'] for x in rows},{x['candidate_id']:x['status'] for x in baseline})
 
+    def test_explanations_reflect_only_currently_enabled_matching_signals(self):
+        import time
+        from backend import customer_preferences
+        now=time.time();learn.change(self.db,1,0,True,now=now-400)
+        self.order(1,'history-a','ck-103',now-300)
+        self.order(1,'history-b','ck-103',now-290)
+        customer_preferences.save(self.db,1,{'expected_revision':0,'enabled':True,'favorite_dish_ids':['ck-105']})
+        results={'restaurants':[{'id':'v-21','matching_dishes':[{'id':x} for x in ('ck-100','ck-103','ck-105')]}]}
+        session={'uid':1};ref=assurance.issue(self.db,session,results,now=now)
+        request={'context_id':ref['context_id'],'candidate_ids':ref['candidate_ids']}
+        rows={row['candidate_id']:row for row in assurance.verify(self.db,session,request,now=now+1)['candidates']}
+        self.assertIn('saved as a favorite',rows['ck-105']['ranking_reason'])
+        self.assertNotIn('favorite',rows['ck-103']['ranking_reason'])
+        self.assertIn('repeatedly',rows['ck-103']['ranking_reason'])
+        self.assertNotIn('repeatedly',rows['ck-100']['ranking_reason'])
+        learn.change(self.db,1,1,False,now=now+2)
+        customer_preferences.delete(self.db,1,1)
+        rows=assurance.verify(self.db,session,request,now=now+3)['candidates']
+        self.assertTrue(all('favorite' not in row['ranking_reason'] and 'history' not in row['ranking_reason'] for row in rows))
+
 class LearnedApplicationTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):fixture.PreferencesTest.setUp(self)
     def tearDown(self):fixture.PreferencesTest.tearDown(self)

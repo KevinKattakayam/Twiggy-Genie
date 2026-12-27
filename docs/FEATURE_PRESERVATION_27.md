@@ -958,3 +958,13 @@ selection departure repair, selective combined-basket approval preservation and
 group-mutation reconstruction remain open. Local HTTP tests are not real-browser
 or live-provider acceptance. M1–M6, G1–G3, B1–B4, A–M and the provisional
 226-cluster inventory remain in scope.
+
+## V29 — Recommendation explanation
+
+Eligible recommendation cards explain matching request preferences, saved
+favorites and preferences, consented order-history signals, and active context
+rules using current verified candidate facts. Conditional candidates remain
+explicitly conditional. This changes explanations only; ordering and hard
+eligibility rules remain unchanged. Withdrawal or expiration excludes the
+corresponding signals. Live provider, browser and external acceptance remain
+outstanding, as do the implementation gaps above.

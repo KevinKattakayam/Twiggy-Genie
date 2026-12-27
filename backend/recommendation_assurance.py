@@ -323,7 +323,36 @@ def verify(db_path, session, proposal, *, now=None):
         output.sort(key=preference_score)
         for row in output:
             if row['status'] in ('VERIFIED','CONDITIONAL'):
-                row['ranking_reason']=('reviewed request, context or saved preferences considered after eligibility checks' if active_context or explicit_soft else 'optional saved or consented order-history preferences after eligibility checks')
+                reasons=[]
+                cuisine=row.get('restaurant_cuisine')
+                name=row.get('restaurant_name')
+                if req and req.cuisine and not req.cuisine_hard and isinstance(cuisine,str) and req.cuisine.casefold() in cuisine.casefold():
+                    reasons.append('matches your requested cuisine preference')
+                if req and req.restaurant_requirement and not req.restaurant_hard and isinstance(name,str) and req.restaurant_requirement.casefold() in name.casefold():
+                    reasons.append('matches your requested restaurant preference')
+                if cuisines and isinstance(cuisine,str) and cuisine.casefold() in cuisines:
+                    reasons.append('matches a saved cuisine preference')
+                if row.get('candidate_id') in favorites:
+                    reasons.append('saved as a favorite dish')
+                spice=row.get('spice_level')
+                if preferences['preferred_spice'] is not None and type(spice) is int:
+                    distance=abs(spice-preferences['preferred_spice'])
+                    reasons.append('matches your saved spice preference' if distance==0 else f'listed spice differs from your saved preference by {distance}')
+                price=row.get('cart_total_if_added_paise')
+                if preferences['preferred_budget_paise'] is not None and type(price) is int and price<=preferences['preferred_budget_paise']:
+                    reasons.append('resulting food subtotal fits your saved preferred budget')
+                if active_context and isinstance(cuisine,str) and any(cuisine.casefold()==rule['cuisine'] for rule in active_context):
+                    reasons.append('matches an active context rule')
+                if inferred_cuisines and isinstance(cuisine,str) and cuisine.casefold() in inferred_cuisines:
+                    reasons.append('matches a cuisine from your eligible order history')
+                if inferred_spice is not None and type(spice) is int and spice==inferred_spice:
+                    reasons.append('matches a spice level from your eligible order history')
+                if inferred_budget is not None and type(price) is int and price<=inferred_budget:
+                    reasons.append('resulting food subtotal fits your historical median')
+                if frequent.get(row.get('candidate_id'),0):
+                    reasons.append('selected repeatedly in your eligible order history')
+                suffix=' (after eligibility checks)' if row['status']=='VERIFIED' else ' (conditional; additional review required)'
+                row['ranking_reason']=('; '.join(reasons) if reasons else 'no current ranking preference matched') + suffix
     elif proposal.ranking=='lowest_subtotal':
         output.sort(key=lambda x:({'VERIFIED':0,'CONDITIONAL':1}.get(x['status'],2), x.get('food_subtotal_paise',0),x['candidate_id']))
         for row in output:
