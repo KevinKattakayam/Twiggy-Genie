@@ -1443,6 +1443,52 @@ async def group_shared_dish_quote(group_id: str,body: SharedDishQuote,request: R
         body.dish_id,body.quantity,[share.model_dump() for share in body.shares],expected_bindings=body.expected_bindings)
 
 
+class SharedDishReview(SharedDishQuote):
+    quote_id: str = Field(min_length=64,max_length=64,pattern='^[0-9a-f]{64}$')
+    expected_bindings: dict
+
+
+@router.post('/groups/{group_id}/shared-dish/reviews')
+async def create_shared_dish_review(group_id: str,body: SharedDishReview,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_dishes.propose,twiggy_session,group_id,body.expected_revision,
+        body.dish_id,body.quantity,[share.model_dump() for share in body.shares],body.quote_id,body.expected_bindings)
+
+
+@router.get('/groups/{group_id}/shared-dish/reviews')
+async def list_shared_dish_reviews(group_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    return group_authorized_call(group_shared_dishes.list_reviews,twiggy_session,group_id)
+
+
+@router.get('/groups/{group_id}/shared-dish/reviews/{review_id}')
+async def inspect_shared_dish_review(group_id: str,review_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    return group_authorized_call(group_shared_dishes.inspect_review,twiggy_session,group_id,review_id)
+
+
+@router.post('/groups/{group_id}/shared-dish/reviews/{review_id}/approve')
+async def approve_shared_dish_review(group_id: str,review_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_dishes.approve_review,twiggy_session,group_id,review_id)
+
+
+@router.delete('/groups/{group_id}/shared-dish/reviews/{review_id}/approval')
+async def revoke_shared_dish_approval(group_id: str,review_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_dishes.revoke_approval,twiggy_session,group_id,review_id)
+
+
+@router.post('/groups/{group_id}/shared-dish/reviews/{review_id}/withdraw')
+async def withdraw_shared_dish_review(group_id: str,review_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_dishes.withdraw_review,twiggy_session,group_id,review_id)
+
+
 @router.post('/groups/{group_id}/allocation')
 async def group_allocation_plan(group_id: str,body: GroupAllocationRequest,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_allocation
