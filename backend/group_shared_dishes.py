@@ -143,7 +143,11 @@ def _review_state(db,uid,group_id,review_id,now,*,host=False):
         payload=json.loads(row[3]);groups._group(db,row[0],group_id,row[1],host=True)
         shares=[{'member_id':s['member_id'],'weight':s['weight']} for s in payload['shares']]
         current=_quote_in_transaction(db,row[0],group_id,row[1],payload['dish_id'],payload['quantity'],shares,expected_bindings=payload['bindings'])
-        if current['status']!='VERIFIED_QUOTE' or current['quote_id']!=row[2] or current!=payload:
+        replacement=payload.get('replacement')
+        if replacement:
+            prior=db.execute('SELECT quote_json FROM group_fractional_selections_v1 WHERE group_id=? AND selection_id=? AND active=1',(group_id,replacement['selection_id'])).fetchone()
+            if not prior or _replacement_details(replacement['selection_id'],json.loads(prior[0]))!=replacement:raise ValueError('Previous selection changed')
+        if current['status']!='VERIFIED_QUOTE' or current['quote_id']!=row[2] or current!={k:v for k,v in payload.items() if k!='replacement'}:
             raise ValueError('Quote changed')
     except (ValueError,KeyError,TypeError,groups.GroupConflict):
         raise groups.GroupConflict('Shared-dish review is stale. Request a new quote.') from None
@@ -169,6 +173,35 @@ def propose(path,uid,group_id,expected_revision,dish_id,quantity,shares,quote_id
                 'checkout_supported':False,'checkout_authorization':'NOT_GRANTED'}
 
 
+def _replacement_details(selection_id,payload):
+    return {'selection_id':selection_id,'dish_id':payload['dish_id'],'quantity':payload['quantity'],
+            'subtotal_paise':payload['subtotal_paise'],'shares':payload['shares']}
+
+
+def propose_replacement(path,uid,group_id,expected_revision,selection_id,dish_id,quantity,shares,quote_id,bindings,*,bearer_digest=None,now=None):
+    """Create a review that explicitly binds both old and proposed selections."""
+    import secrets,time
+    stamp=time.time() if now is None else now
+    groups._id(selection_id)
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
+        prior=db.execute('SELECT quote_json FROM group_fractional_selections_v1 WHERE group_id=? AND selection_id=? AND active=1',(group_id,selection_id)).fetchone()
+        if not prior:raise groups.GroupConflict('Shared selection unavailable.')
+        try:old=_replacement_details(selection_id,json.loads(prior[0]))
+        except (ValueError,KeyError,TypeError):raise groups.GroupConflict('Previous selection needs reconciliation.') from None
+        current=_quote_in_transaction(db,uid,group_id,expected_revision,dish_id,quantity,shares,expected_bindings=bindings)
+        if current.get('status')!='VERIFIED_QUOTE' or current.get('quote_id')!=quote_id:
+            raise groups.GroupConflict('Quote changed. Review it again.')
+        if {s['member_id'] for s in old['shares']}!={s['member_id'] for s in current['shares']}:
+            raise groups.GroupConflict('Changing participants requires a separate reviewed selection.')
+        if db.execute("SELECT count(*) FROM group_shared_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:
+            raise groups.GroupConflict('Too many pending shared-dish reviews.')
+        review=secrets.token_urlsafe(24);current['replacement']=old
+        db.execute('INSERT INTO group_shared_reviews_v1 VALUES(?,?,?,?,?,?,?,?,?)',
+                   (review,group_id,uid,expected_revision,quote_id,json.dumps(current,sort_keys=True,separators=(',',':'),ensure_ascii=False),'PREPARED',stamp+SHARED_REVIEW_TTL,stamp))
+        return {'review_id':review,'status':'PREPARED','expires_at':stamp+SHARED_REVIEW_TTL,'checkout_supported':False,'checkout_authorization':'NOT_GRANTED'}
+
+
 def inspect_review(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
     import time
     stamp=time.time() if now is None else now
@@ -177,12 +210,15 @@ def inspect_review(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         member,row,payload=_review_state(db,uid,group_id,review_id,stamp)
         approved={m for m, in db.execute('SELECT member_id FROM group_shared_review_approvals_v1 WHERE review_id=?',(review_id,)).fetchall()}
         shares=[{**s,'approved':s['member_id'] in approved,'mine':s['member_id']==member[1]} for s in payload['shares']]
+        replacement=payload.get('replacement');old_share=next((s for s in replacement['shares'] if s['member_id']==member[1]),None) if replacement else None
         return {'review_id':review_id,'status':'PREPARED','dish_id':payload['dish_id'],'quantity':payload['quantity'],
                 'unit_price_paise':payload['unit_price_paise'],'subtotal_paise':payload['subtotal_paise'],
                 'proposed_group_subtotal_paise':payload['proposed_group_subtotal_paise'],'shares':shares,
                 'approval_required':any(s['mine'] and not s['approved'] for s in shares),
                 'all_approved':all(s['approved'] for s in shares),'expires_at':row[5],
-                'portion_semantics':payload['portion_semantics'],'checkout_supported':False,'checkout_authorization':'NOT_GRANTED'}
+                'portion_semantics':payload['portion_semantics'],'checkout_supported':False,'checkout_authorization':'NOT_GRANTED',
+                'replacement':{'selection_id':replacement['selection_id'],'dish_id':replacement['dish_id'],'quantity':replacement['quantity'],
+                               'subtotal_paise':replacement['subtotal_paise'],'my_cost_paise':old_share['cost_paise'] if old_share else None} if replacement else None}
 
 
 def approve_review(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
@@ -310,6 +346,7 @@ def apply_fractional(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
             if not valid:return {'status':'STALE','selection_id':prior[0],'checkout_authorization':'NOT_GRANTED'}
             return {'status':'APPLIED','selection_id':prior[0],'group_revision':prior[2],'replayed':True,'checkout_supported':True,'checkout_authorization':'NOT_GRANTED'}
         _,row,payload=_review_state(db,uid,group_id,review_id,stamp,host=True)
+        if payload.get('replacement'):raise groups.GroupConflict('Use replacement application for this review.')
         expected={s['member_id'] for s in payload['shares']}
         approved=db.execute('''SELECT a.member_id,a.user_id,a.selection_revision,m.user_id,m.selection_revision
              FROM group_shared_review_approvals_v1 a LEFT JOIN collaborative_members_v1 m
@@ -350,6 +387,50 @@ def inspect_fractional(path,uid,group_id,*,bearer_digest=None):
                 'my_share':{'weight':own['weight'],'cost_paise':own['cost_paise']} if own else None,
                 'total_weight':sum(s['weight'] for s in payload['shares']),
                 'portion_semantics':'DECLARED_COST_WEIGHTS_NOT_NUTRITIONAL_SERVINGS',
+                'checkout_supported':True,'checkout_authorization':'NOT_GRANTED'}
+
+
+def replace_fractional(path,uid,group_id,review_id,selection_id,*,bearer_digest=None,now=None):
+    """Atomically replace one shared selection after every affected member reviews it.
+
+    This bounded repair retains the previous selection until approval and only
+    covers replacements with the same participant set. Changed participation
+    must be handled through removal and a separate reviewed selection.
+    """
+    import secrets,time
+    stamp=time.time() if now is None else now
+    groups._id(review_id);groups._id(selection_id)
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
+        prior=db.execute('SELECT quote_json FROM group_fractional_selections_v1 WHERE group_id=? AND selection_id=? AND active=1',(group_id,selection_id)).fetchone()
+        if not prior:raise groups.GroupConflict('Shared selection is unavailable.')
+        _,row,payload=_review_state(db,uid,group_id,review_id,stamp,host=True)
+        if not payload.get('replacement') or payload['replacement']['selection_id']!=selection_id:
+            raise groups.GroupConflict('Review does not authorize this replacement.')
+        try:previous=json.loads(prior[0]);old_members={s['member_id'] for s in previous['shares']}
+        except (ValueError,KeyError,TypeError):raise groups.GroupConflict('Previous selection needs reconciliation.') from None
+        expected={s['member_id'] for s in payload['shares']}
+        if old_members!=expected:
+            raise groups.GroupConflict('Changing participants requires a separate reviewed selection.')
+        approved=db.execute('''SELECT a.member_id,a.user_id,a.selection_revision,m.user_id,m.selection_revision
+             FROM group_shared_review_approvals_v1 a LEFT JOIN collaborative_members_v1 m
+             ON m.group_id=? AND m.member_id=a.member_id WHERE a.review_id=?''',(group_id,review_id)).fetchall()
+        if {a[0] for a in approved}!=expected or any(a[1]!=a[3] or a[2]!=a[4] for a in approved):
+            raise groups.GroupConflict('Every affected participant must approve the current share.')
+        if db.execute('UPDATE group_fractional_selections_v1 SET active=0 WHERE group_id=? AND selection_id=? AND active=1',(group_id,selection_id)).rowcount!=1:
+            raise groups.GroupConflict('Shared selection changed.')
+        if db.execute("UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=? AND revision=? AND state='ACTIVE'",(group_id,row[1])).rowcount!=1:
+            raise groups.GroupConflict('The group changed. Review again.')
+        newrev=row[1]+1
+        shares=[{'member_id':s['member_id'],'weight':s['weight']} for s in payload['shares']]
+        refreshed=_quote_in_transaction(db,uid,group_id,newrev,payload['dish_id'],payload['quantity'],shares)
+        fields=('dish_id','quantity','unit_price_paise','subtotal_paise','shares','existing_subtotal_paise','proposed_group_subtotal_paise')
+        if refreshed.get('status')!='VERIFIED_QUOTE' or any(refreshed.get(k)!=payload.get(k) for k in fields):
+            raise groups.GroupConflict('The shared selection changed. Review again.')
+        new_id=secrets.token_urlsafe(24)
+        db.execute('INSERT INTO group_fractional_selections_v1(selection_id,group_id,review_id,group_revision,quote_json,created_at) VALUES(?,?,?,?,?,?)',
+                   (new_id,group_id,review_id,newrev,json.dumps(refreshed,sort_keys=True,separators=(',',':'),ensure_ascii=False),stamp))
+        return {'status':'REPLACED','selection_id':new_id,'replaced_selection_id':selection_id,'group_revision':newrev,
                 'checkout_supported':True,'checkout_authorization':'NOT_GRANTED'}
 
 

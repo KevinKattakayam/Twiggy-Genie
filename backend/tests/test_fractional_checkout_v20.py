@@ -75,6 +75,54 @@ class FractionalCheckoutTests(unittest.TestCase):
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(),[])
             self.assertEqual(db.execute('SELECT count(*) FROM group_fractional_selections_v1').fetchone()[0],2)
             self.assertEqual(db.execute('SELECT count(*) FROM orders').fetchone()[0],1)
+    def test_reviewed_shared_repair_preserves_old_until_all_approve(self):
+        original=self.selection();revision=groups.inspect(self.db,1,self.gid)['revision']
+        members=groups.inspect(self.db,1,self.gid)['members']
+        shares=[{'member_id':member['member_id'],'weight':weight} for member,weight in zip(members,(3,5,7))]
+        quote=shared.quote(self.db,1,self.gid,revision,'d4',2,shares,bearer_digest=self.digests[1])
+        review=shared.propose_replacement(self.db,1,self.gid,revision,original['selection_id'],'d4',2,shares,quote['quote_id'],quote['bindings'],bearer_digest=self.digests[1])['review_id']
+        view=shared.inspect_review(self.db,2,self.gid,review,bearer_digest=self.digests[2])
+        self.assertEqual(view['replacement']['selection_id'],original['selection_id'])
+        self.assertEqual(view['replacement']['quantity'],1)
+        with self.assertRaises(groups.GroupConflict):shared.replace_fractional(self.db,1,self.gid,review,original['selection_id'],bearer_digest=self.digests[1])
+        self.assertEqual(shared.inspect_fractional(self.db,1,self.gid,bearer_digest=self.digests[1])['selection_id'],original['selection_id'])
+        for uid in (1,2,3):shared.approve_review(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        repaired=shared.replace_fractional(self.db,1,self.gid,review,original['selection_id'],bearer_digest=self.digests[1])
+        self.assertEqual(repaired['status'],'REPLACED')
+        draft=self.preview();self.assertEqual(draft['snapshot']['total_paise'],40000)
+        self.assertEqual(checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'order')['status'],'COMMITTED')
+        shares=[checkout.inspect(self.db,u,self.gid,draft['checkout_id'],bearer_digest=self.digests[u])['my_shared_share']['cost_paise'] for u in (1,2,3)]
+        self.assertEqual(sum(shares),40000)
+    def test_replacement_review_cannot_be_reused_for_another_selection(self):
+        original=self.selection();revision=groups.inspect(self.db,1,self.gid)['revision']
+        members=groups.inspect(self.db,1,self.gid)['members']
+        shares=[{'member_id':member['member_id'],'weight':1} for member in members]
+        quote=shared.quote(self.db,1,self.gid,revision,'d4',1,shares,bearer_digest=self.digests[1])
+        ordinary=shared.propose(self.db,1,self.gid,revision,'d4',1,shares,quote['quote_id'],quote['bindings'],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):shared.approve_review(self.db,uid,self.gid,ordinary,bearer_digest=self.digests[uid])
+        with self.assertRaises(groups.GroupConflict):shared.replace_fractional(self.db,1,self.gid,ordinary,original['selection_id'],bearer_digest=self.digests[1])
+    def test_repair_unavailable_shared_dish_with_unfamiliar_catalog_item(self):
+        import copy,json
+        original=self.selection()
+        with connect(self.db) as db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            dish=next(d for r in catalog for d in r['dishes'] if d['id']=='d4')
+            replacement=copy.deepcopy(dish);replacement['id']='unfamiliar-shared-dish';replacement['name']='Unfamiliar shared dish';replacement['price_paise']=21803
+            dish['available']=False
+            next(r for r in catalog if dish in r['dishes'])['dishes'].append(replacement)
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(commerce.canonical(catalog),))
+        self.assertEqual(shared.inspect_fractional(self.db,1,self.gid,bearer_digest=self.digests[1])['status'],'STALE')
+        with self.assertRaises(groups.GroupConflict):self.preview()
+        revision=groups.inspect(self.db,1,self.gid)['revision'];members=groups.inspect(self.db,1,self.gid)['members']
+        shares=[{'member_id':member['member_id'],'weight':weight} for member,weight in zip(members,(2,5,9))]
+        quote=shared.quote(self.db,1,self.gid,revision,replacement['id'],1,shares,bearer_digest=self.digests[1])
+        self.assertEqual(quote['status'],'VERIFIED_QUOTE')
+        review=shared.propose_replacement(self.db,1,self.gid,revision,original['selection_id'],replacement['id'],1,shares,quote['quote_id'],quote['bindings'],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):shared.approve_review(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        shared.replace_fractional(self.db,1,self.gid,review,original['selection_id'],bearer_digest=self.digests[1])
+        draft=self.preview();self.assertEqual(draft['snapshot']['items'][0]['dish_id'],replacement['id'])
+        self.assertEqual(draft['snapshot']['total_paise'],21803)
+        self.assertEqual(checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'order')['status'],'COMMITTED')
     def test_retirement_migration_preserves_existing_checkout_evidence(self):
         import sqlite3
         from pathlib import Path

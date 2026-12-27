@@ -2282,6 +2282,16 @@ function providerLabel(provider) {
             }catch(_){quoteResult.append(node('p','Review could not be created or the quote changed. Check the group before trying again.','fine'));}
             finally{requestReview.disabled=created;}};
           quoteResult.append(requestReview);
+          const replaceReview=node('button','Review replacement of active shared dish','secondary');replaceReview.type='button';
+          replaceReview.onclick=async()=>{replaceReview.disabled=true;try{
+            const old=await fetch(`/api/genie/groups/${encodeURIComponent(state.group_id)}/shared-dish/selection`,{cache:'no-store'});
+            if(!old.ok)throw Error();const selected=await old.json();
+            if(!['ACTIVE','STALE'].includes(selected.status)||typeof selected.selection_id!=='string')throw Error();
+            const saved=await post(`groups/${encodeURIComponent(state.group_id)}/shared-dish/replacement-reviews`,{...body,selection_id:selected.selection_id,quote_id:result.quote_id,expected_bindings:result.bindings});
+            if(saved.status!=='PREPARED')throw Error();
+            quoteResult.append(node('p','Replacement review created. All affected participants must approve before the host applies it. The current shared dish stays in place until then.','fine'));
+          }catch(_){quoteResult.append(node('p','Replacement review unavailable. Check the active selection, participant shares and current group state.','fine'));}finally{replaceReview.disabled=false;}};
+          quoteResult.append(replaceReview);
           if(body.shares.reduce((sum,share)=>sum+share.weight,0)===body.quantity){
             const propose=node('button','Propose whole purchased units','secondary');propose.type='button';
             quoteResult.append(node('p','The weights add up to the quantity, so each weight can represent whole purchased units. This is not a nutritional serving size. Participants must review and approve the group proposal before the host can apply it.','fine'),propose);
@@ -2306,6 +2316,9 @@ function providerLabel(provider) {
       if(scope!==currentCartScope||!groupReady()||groupState.group_id!==state.group_id)return;
       sharedReviews.replaceChildren(node('p',`Planning review ${value.status}. This review does not change the basket or authorize checkout.`, 'fine'),
         node('p',`${groupDishLabel(value.dish_id)} × ${value.quantity} · subtotal ${money(value.subtotal_paise)}`));
+      if(value.replacement){let detail=`This replaces ${groupDishLabel(value.replacement.dish_id)} × ${value.replacement.quantity}.`;
+        if(value.replacement.my_cost_paise!==null)detail+=` Your previous share was ${money(value.replacement.my_cost_paise)}.`;
+        sharedReviews.append(node('p',detail,'fine'));}
       const own=(value.shares||[]).find(share=>share.mine);
       if(own)sharedReviews.append(node('p',`Your cost share ${money(own.cost_paise)}${own.approved?' · approved':''}. Cost weights are not nutritional serving sizes.`, 'fine'));
       if(value.approval_required){const approve=node('button','Approve my planning share','secondary');approve.type='button';approve.onclick=async()=>{approve.disabled=true;try{
@@ -2318,8 +2331,8 @@ function providerLabel(provider) {
       if(state.role==='HOST' && value.all_approved){
         const apply=node('button','Apply approved shared selection','secondary');apply.type='button';apply.onclick=async()=>{
           if(!groupReady()||scope!==currentCartScope)return;apply.disabled=true;
-          try{const result=await post(sharedBase+'/'+encodeURIComponent(id)+'/apply');
-            if(result.status!=='APPLIED')throw Error();await showGroup(state.group_id);
+          try{const result=value.replacement ? await post(sharedBase+'/'+encodeURIComponent(id)+'/replace',{selection_id:value.replacement.selection_id}) : await post(sharedBase+'/'+encodeURIComponent(id)+'/apply');
+            if(result.status!==(value.replacement?'REPLACED':'APPLIED'))throw Error();await showGroup(state.group_id);
             $('group-status').textContent='Shared selection applied. Review a separate checkout before ordering.';
           }catch(_){$('group-status').textContent='The selection could not be applied. Check the group and approvals before retrying.';}
           finally{apply.disabled=false;}

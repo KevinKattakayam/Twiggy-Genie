@@ -1495,6 +1495,30 @@ class SharedDishReview(SharedDishQuote):
     expected_bindings: dict
 
 
+class SharedDishReplacementReview(SharedDishReview):
+    selection_id: str = Field(min_length=20,max_length=80)
+
+
+@router.post('/groups/{group_id}/shared-dish/replacement-reviews')
+async def create_shared_replacement_review(group_id: str,body: SharedDishReplacementReview,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_dishes.propose_replacement,twiggy_session,group_id,body.expected_revision,
+        body.selection_id,body.dish_id,body.quantity,[share.model_dump() for share in body.shares],body.quote_id,body.expected_bindings)
+
+
+class SharedDishReplacementApply(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    selection_id: str = Field(min_length=20,max_length=80)
+
+
+@router.post('/groups/{group_id}/shared-dish/reviews/{review_id}/replace')
+async def apply_shared_replacement(group_id: str,review_id: str,body: SharedDishReplacementApply,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_dishes.replace_fractional,twiggy_session,group_id,review_id,body.selection_id)
+
+
 @router.post('/groups/{group_id}/shared-dish/whole-units/propose')
 async def propose_shared_whole_units(group_id: str,body: SharedDishReview,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_shared_dishes
