@@ -275,3 +275,90 @@ def propose_whole_units(path,uid,bearer,group_id,expected_revision,dish_id,quant
         return {**result,'shared_dish_id':dish_id,'additional_quantity':quantity,
                 'additional_subtotal_paise':quoted['subtotal_paise'],'unit_allocation':quoted['shares'],
                 'portion_semantics':'WHOLE_CATALOG_UNITS_NOT_NUTRITIONAL_SERVINGS'}
+
+
+def _fractional_current(db,group_id,host_uid,selection_revision,review_id,payload):
+    try:
+        shares=[{'member_id':s['member_id'],'weight':s['weight']} for s in payload['shares']]
+        current=_quote_in_transaction(db,host_uid,group_id,selection_revision,payload['dish_id'],payload['quantity'],shares,expected_bindings=payload['bindings'])
+        approvals=db.execute("""SELECT a.member_id,a.user_id,a.selection_revision,m.user_id,m.selection_revision
+             FROM group_shared_review_approvals_v1 a LEFT JOIN collaborative_members_v1 m
+             ON m.group_id=? AND m.member_id=a.member_id WHERE a.review_id=?""",(group_id,review_id)).fetchall()
+        return (current==payload and current.get('status')=='VERIFIED_QUOTE'
+                and {a[0] for a in approvals}=={s['member_id'] for s in payload['shares']}
+                and all(a[1]==a[3] and a[2]==a[4] for a in approvals))
+    except (groups.GroupConflict,ValueError,TypeError,KeyError):return False
+
+
+def apply_fractional(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
+    """Apply a fully approved shared selection, without authorizing checkout.
+
+    Until a fractional-aware checkout is available a group can keep one active
+    selection. Existing checkout must fence this state; the host can remove it.
+    """
+    import secrets,time
+    stamp=time.time() if now is None else now
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
+        groups._id(review_id)
+        prior=db.execute('SELECT selection_id,review_id,group_revision,quote_json FROM group_fractional_selections_v1 WHERE group_id=?',(group_id,)).fetchone()
+        if prior:
+            group=groups._group(db,uid,group_id,host=True)
+            if prior[1]!=review_id:raise groups.GroupConflict('Remove the active shared selection before applying another.')
+            try:valid=group[1]==prior[2] and _fractional_current(db,group_id,uid,prior[2],review_id,json.loads(prior[3]))
+            except (ValueError,TypeError,json.JSONDecodeError):valid=False
+            if not valid:return {'status':'STALE','selection_id':prior[0],'checkout_authorization':'NOT_GRANTED'}
+            return {'status':'APPLIED','selection_id':prior[0],'group_revision':prior[2],'replayed':True,'checkout_authorization':'NOT_GRANTED'}
+        _,row,payload=_review_state(db,uid,group_id,review_id,stamp,host=True)
+        expected={s['member_id'] for s in payload['shares']}
+        approved=db.execute('''SELECT a.member_id,a.user_id,a.selection_revision,m.user_id,m.selection_revision
+             FROM group_shared_review_approvals_v1 a LEFT JOIN collaborative_members_v1 m
+             ON m.group_id=? AND m.member_id=a.member_id WHERE a.review_id=?''',(group_id,review_id)).fetchall()
+        if ({a[0] for a in approved}!=expected or any(a[1]!=a[3] or a[2]!=a[4] for a in approved)):
+            raise groups.GroupConflict('Every affected participant must approve the current share.')
+        changed=db.execute("UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=? AND revision=? AND state='ACTIVE'",(group_id,row[1])).rowcount
+        if changed!=1:raise groups.GroupConflict('The group changed. Review again.')
+        newrev=row[1]+1
+        shares=[{'member_id':s['member_id'],'weight':s['weight']} for s in payload['shares']]
+        refreshed=_quote_in_transaction(db,uid,group_id,newrev,payload['dish_id'],payload['quantity'],shares)
+        fields=('dish_id','quantity','unit_price_paise','subtotal_paise','shares','existing_subtotal_paise','proposed_group_subtotal_paise')
+        if refreshed.get('status')!='VERIFIED_QUOTE' or any(refreshed.get(k)!=payload.get(k) for k in fields):
+            raise groups.GroupConflict('The shared selection changed. Review again.')
+        selection=secrets.token_urlsafe(24)
+        db.execute('INSERT INTO group_fractional_selections_v1 VALUES(?,?,?,?,?,?)',
+                   (selection,group_id,review_id,newrev,json.dumps(refreshed,sort_keys=True,separators=(',',':'),ensure_ascii=False),stamp))
+        return {'status':'APPLIED','selection_id':selection,'group_revision':newrev,'replayed':False,
+                'checkout_supported':False,'checkout_authorization':'NOT_GRANTED'}
+
+
+def inspect_fractional(path,uid,group_id,*,bearer_digest=None):
+    """Expose aggregate details and only the requesting member's allocation."""
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
+        group=groups._group(db,uid,group_id)
+        member=db.execute('SELECT member_id FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',(group_id,uid)).fetchone()
+        row=db.execute('SELECT selection_id,group_revision,quote_json,review_id FROM group_fractional_selections_v1 WHERE group_id=?',(group_id,)).fetchone()
+        if not row:return {'status':'NONE'}
+        try:
+            payload=json.loads(row[2])
+            valid=group[1]==row[1] and _fractional_current(db,group_id,group[0],row[1],row[3],payload)
+        except (groups.GroupConflict,ValueError,TypeError,KeyError,json.JSONDecodeError):valid=False
+        if not valid:return {'status':'STALE','selection_id':row[0],'checkout_authorization':'NOT_GRANTED'}
+        own=next((s for s in payload['shares'] if s['member_id']==member[0]),None)
+        return {'status':'ACTIVE','selection_id':row[0],'group_revision':row[1],'dish_id':payload['dish_id'],
+                'quantity':payload['quantity'],'subtotal_paise':payload['subtotal_paise'],
+                'my_share':{'weight':own['weight'],'cost_paise':own['cost_paise']} if own else None,
+                'total_weight':sum(s['weight'] for s in payload['shares']),
+                'portion_semantics':'DECLARED_COST_WEIGHTS_NOT_NUTRITIONAL_SERVINGS',
+                'checkout_supported':False,'checkout_authorization':'NOT_GRANTED'}
+
+
+def remove_fractional(path,uid,group_id,expected_revision,selection_id,*,bearer_digest=None):
+    """Host can resolve an active or stale fractional selection without checkout."""
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
+        groups._group(db,uid,group_id,expected_revision,host=True);groups._id(selection_id)
+        if db.execute('DELETE FROM group_fractional_selections_v1 WHERE group_id=? AND selection_id=?',(group_id,selection_id)).rowcount!=1:
+            raise groups.GroupConflict('Shared selection is unavailable.')
+        db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
+        return {'status':'REMOVED','group_revision':expected_revision+1,'checkout_authorization':'NOT_GRANTED'}

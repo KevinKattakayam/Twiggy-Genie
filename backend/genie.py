@@ -1484,6 +1484,26 @@ async def inspect_shared_dish_review(group_id: str,review_id: str,twiggy_session
     return group_authorized_call(group_shared_dishes.inspect_review,twiggy_session,group_id,review_id)
 
 
+@router.post('/groups/{group_id}/shared-dish/reviews/{review_id}/apply')
+async def apply_fractional_selection(group_id: str,review_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_dishes.apply_fractional,twiggy_session,group_id,review_id)
+
+
+@router.get('/groups/{group_id}/shared-dish/selection')
+async def inspect_fractional_selection(group_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    return group_authorized_call(group_shared_dishes.inspect_fractional,twiggy_session,group_id)
+
+
+@router.post('/groups/{group_id}/shared-dish/selection/{selection_id}/remove')
+async def remove_fractional_selection(group_id: str,selection_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_dishes.remove_fractional,twiggy_session,group_id,body.expected_revision,selection_id)
+
+
 @router.post('/groups/{group_id}/shared-dish/reviews/{review_id}/approve')
 async def approve_shared_dish_review(group_id: str,review_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_shared_dishes
