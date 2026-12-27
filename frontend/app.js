@@ -2485,6 +2485,10 @@ function providerLabel(provider) {
             await showGroup(state.group_id);announce('Lock updated. Review the basket again before checkout.');
           }catch(_){announce('Lock could not be changed. Refresh the group and review.');}finally{lock.disabled=false;}};basketArea.append(lock);}}
       if(state.role==='HOST'){
+        const repair=node('button','Find a verified basket repair','secondary');repair.type='button';repair.onclick=async()=>{repair.disabled=true;try{
+          const result=await post(basketBase+'/repair',{expected_revision:groupState.revision});
+          announce(result.status==='PREPARED'?'Repair review created. Open combined basket reviews for participant approval.':result.message||'No verified repair found.');
+        }catch(_){announce('Repair could not be checked. Refresh the group and review its requirements.');}finally{repair.disabled=false;}};basketArea.append(repair);
         const remove=node('button','Remove combined shared basket','secondary');remove.type='button';remove.onclick=async()=>{try{
           await post(`groups/${encodeURIComponent(state.group_id)}/shared-dish/selection/${encodeURIComponent(value.basket_id)}/remove`,{expected_revision:groupState.revision});await showGroup(state.group_id);
         }catch(_){announce('Could not remove the basket. Refresh and review.');}};basketArea.append(remove);

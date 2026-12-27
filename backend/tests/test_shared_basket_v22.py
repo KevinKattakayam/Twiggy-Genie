@@ -8,6 +8,25 @@ class BasketTests(unittest.TestCase):
         fixture.GroupCheckoutTest.setUp(self)
         self.digests={uid:sha256(fixture.TOKENS[uid].encode()).hexdigest() for uid in (1,2,3)}
     def tearDown(self):fixture.GroupCheckoutTest.tearDown(self)
+    def test_auto_repair_never_changes_a_locked_unavailable_dish(self):
+        import json
+        from backend.dev_api import connect
+        state=groups.inspect(self.db,1,self.gid);members=[m['member_id'] for m in state['members']]
+        item={'selection_id':None,'dish_id':'d4','quantity':1,'shares':[{'member_id':members[0],'weight':1},{'member_id':members[1],'weight':3}]}
+        review=basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        current=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        selected=basket.inspect_active(self.db,1,self.gid,bearer_digest=self.digests[1])['items'][0]
+        owner=next(uid for uid in (1,2,3) if basket.inspect_active(self.db,uid,self.gid,bearer_digest=self.digests[uid])['items'][0]['my_share'])
+        locked=basket.set_lock(self.db,owner,self.gid,current['group_revision'],selected['selection_id'],True,bearer_digest=self.digests[owner])
+        with connect(self.db) as db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            next(d for r in catalog for d in r['dishes'] if d['id']=='d4')['available']=False
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+        result=basket.repair(self.db,1,self.gid,locked['group_revision'],bearer_digest=self.digests[1])
+        self.assertEqual(result['status'],'NEEDS_CUSTOMER_DECISION');self.assertNotIn('review_id',result)
+        with self.assertRaises(groups.GroupConflict):basket.repair(self.db,2,self.gid,locked['group_revision'],bearer_digest=self.digests[2])
+
     def test_two_shared_dishes_and_personal_checkout(self):
         state=groups.inspect(self.db,1,self.gid)
         groups.select(self.db,1,self.gid,state['revision'],state['selection_revision'],[{'dish_id':'d4','quantity':1,'locked':True}])

@@ -843,3 +843,18 @@ open. The current shared basket bounds remain 20 selections and 20 purchased
 units. M1–M6, G1–G3, B1–B4, A–M and the provisional 226-cluster inventory remain
 in scope. Local synthetic tests do not establish live-provider or real-browser
 acceptance.
+
+## V26 — Bounded shared-basket repair (partial)
+
+The host can request a catalog-driven repair of an active combined shared
+basket. The search retains purchased quantities and share weights, uses current
+catalog and participant eligibility, checks the complete basket and locks, and
+creates an ordinary revision-bound review. All participants must still approve;
+application and checkout use the existing transactional paths. This searches
+dish substitutions only: it does not alter individual selections, shares or
+membership. It does not establish global optimality. At most 512 candidate
+checks and 500 combined baskets are considered, and search completeness is
+reported conservatively. An unavailable locked selection requires customer
+action. Active-selection departure, selective approvals and automated changes
+to individual selections or shares remain open. Existing 20-selection and
+20-purchased-unit bounds remain in force.

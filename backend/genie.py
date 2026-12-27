@@ -1660,6 +1660,13 @@ async def create_shared_basket_review(group_id: str,body: SharedBasketReview,req
     return group_authorized_call(group_shared_basket.propose,twiggy_session,group_id,body.expected_revision,[item.model_dump() for item in body.items])
 
 
+@router.post('/groups/{group_id}/shared-basket/repair')
+async def repair_shared_basket(group_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_basket
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_basket.repair,twiggy_session,group_id,body.expected_revision)
+
+
 @router.get('/groups/{group_id}/shared-basket/reviews')
 async def list_shared_basket_reviews(group_id: str,twiggy_session: str | None=Cookie(default=None)):
     from backend import group_shared_basket

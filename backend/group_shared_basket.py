@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import closing
 from hashlib import sha256
 import json
+import heapq
 import secrets
 import time
 from backend import collaborative_groups as groups, commerce, group_shared_dishes as shared, request_intelligence
@@ -114,11 +115,78 @@ def propose(path,uid,group_id,revision,items,*,bearer_digest=None,now=None):
             if ident in seen:raise groups.GroupConflict('Duplicate shared selection.')
             seen.add(ident);request.append({**raw,'selection_id':ident})
         computed=_compute(db,uid,group_id,revision,request)
-        payload={'schema':SCHEMA,'basket':computed,'previous':{'selection_id':previous[0],'digest':sha256(previous[1].encode()).hexdigest()} if previous else None}
-        if db.execute("SELECT count(*) FROM group_shared_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:raise groups.GroupConflict('Too many pending reviews.')
-        review=secrets.token_urlsafe(24);fingerprint=digest(payload)
-        db.execute('INSERT INTO group_shared_reviews_v1 VALUES(?,?,?,?,?,?,?,?,?)',(review,group_id,uid,revision,fingerprint,canonical(payload),'PREPARED',stamp+shared.SHARED_REVIEW_TTL,stamp))
-        return {'review_id':review,'status':'PREPARED','total_paise':computed['total_paise'],'checkout_authorization':'NOT_GRANTED'}
+        return _create_review(db,uid,group_id,revision,previous,computed,stamp)
+
+
+def _create_review(db,uid,group_id,revision,previous,computed,stamp):
+    payload={'schema':SCHEMA,'basket':computed,'previous':{'selection_id':previous[0],'digest':sha256(previous[1].encode()).hexdigest()} if previous else None}
+    if db.execute("SELECT count(*) FROM group_shared_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:raise groups.GroupConflict('Too many pending reviews.')
+    review=secrets.token_urlsafe(24);fingerprint=digest(payload)
+    db.execute('INSERT INTO group_shared_reviews_v1 VALUES(?,?,?,?,?,?,?,?,?)',(review,group_id,uid,revision,fingerprint,canonical(payload),'PREPARED',stamp+shared.SHARED_REVIEW_TTL,stamp))
+    return {'review_id':review,'status':'PREPARED','total_paise':computed['total_paise'],'checkout_authorization':'NOT_GRANTED'}
+
+
+def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
+    """Create a verified review from bounded, current catalog-driven alternatives.
+
+    The search changes dish identities only: quantities, participant weights and
+    all participant-owned locks remain fixed. It never grants checkout authority.
+    """
+    stamp=time.time() if now is None else now
+    candidate_limit=512; combination_limit=500
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
+        groups._group(db,uid,group_id,revision,host=True)
+        previous=_active(db,group_id)
+        if not previous:raise groups.GroupConflict('No combined basket to repair.')
+        try:
+            saved=json.loads(previous[1]);old=saved['items'] if saved.get('schema')==SCHEMA else [{**saved,'selection_id':previous[0]}]
+            items=_request_items(old)
+            if not 1<=len(items)<=20:raise ValueError()
+        except (TypeError,ValueError,KeyError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
+        locks=_locks(db,group_id);locked={entry['selection_id'] for entry in locks}
+        catalog=commerce.catalog(db);counts=Counter(d['id'] for r in catalog for d in r['dishes'])
+        candidates=sorted(dish for dish,count in counts.items() if count==1)
+        options=[];checks=0;incomplete=any(count!=1 for count in counts.values());unknown=False
+        per_selection=max(1,candidate_limit//len(items))
+        for item in items:
+            ordered=[item['dish_id']] if item['selection_id'] in locked else [item['dish_id']]+[dish for dish in candidates if dish!=item['dish_id']]
+            valid=[]
+            for position,dish in enumerate(ordered):
+                if position>=per_selection:incomplete=True;break
+                checks+=1
+                try:quote=shared._quote_in_transaction(db,uid,group_id,revision,dish,item['quantity'],item['shares'])
+                except groups.GroupConflict:unknown=True;continue
+                if quote.get('status')=='VERIFIED_QUOTE':valid.append(dish)
+                elif quote.get('status') in ('UNKNOWN','STALE'):unknown=True
+            if not valid:
+                return {'status':'NEEDS_CUSTOMER_DECISION' if locked or unknown else 'NO_VERIFIED_ALTERNATIVE',
+                    'search_complete':not incomplete and not unknown,'candidate_checks':checks,'combinations_checked':0,
+                    'message':'No verified basket was found. Check locks, participant requirements, individual selections and catalog facts.',
+                    'checkout_authorization':'NOT_GRANTED'}
+            options.append(valid)
+        def priority(indices):
+            return (sum(options[i][n]!=items[i]['dish_id'] for i,n in enumerate(indices)),indices)
+        start=(0,)*len(items);heap=[priority(start)];seen={start};tested=0
+        while heap and tested<combination_limit:
+            _,indices=heapq.heappop(heap);tested+=1
+            proposed=[{**item,'dish_id':options[i][indices[i]]} for i,item in enumerate(items)]
+            try:computed=_compute(db,uid,group_id,revision,proposed)
+            except groups.GroupConflict:computed=None
+            if computed is not None:
+                review=_create_review(db,uid,group_id,revision,previous,computed,stamp)
+                return {**review,'search_complete':False,'candidate_checks':checks,'combinations_checked':tested,
+                    'changed_selections':sum(proposed[i]['dish_id']!=items[i]['dish_id'] for i in range(len(items))),
+                    'message':'A current verified basket is ready for every participant to review. Costs may have changed.'}
+            for i,index in enumerate(indices):
+                if index+1<len(options[i]):
+                    nxt=indices[:i]+(index+1,)+indices[i+1:]
+                    if nxt not in seen:seen.add(nxt);heapq.heappush(heap,priority(nxt))
+        complete=not heap and not incomplete and not unknown
+        return {'status':'NO_VERIFIED_ALTERNATIVE' if complete and not locks else 'NEEDS_CUSTOMER_DECISION',
+                'search_complete':complete,'candidate_checks':checks,'combinations_checked':tested,
+                'message':'No verified basket was found within this search. Check locks, budgets and participant requirements.',
+                'checkout_authorization':'NOT_GRANTED'}
 
 def _review(db,uid,group_id,review_id,now,host=False):
     groups._id(group_id);groups._id(review_id)
