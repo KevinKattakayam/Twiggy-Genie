@@ -8,7 +8,7 @@ from backend.policy import normalize_allergen
 
 class CombinedRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    budget_text: str = Field(min_length=1, max_length=200)
+    budget_text: str = Field(max_length=200)
     food: FoodContinuation
 
 
@@ -60,7 +60,7 @@ def has_qualitative_spice(message: str) -> bool:
     return bool(SPICE.search(message)) and explicit_spice_bounds(message) is None
 
 
-def extract(message: str) -> CombinedRequest | None:
+def extract(message: str, *, allow_without_budget=False) -> CombinedRequest | None:
     budgets = list(BUDGET.finditer(message))
     etas = list(ETA.finditer(message))
     allergens = list(ALLERGEN.finditer(message))
@@ -69,7 +69,7 @@ def extract(message: str) -> CombinedRequest | None:
     contexts = list(CATALOG_CONTEXT.finditer(message))
     spices = list(SPICE.finditer(message))
     spice_ranges,spice_mins,spice_maxes = _spice_matches(message)
-    if not 1 <= len(budgets) <= 2 or len(etas) > 1 or len(quantities) > 1 or len(contexts) > 1 or len(spices) > 1 or len(spice_ranges) > 1 or len(spice_mins) > 1 or len(spice_maxes) > 1:
+    if not int(not allow_without_budget) <= len(budgets) <= 2 or len(etas) > 1 or len(quantities) > 1 or len(contexts) > 1 or len(spices) > 1 or len(spice_ranges) > 1 or len(spice_mins) > 1 or len(spice_maxes) > 1:
         return None
     if not (etas or allergens or quantities or contexts or spices or spice_ranges or spice_mins or spice_maxes):
         return None  # Existing literal continuation remains authoritative.

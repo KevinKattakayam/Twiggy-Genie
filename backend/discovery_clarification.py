@@ -13,6 +13,10 @@ PRIORITY = ('allergens', 'diet', 'negation', 'correction', 'reference', 'deliver
             'quantity', 'budget_scope', 'qualitative_spice', 'other')
 
 
+class AnswerConflict(ValueError):
+    """A recognised answer conflicts with the current search scope."""
+
+
 class PendingDiscovery(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True, allow_inf_nan=False)
     criteria: food_continuation.FoodContinuation
@@ -50,7 +54,7 @@ QUESTIONS = {
     'budget_scope': ('Is that budget for the whole order or for each dish?',
                      'यह बजट पूरे ऑर्डर का है या हर डिश का?',
                      'Budget poore order ka hai ya har dish ka?'),
-    'qualitative_spice': ('What listed spice level or range from 1 to 5 should I use?',
+    'qualitative_spice': ('What numeric level or range from 1 to 5 should I use for spice?',
                           '1 से 5 तक तीखेपन का कौन सा स्तर या दायरा रखें?',
                           '1 se 5 tak kaunsa spice level ya range rakhein?'),
 }
@@ -101,16 +105,36 @@ def cancelled(message):
     return budget_intent.scope_answer(message) == 'cancel' and message.casefold().strip().rstrip('.!?।') != 'no'
 
 
-def answer(pending, message, *, known_allergens):
-    """Apply one explicit answer and preserve every unrelated typed criterion.
+def start_qualitative_search(message, city):
+    """Recover a literal discovery frame that the order-budget parser cannot handle."""
+    text=unicodedata.normalize('NFC',message)
+    if not re.match(r'(?i)^\s*(?:find|show|search\s+for|recommend)\b',text):
+        return None
+    text=re.sub(r'(?i)^\s*recommend\b','find',text)
+    # Treat only the exact saved city as implicit search context. Any other
+    # location remains in the input and cannot be silently dropped.
+    text=re.sub(r'(?i)\bin\s+'+re.escape(unicodedata.normalize('NFC',city))+r'(?![\w-])',' ',text)
+    text=re.sub(r'(?i)(?<=\d)\s+rupees?\b','',text)
+    parsed=combined_request.extract(text,allow_without_budget=True)
+    if parsed is None or not parsed.food.spice_required:
+        return None
+    food=parsed.food
+    if food.food_query in {'meal','meals','options'}:
+        food=food.model_copy(update={'food_query':''})
+    if not parsed.budget_text:
+        return food
+    budget=budget_intent.interpret_budget(parsed.budget_text)
+    if not budget or budget.continuation_required or budget.direction or budget.clear_per_item_budget:
+        return None
+    if budget.reason=='scope_needed':
+        return food.model_copy(update={'budget_paise':budget.pending_amount_paise,'budget_scope':'unknown'})
+    changes=_budget_patch(food,parsed.budget_text)
+    return food.model_copy(update=changes) if changes else None
 
-    A correction or arbitrary statement cannot silently remove a hard rule.
-    Unrecognized answers leave the question pending.
-    """
-    reason = pending.unresolved[0]
+
+def _answer_field(criteria, reason, message, known_allergens):
     text = ' '.join(unicodedata.normalize('NFC', message).casefold().split()).rstrip('.!?।').strip()
     changes = {}
-    criteria = pending.criteria
     if reason == 'budget_scope':
         scope = budget_intent.scope_answer(text)
         if criteria.budget_paise is not None and scope in ('whole', 'item'):
@@ -129,7 +153,7 @@ def answer(pending, message, *, known_allergens):
         if quantity is not None:
             changes['quantity'] = quantity
     elif reason == 'delivery_time':
-        bound = re.fullmatch(r'(?:at most |maximum |अधिकतम |zyada se zyada )?(\d{1,4})'
+        bound = re.fullmatch(r'(?:at most |within |maximum |अधिकतम |zyada se zyada )?(\d{1,4})'
                              r'(?:\s*(?:mins?|minutes?|मिनट))?', text)
         if bound and int(bound[1]) <= 1440:
             limit = int(bound[1])
@@ -137,10 +161,15 @@ def answer(pending, message, *, known_allergens):
     elif reason == 'qualitative_spice':
         explicit = combined_request.explicit_spice_bounds(text)
         if explicit is None:
-            level = re.fullmatch(r'(?:spice level |तीखापन |मिर्च स्तर )?([1-5१-५])'
-                                 r'(?:\s*(?:-|to|से)\s*([1-5१-५]))?', text)
+            level = re.fullmatch(r'(?:spice(?: levels?)? |तीखापन |मिर्च स्तर )?([1-5१-५])'
+                                 r'(?:\s*(-|to|से|or|या)\s*([1-5१-५]))?', text)
             if level:
-                explicit = (int(level[1]), int(level[2])) if level[2] else (int(level[1]), int(level[1]))
+                low=int(level[1]); high=int(level[3]) if level[3] else low
+                if level[2] in ('or','या') and abs(low-high)==1:
+                    low,high=sorted((low,high))
+                elif level[2] in ('or','या') or low>high:
+                    return None  # Noncontiguous options are not a range.
+                explicit=low,high
         if explicit is not None:
             low, high = explicit
             minima = [value for value in (low, criteria.min_spice_level) if value is not None]
@@ -174,4 +203,85 @@ def answer(pending, message, *, known_allergens):
             changes[field] = reference[2].strip()
     if not changes:
         return None
-    return food_continuation.FoodContinuation.model_validate(criteria.model_dump() | changes), pending.unresolved[1:]
+    return changes
+
+
+def _budget_patch(criteria, clause):
+    parsed=budget_intent.interpret_budget(clause)
+    if not parsed or parsed.continuation_required or parsed.direction or parsed.clear_per_item_budget:
+        return None
+    if parsed.reason=='scope_needed':
+        scope=criteria.budget_scope or 'unknown'
+        limit=parsed.pending_amount_paise
+    elif parsed.status=='review':
+        scope='food_subtotal' if parsed.budget_paise is not None else 'per_item'
+        limit=parsed.budget_paise if scope=='food_subtotal' else parsed.per_item_budget_paise
+    else:
+        return None
+    if criteria.budget_scope not in (None,'unknown',scope):
+        raise AnswerConflict('The budget scope conflicts with the earlier search.')
+    return {'budget_scope':scope,'budget_paise':min(limit,criteria.budget_paise)
+            if criteria.budget_paise is not None else limit}
+
+
+def answer(pending, message, *, known_allergens, city=None):
+    """Consume every clause, keeping earlier limits when a reply is less strict."""
+    from backend.search import normalized
+    criteria=pending.criteria
+    remaining=list(pending.unresolved)
+    # Keep numeric grouping commas. Conjunctions within a single recognised
+    # clause (such as an allergen list or a spice range) stay intact.
+    parts=re.split(r'(?<!\d),|,(?!\d)|;',message.strip())
+    if len(parts)>12:
+        return None
+    used=set()
+    while parts:
+        clause=re.sub(r'(?i)^\s*(?:(?:and|with|also)\s+)+','',parts.pop(0)).strip()
+        if not clause:
+            return None
+        # Scope-only replies use the earlier amount. Explicit amount and scope
+        # may accompany a different question, such as the spice level.
+        changes=_budget_patch(criteria,clause)
+        reason='budget_scope' if changes else None
+        if not changes:
+            location=re.fullmatch(r'(?i)(?:in|city\s*:)\s*(.{1,120}?)\s*[.!?]?$',clause)
+            if location:
+                if city is not None and normalized(location[1])==normalized(city):
+                    continue
+                # A location clause can be followed by another explicit
+                # requirement without a comma.
+                split=re.split(r'(?i)\s+(?:and|with|also)\s+',clause,maxsplit=1)
+                if len(split)==2 and len(parts)+len(used)<12:
+                    parts[:0]=split
+                    continue
+                raise AnswerConflict('Search uses your saved city. Update your delivery location or reply with your saved city.')
+            for field in dict.fromkeys([*remaining,'qualitative_spice','diet','allergens','quantity','delivery_time']):
+                # Optional clauses need an explicit label so a bare numeral
+                # cannot become an unrequested quantity or delivery time.
+                if field not in remaining and (
+                    field=='quantity' and not food_continuation.portion_answer(clause) or
+                    field=='delivery_time' and not re.search(r'(?i)\b(?:minutes?|mins?)\b|मिनट',clause) or
+                    field=='qualitative_spice' and not re.search(r'(?i)\bspice\b|तीखापन|मिर्च',clause)):
+                    continue
+                if field=='allergens' and field not in remaining and not re.match(
+                        r'(?i)^(?:exclude|avoid|without|no|allergens?\s*:|एलर्जी\s*:)',clause):
+                    continue
+                changes=_answer_field(criteria,field,clause,known_allergens)
+                if changes:
+                    reason=field
+                    break
+        if not changes:
+            split=re.split(r'(?i)\s+(?:and|with|also)\s+',clause,maxsplit=1)
+            if len(split)==2 and len(parts)+len(used)<12:
+                parts[:0]=split
+                continue
+            return None
+        if reason in used:
+            return None
+        criteria=food_continuation.FoodContinuation.model_validate(criteria.model_dump() | changes)
+        used.add(reason)
+        if reason in remaining:
+            remaining.remove(reason)
+    if criteria.budget_scope=='unknown' and 'budget_scope' not in remaining:
+        remaining.append('budget_scope')
+    return (criteria,remaining) if used else None

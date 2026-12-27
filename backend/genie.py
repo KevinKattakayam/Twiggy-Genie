@@ -4688,7 +4688,9 @@ async def run_typed_discovery(s, mcp, message, intent, unresolved, language, *, 
         if proposals.clarification_fingerprint(DB, s['uid']) != fingerprint:
             raise ValueError('Search details changed')
         intent, unresolved = discovery_clarification.assess(intent, unresolved, cart)
-        quantity_confirmed = bool(pending and (pending.quantity_confirmed or pending.unresolved[0] == 'quantity'))
+        quantity_confirmed = bool(pending and (pending.quantity_confirmed
+            or intent.quantity!=pending.criteria.quantity
+            or ('quantity' in pending.unresolved and 'quantity' not in unresolved)))
         if unresolved:
             saved = discovery_clarification.PendingDiscovery(
                 criteria=intent, unresolved=unresolved, fingerprint=fingerprint,
@@ -5908,6 +5910,21 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 yield event('done', {'provider':'application','mcp_calls':0})
                 return
             discovery = s.get('pending_discovery')
+            legacy_budget = s.get('pending_budget')
+            legacy_food = legacy_budget.get('food_intent') if legacy_budget else None
+            legacy_compound = (not discovery and legacy_food and legacy_food.spice_required and
+                budget_intent.scope_answer(body.message) is None and
+                re.search(r'(?i)\bspice\b|तीखापन|मिर्च',body.message) and
+                budget_intent.pending_is_valid(legacy_budget,s['uid'],time.monotonic()) and
+                not legacy_budget.get('invalidated') and
+                legacy_budget['state_hash']==proposals.clarification_fingerprint(DB,s['uid']))
+            if legacy_compound:
+                discovery=discovery_clarification.PendingDiscovery(
+                    criteria=legacy_food.model_copy(update={'budget_paise':legacy_budget['amount_paise'],
+                                                         'budget_scope':'unknown'}),
+                    unresolved=['budget_scope','qualitative_spice'],fingerprint=legacy_budget['state_hash'],
+                    deadline=time.time()+max(0,legacy_budget['expires_at']-time.monotonic()),
+                    language=discovery_clarification.language_for(body.message))
             if discovery:
                 if (discovery.deadline <= time.time()
                         or discovery.fingerprint != proposals.clarification_fingerprint(DB, s['uid'])):
@@ -5917,21 +5934,28 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                     s.pop('pending_discovery', None)
                     text = 'Search cancelled.'
                 else:
-                    known_allergens = set()
-                    if discovery.unresolved[0] == 'allergens':
-                        from backend.policy import allergen_aliases
-                        known_allergens.update(allergen_aliases().values())
-                        with closing(connect(DB)) as db:
+                    from backend.policy import allergen_aliases
+                    known_allergens = set(allergen_aliases().values())
+                    with closing(connect(DB)) as db:
+                        city=commerce.profile(db,s['uid'])['city']
+                        if 'allergens' in discovery.unresolved or re.search(
+                                r'(?i)\b(?:exclude|avoid|without|no|allergens?)\b|एलर्जी',body.message):
                             known_allergens.update(
                                 normalize_allergen(name) for restaurant in commerce.catalog(db)
                                 for dish in restaurant['dishes'] for name in dish.get('allergens') or []
                                 if isinstance(name, str) and name.strip())
+                    text = discovery_clarification.question(discovery)
                     try:
                         answer = discovery_clarification.answer(discovery, body.message,
-                                                                 known_allergens=known_allergens)
+                                                                 known_allergens=known_allergens,city=city)
+                    except discovery_clarification.AnswerConflict as error:
+                        text=str(error)
+                        answer=None
                     except ValueError:
                         answer = None
                     if answer is not None:
+                        if legacy_compound:
+                            s.pop('pending_budget',None)
                         metrics = {'provider':'application', 'mcp_calls':0}
                         marker = CHAT_METRICS.set(metrics)
                         try:
@@ -5947,7 +5971,6 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             CHAT_METRICS.reset(marker)
                         yield event('done', metrics)
                         return
-                    text = discovery_clarification.question(discovery)
                 remember_chat_turn(s,body.message,text)
                 yield event('text', {'text':text})
                 yield event('done', {'provider':'application','mcp_calls':0})
@@ -6360,6 +6383,14 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                         return
                     if budget_error:
                         yield event('text', {'text':budget_error})
+                    elif (combined is None and not pending_budget and not pending_quantity
+                          and combined_request.has_qualitative_spice(body.message)
+                          and (candidate := discovery_clarification.start_qualitative_search(
+                              body.message,s['profile']['city'])) is not None):
+                        async with aclosing(run_typed_discovery(s,mcp,body.message,candidate,[],
+                                discovery_clarification.language_for(body.message))) as turn:
+                            async for kind,data in turn:
+                                yield event(kind,data)
                     elif constrained_browse is not None:
                         # A bounded user-authored literal frame is interpreted
                         # by the server. Search and clarification never edit
