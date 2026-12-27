@@ -78,7 +78,11 @@ def propose(path,uid,group_id,revision,items,*,bearer_digest=None,now=None):
         previous=_active(db,group_id);old_ids=set()
         if previous:
             try:
-                old=json.loads(previous[1]);old_ids={i['selection_id'] for i in old['items']} if old.get('schema')==SCHEMA else {previous[0]}
+                old=json.loads(previous[1]);old_items=old['items'] if old.get('schema')==SCHEMA else [{**old,'selection_id':previous[0]}]
+                old_ids={i['selection_id'] for i in old_items}
+                former={share['member_id'] for item in old_items for share in item['shares']}
+                current={member_id for member_id, in db.execute('SELECT member_id FROM collaborative_members_v1 WHERE group_id=?',(group_id,))}
+                if not former<=current:raise groups.GroupConflict('Previous participants are unavailable to review the change.')
             except (ValueError,KeyError,TypeError):raise groups.GroupConflict('Existing selection needs reconciliation.') from None
         if not isinstance(items,list):raise groups.GroupConflict('Invalid shared basket.')
         request=[];seen=set()

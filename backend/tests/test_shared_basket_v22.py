@@ -65,4 +65,17 @@ class BasketTests(unittest.TestCase):
         with self.assertRaises(groups.GroupConflict):checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'high_value',step['total_paise']-1)
         placed=checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'high_value',step['total_paise'])
         self.assertEqual(placed['status'],'COMMITTED')
+
+    def test_former_participant_cannot_have_cost_silently_redistributed(self):
+        state=groups.inspect(self.db,1,self.gid)
+        shares=[{'member_id':m['member_id'],'weight':1} for m in state['members']]
+        item={'selection_id':None,'dish_id':'d4','quantity':1,'shares':shares}
+        review=basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        removed=next(member['member_id'] for member in state['members'] if not member['mine'])
+        groups.remove_member(self.db,1,self.gid,removed,applied['group_revision'],bearer_digest=self.digests[1])
+        state=groups.inspect(self.db,1,self.gid)
+        item['shares']=[{'member_id':member['member_id'],'weight':1} for member in state['members']]
+        with self.assertRaises(groups.GroupConflict):basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])
 if __name__=='__main__':unittest.main()
