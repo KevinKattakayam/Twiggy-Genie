@@ -22,9 +22,14 @@ class Operation(BaseModel):
         return self
 
 
+class ResolvedOperation(Operation):
+    target_id: str | None = None
+    replacement_id: str | None = None
+
+
 class Intent(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
-    operations: list[Operation] = Field(min_length=1, max_length=8)
+    operations: list[ResolvedOperation] = Field(min_length=1, max_length=8)
     requirements: FoodContinuation | None = None
 
 
@@ -41,7 +46,7 @@ class ModelDraft(BaseModel):
 
 
 MODEL_TOOL = {'type':'function','function':{'name':'review_compound_cart',
-    'description':'Interpret every explicitly requested cart edit for customer review. Quote exact customer words for each edit. Use exact dish names from those words, or quote a pronoun whose antecedent the application can independently resolve. Use increase or decrease for changes relative to the existing quantity, and set for an absolute quantity. For restrictions, quote the entire explicit restriction phrase. List ambiguity or unsupported requirements as unresolved. Never apply or approve changes.',
+    'description':'Interpret all requested cart edits for customer review, including a single edit referencing a recommendation. Quote the exact words of each edit and the exact item name, pronoun, or option number phrase. Never supply a dish ID. Use increase or decrease for relative quantities and set for absolute quantities. Quote the entire restriction or condition. List unsupported requirements as unresolved. Never approve changes.',
     'parameters':ModelDraft.model_json_schema()}}
 
 
@@ -67,6 +72,17 @@ _GLUE = set(('please the to with from my cart of portion portions plate plates s
              'मात्रा हिस्सा हिस्से परोस प्लेट जगह बदले कीजिए').split())
 _CONNECTORS = set('and then aur phir please could would can you me और फिर कृपया'.split())
 _REFERENCES = set('it that this isko ise yeh ye इसे इसको उसको उसे यह ये वह वो'.split())
+
+
+def contains_condition(text):
+    return bool(set(_words(text.casefold())) & {'if','unless','provided','agar','yadi','अगर','यदि'})
+
+
+def condition_on_cart_action(text):
+    words = set(_words(text.casefold()))
+    return contains_condition(text) and any(words & actions for actions in _OPERATION_WORDS.values())
+
+
 # Word boundaries must include combining marks, e.g. Devanagari vowel signs.
 def _words(value):
     word = []
@@ -78,6 +94,20 @@ def _words(value):
             word.clear()
     if word:
         yield ''.join(word)
+
+
+def verify_checkout_evidence(message, quote):
+    """Confirm intent to inspect checkout without dropping a condition or edit."""
+    from backend.search import normalized
+    quote = quote.strip()
+    if not quote or quote not in message:
+        raise ValueError('Missing checkout evidence')
+    words = set(_words(normalized(message)))
+    objects = set('checkout cart basket order total subtotal चेकआउट कार्ट ऑर्डर कुल टोटल'.split())
+    actions = set('review preview show check see समीक्षा दिखाओ दिखाएं दिखाइए बताओ बताइए dikhao dikhaao dikhaie batao'.split())
+    glue = set('can could may i we you please me my the before a for of mujhe mera meri ka ki ko karein करें का की को मेरा मेरी मुझे जरा ज़रा कृपया'.split())
+    if not (objects & words and actions & words) or words - (objects | actions | glue):
+        raise ValueError('Checkout request contains unrepresented intent')
 
 
 def _evidence_span(message, evidence, cursor):
@@ -137,7 +167,32 @@ def _verify_operation_words(operation, residue, quantity):
         raise ValueError('Operation contains unrepresented requirements')
 
 
-def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None):
+def recommendation_position(text, count):
+    """Interpret only explicit ordinal or option references, using visible order."""
+    from backend.search import normalized
+    text = normalized(text)
+    if text in _REFERENCES:
+        if count != 1:
+            raise ValueError('Ambiguous recommendation')
+        return 0
+    ordinal_words = {
+        'first':1, 'second':2, 'third':3, 'fourth':4, 'fifth':5,
+        'पहला':1, 'पहली':1, 'दूसरा':2, 'दूसरी':2, 'तीसरा':3, 'तीसरी':3,
+        'pehla':1, 'pehli':1, 'dusra':2, 'doosra':2, 'teesra':3,
+    }
+    parts = list(_words(text))
+    selectors = {'option', 'choice', 'one', 'विकल्प', 'वाला', 'वाली', 'wala', 'wali'}
+    words = [word for word in parts if word not in selectors]
+    explicit = bool(set(parts) & selectors)
+    if len(words)==1 and words[0] in ordinal_words:
+        return ordinal_words[words[0]] - 1
+    if len(words)==1 and explicit and words[0].isdecimal():
+        return int(words[0]) - 1
+    return None
+
+
+def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None,
+                         resolve_recommendation=None):
     """Verify full evidence coverage, operation direction and unique references."""
     from backend.search import normalized
     if not isinstance(message, str) or not isinstance(current_items, list):
@@ -163,16 +218,27 @@ def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None
             entity_spans.append(_literal_span(text, normalized(replacement), entity_spans[0][1]))
         _verify_operation_words(item.operation, _hide_spans(text, entity_spans), item.quantity)
 
-        if normalized(target) in _REFERENCES:
+        target_id = replacement_id = None
+        if item.operation == 'add' and resolve_recommendation:
+            resolved = resolve_recommendation(target)
+            if resolved:
+                target, target_id = resolved
+        elif normalized(target) in _REFERENCES:
             matches = ([entry for entry in current_items if entry.get('dish_id') == referenced_dish_id]
                        if referenced_dish_id is not None else current_items)
             if len(matches) != 1:
                 raise ValueError('Ambiguous reference')
             target = matches[0].get('name')
+            target_id = matches[0].get('dish_id')
             if not isinstance(target, str) or not target.strip():
                 raise ValueError('Reference unavailable')
-        operations.append(Operation(operation=item.operation, target=target,
-                                    quantity=item.quantity, replacement=replacement))
+        if replacement and resolve_recommendation:
+            resolved = resolve_recommendation(replacement)
+            if resolved:
+                replacement, replacement_id = resolved
+        operations.append(ResolvedOperation(operation=item.operation, target=target,
+            quantity=item.quantity, replacement=replacement, target_id=target_id,
+            replacement_id=replacement_id))
 
     requirements = None
     if draft.requirements_evidence is not None:
@@ -183,7 +249,8 @@ def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None
         if any(start < right and left < end for left, right in spans):
             raise ValueError('Overlapping requirement evidence')
         # Only deterministic, narrowing constraints can enter the transaction.
-        checked = extract('add 1 placeholder and ' + evidence)
+        condition = re.sub(r'(?i)^\s*only\s+if\s+', '', evidence)
+        checked = extract('add 1 placeholder and ' + condition)
         if checked is None or checked.requirements is None or len(checked.operations) != 1:
             raise ValueError('Unverified requirements')
         requirements = checked.requirements
@@ -258,7 +325,7 @@ def extract(message):
         # Extra qualifiers must never become silently ignored catalog names.
         if any(re.search(r'(?i)\b(?:without|avoid|except|budget|under|below|within|allerg\w*|spic\w*|diet\w*|or|but|also)\b|₹', x)
                for x in (target, replacement or '')): return None
-        try: output.append(Operation(operation=kind,target=target.strip(),quantity=quantity,replacement=replacement.strip() if replacement else None))
+        try: output.append(ResolvedOperation(operation=kind,target=target.strip(),quantity=quantity,replacement=replacement.strip() if replacement else None))
         except ValueError: return None
     if not output:return None
     if allergens:requirements['request_allergens']=sorted(set(allergens))

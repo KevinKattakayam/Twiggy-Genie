@@ -136,12 +136,60 @@ def propose(path,uid,group_id,revision,items,*,bearer_digest=None,now=None):
         return _create_review(db,uid,group_id,revision,previous,computed,stamp)
 
 
-def _create_review(db,uid,group_id,revision,previous,computed,stamp):
+def _create_review(db,uid,group_id,revision,previous,computed,stamp,*,departure=None,expires_at=None):
     payload={'schema':SCHEMA,'basket':computed,'previous':{'selection_id':previous[0],'digest':sha256(previous[1].encode()).hexdigest()} if previous else None}
+    if departure:
+        payload['departure_consent']=departure
     if db.execute("SELECT count(*) FROM group_shared_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:raise groups.GroupConflict('Too many pending reviews.')
     review=secrets.token_urlsafe(24);fingerprint=digest(payload)
-    db.execute('INSERT INTO group_shared_reviews_v1 VALUES(?,?,?,?,?,?,?,?,?)',(review,group_id,uid,revision,fingerprint,canonical(payload),'PREPARED',stamp+shared.SHARED_REVIEW_TTL,stamp))
+    expiry=stamp+shared.SHARED_REVIEW_TTL if expires_at is None else min(expires_at,stamp+shared.SHARED_REVIEW_TTL)
+    db.execute('INSERT INTO group_shared_reviews_v1 VALUES(?,?,?,?,?,?,?,?,?)',(review,group_id,uid,revision,fingerprint,canonical(payload),'PREPARED',expiry,stamp))
     return {'review_id':review,'status':'PREPARED','total_paise':computed['total_paise'],'checkout_authorization':'NOT_GRANTED'}
+
+
+def carry_departure_consent(db,host,group_id,revision,member_id,*,host_removal,stamp):
+    """Seed a fresh review inside the verified membership-change transaction."""
+    from backend import group_mixed_basket as mixed
+    previous=_active(db,group_id)
+    if not previous:
+        return None
+    source=db.execute('''SELECT review_id,payload,payload_sha256,expires_at
+        FROM group_mixed_reviews_v1 WHERE group_id=? AND basket_id=? AND result_revision=?
+        AND state='COMMITTED' AND expires_at>?''',(group_id,previous[0],revision-1,stamp)).fetchone()
+    if not source:
+        return None
+    source_id,raw,checksum,expiry=source
+    try:
+        payload=json.loads(raw)
+        if (digest(payload)!=checksum or payload.get('departure_member_id')!=member_id
+                or (payload.get('host_removal') is True)!=host_removal):
+            return None
+        saved=json.loads(previous[1])
+        current=_compute(db,host,group_id,revision,_request_items(saved['items']),
+                         allow_empty=saved.get('individual_only') is True)
+        # Only membership and revision may differ in this transaction. The
+        # new review binds current policy and every remaining member again.
+        if {k:v for k,v in saved.items() if k!='bindings'} != {
+                k:v for k,v in current.items() if k!='bindings'}:
+            return None
+        listings=mixed._consent_catalog(commerce.catalog(db))
+        approvals=db.execute('''SELECT a.member_id,a.user_id,m.selection_revision
+            FROM group_mixed_approvals_v1 a
+            JOIN group_mixed_consent_scope_v1 s ON s.review_id=a.review_id AND s.member_id=a.member_id
+            JOIN collaborative_members_v1 m ON m.group_id=? AND m.member_id=a.member_id AND m.user_id=a.user_id
+            WHERE a.review_id=? AND a.payload_sha256=? AND s.scope='EQUIVALENT'
+            AND a.selection_revision=m.selection_revision''',(group_id,source_id,checksum)).fetchall()
+        eligible=[entry for entry in approvals if mixed.unchanged_departure_obligation(payload,entry[0],listings)]
+        if not eligible:
+            return None
+        review=_create_review(db,host,group_id,revision,previous,current,stamp,expires_at=expiry,
+            departure={'source_review_id':source_id,'source_payload_sha256':checksum,
+                       'members':sorted(entry[0] for entry in eligible)})
+    except (ValueError,TypeError,KeyError,groups.GroupConflict):
+        return None
+    db.executemany('INSERT INTO group_shared_review_approvals_v1 VALUES(?,?,?,?,?)',
+                   [(review['review_id'],member,user,rev,stamp) for member,user,rev in eligible])
+    return review['review_id']
 
 
 def rereview_current(path,uid,group_id,revision,*,bearer_digest=None,now=None):
@@ -163,6 +211,15 @@ def rereview_current(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             current={member for member, in db.execute('SELECT member_id FROM collaborative_members_v1 WHERE group_id=?',(group_id,))}
             if any(share['member_id'] not in current for item in items for share in item['shares']):raise ValueError()
             computed=_compute(db,uid,group_id,revision,items,allow_empty=saved.get('individual_only') is True)
+            candidates=db.execute('''SELECT review_id,quote_json FROM group_shared_reviews_v1
+                WHERE group_id=? AND group_revision=? AND state='PREPARED' AND expires_at>?''',
+                (group_id,revision,stamp)).fetchall()
+            for review_id,raw in candidates:
+                candidate=json.loads(raw)
+                if candidate.get('departure_consent') and candidate.get('basket') == computed:
+                    _review(db,uid,group_id,review_id,stamp,host=True)
+                    return {'review_id':review_id,'status':'PREPARED','total_paise':computed['total_paise'],
+                            'checkout_authorization':'NOT_GRANTED'}
         except (ValueError,TypeError,KeyError,groups.GroupConflict):
             raise groups.GroupConflict('The saved basket needs explicit repair before review.') from None
         return _create_review(db,uid,group_id,revision,previous,computed,stamp)

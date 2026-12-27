@@ -20,6 +20,20 @@ import httpx,json,sys,uvicorn
 from backend import genie, provider_openai_normalized
 async def synthetic_provider(http,key,model,messages,tools):
     text=messages[-1]['content']
+    if text.startswith('थोड़ा कम तीखा दिखाइए'):
+        data={'refine_previous':True,'criteria':{'max_spice_level':2},'unresolved':[]}
+        return ({'role':'assistant','tool_calls':[{'id':'fixture-refine','type':'function','function':{
+            'name':'find_matching_listings','arguments':json.dumps(data)}}]},
+            {'prompt_tokens':24,'completion_tokens':9})
+    if text.startswith('पहला विकल्प दो जोड़िए'):
+        assert any(tool['function']['name']=='review_compound_cart' for tool in tools)
+        data={'operations':[{'operation':'add','target':'पहला विकल्प','quantity':2,
+                              'evidence':'पहला विकल्प दो जोड़िए'}]}
+        if 'only if under ₹400 total' in text:
+            data['requirements_evidence']='only if under ₹400 total'
+        return ({'role':'assistant','tool_calls':[{'id':'fixture-ref','type':'function','function':{
+            'name':'review_compound_cart','arguments':json.dumps(data,ensure_ascii=False)}}]},
+            {'prompt_tokens':22,'completion_tokens':10})
     if text.startswith('चेकआउट की समीक्षा दिखाइए'):
         assert any(tool['function']['name']=='review_checkout' for tool in tools)
         return ({'role':'assistant','tool_calls':[{'id':'fixture-review','type':'function','function':{
@@ -79,7 +93,7 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
         self.assertEqual(customer.get('/api/genie/state').json()['cart']['items'], [])
         return cards['grounded_evidence'], dishes[0]['id']
 
-    def finish_reviewed_order(self, customer, evidence, dish_id):
+    def finish_reviewed_order(self, customer, evidence, dish_id, restart):
         def post(path, body=None):
             response = customer.post('/api/genie/' + path, json=body)
             response.raise_for_status()
@@ -98,13 +112,28 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
         applied = post('proposals/apply', {'proposal_id':review['proposals'][0]['proposal_id']})
         self.assertEqual(applied['status'], 'OK')
         self.assertFalse(applied['cart']['items'])
-        current = applied['continuation']['grounded_evidence']
-        selection = post('recommendations/selection/review', {
-            'context_id':current['context_id'], 'candidate_id':dish_id, 'quantity':2,
-            'expected_cart_version':current['cart_version'],
-        })
-        applied = post('proposals/apply', {'proposal_id':selection['proposals'][0]['proposal_id']})
+        original = 'पहला विकल्प दो जोड़िए'
+        omitted = customer.post('/api/genie/chat',json={'message':original+' अगर गरम हो'})
+        omitted.raise_for_status()
+        self.assertNotIn('event: compound_cart_review',omitted.text)
+        self.assertFalse(customer.get('/api/genie/state').json()['cart']['items'])
+        response = customer.post('/api/genie/chat',json={'message':original+' only if under ₹400 total'})
+        selection = next((json.loads(frame.split('\ndata: ',1)[1]) for frame in response.text.split('\n\n')
+                          if frame.startswith('event: compound_cart_review\n')),None)
+        self.assertIsNotNone(selection,response.text)
+        before_restart = selection['proposals'][0]['proposal_id']
+        restart()
+        self.assertEqual(post('proposals/apply', {'proposal_id':before_restart})['status'],'REJECTED')
+        self.assertFalse(customer.get('/api/genie/state').json()['cart']['items'])
+        response = customer.post('/api/genie/chat',json={'message':'/resume'})
+        resumed = next((json.loads(frame.split('\ndata: ',1)[1]) for frame in response.text.split('\n\n')
+                        if frame.startswith('event: compound_cart_review\n')),None)
+        self.assertIsNotNone(resumed,response.text)
+        proposal = resumed['proposals'][0]['proposal_id']
+        self.assertNotEqual(proposal,before_restart)
+        applied = post('proposals/apply', {'proposal_id':proposal})
         self.assertEqual([(item['dish_id'],item['quantity']) for item in applied['cart']['items']], [(dish_id,2)])
+        self.assertEqual(applied['cart']['constraints']['budget_paise'],39999)
         correction = customer.post('/api/genie/chat',json={'message':'set Golden Lentil Millet to one'})
         correction.raise_for_status()
         self.assertIn('Updated', correction.text)
@@ -154,7 +183,31 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
                     else:
                         self.fail('Application not ready')
                     profile = {'diet': 'veg', 'allergens': ['peanut'], 'city': 'Mysuru', 'budget': 1000}
-                    self.assertEqual(owner.post('/api/genie/session', json=profile).status_code, 200)
+                    credentials={'username':'reviewed_chat_customer','password':'test-only-password'}
+                    self.assertEqual(owner.post('/api/genie/signup',json={
+                        **credentials,'profile':{**profile,'address':'Fixture'},
+                    }).status_code,202)
+                    self.assertEqual(owner.post('/api/genie/login',json=credentials).status_code,200)
+
+                    def restart():
+                        nonlocal process
+                        process.terminate()
+                        process.wait(timeout=10)
+                        owner.cookies.clear()
+                        process=subprocess.Popen([sys.executable,'-c',BOOTSTRAP,str(port)],env=env,
+                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        for _ in range(100):
+                            if process.poll() is not None:
+                                self.fail('Application exited during restart')
+                            try:
+                                if owner.get('/ready').status_code==200:
+                                    break
+                            except httpx.HTTPError:
+                                pass
+                            time.sleep(.1)
+                        else:
+                            self.fail('Application did not restart')
+                        self.assertEqual(owner.post('/api/genie/login',json=credentials).status_code,200)
 
                     def interpret(text):
                         response = owner.post('/api/genie/chat', json={'message': text})
@@ -184,7 +237,16 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
                     self.assertIsNone(state['order_id'])
                     evidence, dish_id = self.assert_typed_discovery(
                         owner, 'दो सौ रुपये प्रति डिश में Jain millet दिखाइए, बिना तिल, तीखापन दो तक')
-                    self.finish_reviewed_order(owner, evidence, dish_id)
+                    refinement = owner.post('/api/genie/chat',json={'message':'थोड़ा कम तीखा दिखाइए'})
+                    refinement.raise_for_status()
+                    cards = next((json.loads(frame.split('\ndata: ',1)[1]) for frame in refinement.text.split('\n\n')
+                                  if frame.startswith('event: recommendations\n')),None)
+                    self.assertIsNotNone(cards,refinement.text)
+                    evidence = cards['grounded_evidence']
+                    retained = evidence['request_requirements']['values']
+                    self.assertEqual((retained['requested_diet'],retained['request_allergens'],retained['budget_paise']),
+                                     ('jain',['sesame'],20000))
+                    self.finish_reviewed_order(owner,evidence,dish_id,restart)
             finally:
                 process.terminate()
                 try:

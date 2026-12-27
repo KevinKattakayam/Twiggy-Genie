@@ -1442,7 +1442,8 @@ function providerLabel(provider) {
       const card = node('article', undefined, 'card dish-result');
       const art = node('div', '✳', 'dish-art'); art.setAttribute('aria-hidden', 'true');
       const body = node('div', undefined, 'dish-body');
-      body.append(node('div', restaurant.name, 'eyebrow'), node('strong', dish.name, 'dish-name'));
+      const venueLabel = evidence?.context_id ? 'Option '+choices.length+' · '+restaurant.name : restaurant.name;
+      body.append(node('div', venueLabel, 'eyebrow'), node('strong', dish.name, 'dish-name'));
       const facts = node('div', undefined, 'dish-facts');
       facts.append(node('span', dish.kind ? 'Diet: ' + dish.kind : 'Diet not provided'));
       if (dish.jain_friendly === true) facts.append(node('span', 'Jain listed'));
@@ -1639,6 +1640,8 @@ function providerLabel(provider) {
       const card=node('article',undefined,'card');
       card.append(node('p','Diet for this order: '+(before.request_diet || 'none')+' → '+(after.request_diet || 'none')),
         node('p','Order exclusions: '+(before.request_allergens.join(', ') || 'none')+' → '+(after.request_allergens.join(', ') || 'none')),
+        node('p','Food subtotal limit: '+money(after.budget_paise)),
+        node('p','Per dish limit: '+(after.per_item_budget_paise == null ? 'none' : money(after.per_item_budget_paise))),
         node('p','Required listed spice: '+(after.min_spice_level == null && after.max_spice_level == null ? 'none' : (after.min_spice_level ?? '1')+'–'+(after.max_spice_level ?? '5')+'/5')),
         node('p','ETA limit: '+(after.max_eta_minutes == null ? 'none' : after.max_eta_minutes+' minutes')),
         node('p','These requirements apply to this order. Your account settings stay unchanged. No item or order will be placed.','fine'));

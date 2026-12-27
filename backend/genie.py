@@ -178,7 +178,7 @@ def grounded_selection_scope(message):
     """Recognize only an unconstrained catalog browse; all else stays read-only."""
     return bool(re.fullmatch(r'(?i)\s*(?:find|show|browse|search for)(?:\s+me)?\s+(?:food|dishes|menu|restaurants|options)\s*[.!?]?\s*',message))
 
-def grounded_recommendation_event(evidence, source=None):
+def grounded_recommendation_event(evidence, source=None, *, session=None):
     """Project independently checked facts into the existing SSE contract."""
     restaurants={}
     for row in evidence.get('candidates',[]):
@@ -212,6 +212,11 @@ def grounded_recommendation_event(evidence, source=None):
             'constraint_evidence':predicates,'unknown_facts':row['unknown_facts'],
             'grounding_status':row['status'],'grounded_quantity':row['quantity'],
             'grounded_subtotal':row['food_subtotal_paise'], 'ranking_reason':row['ranking_reason']})
+    if session is not None:
+        context = session.get('recommendation_context') or {}
+        if context.get('id') == evidence.get('context_id'):
+            context['displayed'] = [dish['id'] for group in restaurants.values()
+                                    for dish in group['matching_dishes']]
     return {'restaurants':list(restaurants.values()),'source':source,
         'read_only':evidence['read_only'],'allow_alternatives':False,
         'notice':('Conditional recommendations are read-only; review unresolved details before selecting.'
@@ -892,7 +897,10 @@ async def answer_recommendation_quantity(body: QuantityClarification, request: R
     guard(request,x_twiggy_request); s=session_for(twiggy_session)
     async with s['lock']:
         ensure_active(s); require_resolved(s)
-        return recommendation_assurance.answer_quantity(DB,s,**body.model_dump())
+        evidence = recommendation_assurance.answer_quantity(DB,s,**body.model_dump())
+        if evidence.get('status') == 'OK':
+            grounded_recommendation_event(evidence,session=s)
+        return evidence
 
 
 class RecommendationSelection(BaseModel):
@@ -1442,6 +1450,8 @@ def set_session(response, request, uid, token, profile, *, expiry=None):
                 session['_restored_conversation'] = restored['restored']
                 saved = restored['intent']
                 wall, monotonic = time.time(), time.monotonic()
+                if saved.compound_review and saved.compound_review.deadline > wall:
+                    session['compound_review_draft'] = saved.compound_review
                 if saved.budget and saved.budget.deadline > wall:
                     budget = saved.budget
                     session['pending_budget'] = {
@@ -2936,6 +2946,7 @@ async def decline_proposal(body: ProposalApproval, request: Request,
         s['proposal_ids'] = set()
         s.pop('food_continuation', None)
         try:
+            discard_durable_cart_review(s)
             proposals.decline(DB, s['uid'], body.proposal_id)
         except commerce.Rejected:
             return {'status': 'REJECTED', 'message': 'This proposal is no longer current.'}
@@ -3141,6 +3152,7 @@ async def approve_proposal(body: ProposalApproval, request: Request,
         clear_pending(s)
         try:
             from backend import approval_workflow_fences
+            discard_durable_cart_review(s)
             authority=approval_workflow_fences.start(DB,s['uid'],twiggy_session)
             contract_recovery.reserve(DB,s['uid'],body.proposal_id,s['token'],workflow_authority=authority,workflow_session=twiggy_session)
         except Exception:
@@ -3193,6 +3205,7 @@ async def approve_proposal(body: ProposalApproval, request: Request,
                                 output['continuation']['grounded_evidence']=recommendation_assurance.verify(DB,s,{
                                     'context_id':ref['context_id'],'candidate_ids':ref['candidate_ids'],
                                     'quantity':continuation.quantity})
+                                grounded_recommendation_event(output['continuation']['grounded_evidence'],session=s)
                         except Exception:
                             # The reviewed change has already committed. A
                             # failed optional evidence step must not disguise
@@ -3912,6 +3925,7 @@ class CompoundQuantityEdit(ValueError):
 
 def compound_cart_edit(message):
     """Keep unsupported multi-part cart edits away from provider mutation tools."""
+    from backend.compound_cart import condition_on_cart_action
     cart_action = re.search(r'(?i)\b(?:add|put|swap|replace)\b', message)
     removal = re.search(r'(?i)\b(?:remove|take)\b', message)
     restriction = re.search(r'(?i)\b(?:allerg(?:y|ies|en|ens)|restrictions?|diets?)\b', message)
@@ -3921,7 +3935,8 @@ def compound_cart_edit(message):
     extra_requirement = re.search(r'(?i)\b(?:and|or|then|also|but|except|instead|without|avoid|allerg\w*|budget|under|below|within|spic\w*|diet\w*)\b|₹', message)
     hinglish=(re.search(r'(?i)\b(?:aur|phir)\b',message) and
               re.search(r'(?i)\b(?:hatao|hata|badlo|badal|karo)\b',message))
-    return bool(((cart_action or quantity_action) and extra_requirement) or hinglish)
+    return bool(((cart_action or quantity_action) and extra_requirement) or hinglish
+                or condition_on_cart_action(message))
 
 
 def targetless_portions_with_budget(message):
@@ -3995,20 +4010,75 @@ async def create_model_compound_review(message,s,mcp,arguments,*,current=None):
             if key in output:raise ValueError('Duplicate interpretation field')
             output[key]=value
         return output
+    from backend import chat_continuation
+    fingerprint=proposals.clarification_fingerprint(DB,s['uid'])
     current=await view(mcp) if current is None else current
     items=current.get('items',[])
     if not isinstance(items,list) or type(current.get('cart_version')) is not int:raise ValueError('Cart unavailable')
     reference=current_cart_reference(s,current)
+    context = s.get('recommendation_context') or {}
+    displayed = context.get('displayed', [])
+    dependency = None
+
+    def resolve_recommendation(phrase):
+        nonlocal dependency
+        index = compound_cart.recommendation_position(phrase,len(displayed))
+        if index is None:
+            return None
+        if (not 0 <= index < len(displayed) or context.get('read_only')
+                or not context.get('request_id')
+                or context.get('cart_version') != current['cart_version']):
+            raise ValueError('A current, reviewed recommendation is required')
+        candidate = displayed[index]
+        checked = recommendation_assurance.verify(DB,s,{
+            'context_id':context['id'],'candidate_ids':[candidate],
+            'quantity':context['requirements']['quantity'],
+        })
+        if (checked.get('status') != 'OK' or checked.get('read_only')
+                or len(checked['candidates']) != 1 or checked['candidates'][0]['status'] != 'VERIFIED'):
+            raise ValueError('Recommendation changed')
+        dependency = {'request_id':context['request_id'],'request_revision':context['draft_revision'],
+                      'intent_revision':context['intent_revision']}
+        return checked['candidates'][0]['name'],candidate
+
     draft=compound_cart.validate_model_draft(message,json.loads(arguments,object_pairs_hook=unique),items,
-        referenced_dish_id=reference['dish_id'] if reference else '')
+        referenced_dish_id=reference['dish_id'] if reference else '',
+        resolve_recommendation=resolve_recommendation)
+    if (context.get('provider_interpreted') and context.get('read_only')
+            and any(operation.operation!='remove' for operation in draft.operations)):
+        raise ValueError('Review earlier search restrictions before changing the cart')
     scope=s.get('_chat_scope')
     if not isinstance(scope,str):raise ValueError('Review scope unavailable')
-    review=proposals.create(DB,s['uid'],'compound_cart',scope=scope,expected_cart_version=current['cart_version'],
+    pending=chat_continuation.CompoundReview(intent=draft,message=message,
+        fingerprint=context['fingerprint'] if dependency else fingerprint,
+        cart_version=current['cart_version'],deadline=time.time()+proposals.TTL,
+        recommendation=chat_continuation.RecommendationRevision(**dependency) if dependency else None)
+    review=issue_compound_review(s,scope,pending)
+    s['compound_review_draft']=pending
+    return review
+
+
+def issue_compound_review(s,scope,pending):
+    if pending.deadline <= time.time():
+        raise commerce.Rejected('The earlier review expired. Please repeat the request.')
+    draft=pending.intent
+    review=proposals.create(DB,s['uid'],'compound_cart',scope=scope,
+        expected_cart_version=pending.cart_version, expected_state_hash=pending.fingerprint,
         compound_operations=[op.model_dump() for op in draft.operations],
-        compound_requirements=draft.requirements.model_dump() if draft.requirements else None)
+        compound_requirements=draft.requirements.model_dump() if draft.requirements else None,
+        recommendation=pending.recommendation.model_dump() if pending.recommendation else None)
     s['proposal_ids']={p['proposal_id'] for p in review['proposals']}
-    review['request_text'] = message
+    review['request_text'] = pending.message
     return public_data(review)
+
+
+def discard_durable_cart_review(s):
+    review=s.pop('compound_review_draft',None)
+    if review and '_continuation_revision' in s:
+        from backend import chat_continuation
+        revision=chat_continuation.discard_compound_review(DB,s['uid'],s['_continuation_revision'],review)
+        if revision is not None:
+            s['_continuation_revision']=revision
 
 
 def quantity_edit_intent(message):
@@ -4200,6 +4270,9 @@ def unreviewed_search(s):
 
 async def model_tool(mcp, name, raw_arguments, message, seen_mutations, *, restored_context=False):
     try:
+        from backend.compound_cart import contains_condition
+        if name == 'add_to_cart' and contains_condition(message):
+            return {'status':'CLARIFY','message':'A conditional cart change needs a complete review before anything changes.'}
         if restored_context and name == 'add_to_cart':
             return {'status':'CLARIFY', 'message':'Review the earlier request before changing the cart, or type /new to start a fresh conversation.'}
         def unique_fields(pairs):
@@ -4352,19 +4425,22 @@ class DiscoveryInterpretation(BaseModel):
     model_config = ConfigDict(extra='forbid')
     criteria: food_continuation.FoodContinuation
     unresolved: list[multilingual_draft.Clarification] = Field(max_length=12)
+    refine_previous: bool = False
 
 
 DISCOVERY_TOOL = {'type':'function', 'function':{
     'name':'find_matching_listings',
     'description':('Search without changing the cart. Interpret discovery in English, Hindi or Hinglish. '
                    'Translate catalog search terms when needed. Keep all explicit restrictions in criteria. '
+                   'For a follow-up to the current search, set refine_previous and send only the requested changes. '
                    'List any ambiguous, conditional or unsupported requirement in unresolved. '
                    'Never use this for a mutation or checkout.'),
     'parameters':DiscoveryInterpretation.model_json_schema(),
 }}
 SYSTEM += (' Use find_matching_listings for read-only discovery with multiple criteria, including Hindi '
            'and Hinglish. Use the same criteria for every language. Preserve negation and do not guess '
-           'a quantity, numerical spice level, budget scope or delivery constraint.')
+           'a quantity, numerical spice level, budget scope or delivery constraint. For a cart change '
+           'that refers to a displayed recommendation or includes a condition, use review_compound_cart.')
 
 
 async def typed_discovery(s, mcp, message, arguments):
@@ -4374,6 +4450,18 @@ async def typed_discovery(s, mcp, message, arguments):
     try:
         parsed = DiscoveryInterpretation.model_validate_json(arguments)
         intent = parsed.criteria
+        if parsed.refine_previous:
+            context=s.get('recommendation_context') or {}
+            prior=context.get('requirements')
+            if not prior or not context.get('candidates'):
+                raise ValueError('No current search to refine')
+            checked=recommendation_assurance.verify(DB,s,{
+                'context_id':context['id'],'candidate_ids':context['candidates'],
+                'quantity':prior['quantity'],
+            })
+            if checked.get('status')!='OK':
+                raise ValueError('The earlier search is stale')
+            intent=food_continuation.refine(food_continuation.FoodContinuation.model_validate(prior),intent)
         if parsed.unresolved or intent.spice_required or intent.budget_scope == 'unknown':
             questions = {
                 'budget_scope':'Is that budget for the whole order or for each dish?',
@@ -4406,11 +4494,12 @@ async def typed_discovery(s, mcp, message, arguments):
                     })
                     if evidence['status'] != 'OK':
                         raise ValueError('Search state changed')
-                    cards = grounded_recommendation_event(evidence, found['data'].get('source'))
+                    cards = grounded_recommendation_event(evidence, found['data'].get('source'),session=s)
                 else:
                     cards = {'restaurants':[], 'read_only':True, 'allow_alternatives':False}
             except (commerce.Rejected, ValueError, KeyError):
                 s.pop('recommendation_context', None)
+                s.pop('compound_review_draft',None)
                 yield ('tool_completed', {'label':label, 'tool':'search_restaurants',
                     'source':'application', 'status':'REJECTED'})
             else:
@@ -4444,10 +4533,11 @@ CHECKOUT_REVIEW_TOOL = {'type':'function','function':{
 
 async def chat_checkout_review(s,mcp,message,arguments):
     try:
+        from backend.compound_cart import verify_checkout_evidence
         interpretation = CheckoutReviewInterpretation.model_validate_json(arguments)
-        quote = interpretation.review_quote.strip()
+        verify_checkout_evidence(message,interpretation.review_quote)
         context = s.get('recommendation_context') or {}
-        if (not quote or quote not in message or interpretation.unresolved_requirements
+        if (interpretation.unresolved_requirements
                 or (SEARCH_CONTEXT.get() or {}).get('unresolved_quantity')
                 or (context.get('provider_interpreted') and context.get('read_only'))):
             raise ValueError('Unresolved checkout requirements')
@@ -5455,7 +5545,17 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 context = s.get('recommendation_context')
                 budget = s.get('pending_budget')
                 text = 'There is no current search or budget question to resume.'
-                if budget and budget_intent.pending_is_valid(budget, s['uid'], time.monotonic()):
+                pending_review = s.get('compound_review_draft')
+                if pending_review:
+                    try:
+                        scope=proposals.advance_scope(DB,s['uid'],twiggy_session)
+                        result=issue_compound_review(s,scope,pending_review)
+                        yield event('compound_cart_review',result)
+                        text='Review the earlier request against your current cart before confirming.'
+                    except (commerce.Rejected,ValueError):
+                        s.pop('compound_review_draft',None)
+                        text='The earlier cart request expired or its details changed. Please repeat the request.'
+                elif budget and budget_intent.pending_is_valid(budget, s['uid'], time.monotonic()):
                     if (not budget.get('invalidated') and budget['state_hash'] ==
                             proposals.clarification_fingerprint(DB, s['uid'])):
                         text = 'Is the earlier budget for the whole order or for each dish?'
@@ -5466,7 +5566,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             'quantity': (context['requirements'] or {}).get('quantity', 1),
                         })
                         if evidence['status'] == 'OK':
-                            yield event('recommendations', grounded_recommendation_event(evidence))
+                            yield event('recommendations', grounded_recommendation_event(evidence,session=s))
                             text = 'Here are the earlier choices checked against current catalog and order details.'
                     except (commerce.Rejected, ValueError):
                         pass
@@ -5474,6 +5574,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 yield event('done', {'provider':'application','mcp_calls':0})
                 return
             s['_chat_turn']=s.get('_chat_turn',0)+1
+            s.pop('compound_review_draft',None)
             if s.get('multilingual_review',{}).get('chat'):
                 s.pop('multilingual_review',None)
             from backend import compound_cart
@@ -5498,6 +5599,11 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
             # Resolve compound cart requests before budget, spice, restriction,
             # or provider routing can apply just one part of the request.
             compound_intent = compound_cart.extract(body.message) if compound_requested else None
+            if compound_intent is not None and any(
+                    compound_cart.recommendation_position(phrase,1) is not None
+                    for operation in compound_intent.operations
+                    for phrase in (operation.target,operation.replacement) if phrase):
+                compound_intent = None
             compound_model=(compound_requested and compound_intent is None and os.environ.get('TWIGGY_PROVIDER','').strip().lower() in ('groq','openai'))
             if compound_requested and compound_intent is None and not compound_model:
                 yield event('text', {'text':'Please request each cart change separately so I can preserve the rest of your basket.'})
@@ -5700,7 +5806,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                     'candidate_ids':ref['candidate_ids'],'quantity':constrained_browse.quantity})
                                 if evidence.get('status') != 'OK': raise ValueError('State changed')
                                 evidence=save_verified_recommendation(s,evidence)
-                                yield event('recommendations',grounded_recommendation_event(evidence,found['data'].get('source')))
+                                yield event('recommendations',grounded_recommendation_event(evidence,found['data'].get('source'),session=s))
                             else:
                                 yield event('recommendations',{'restaurants':[],'read_only':True,'allow_alternatives':False,
                                     'notice':'No verified candidates were established within the available search results.'})
@@ -5894,7 +6000,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                     if grounded_browse_emitted and kind == 'text':
                                         continue
                                     if kind == 'grounded_recommendations' and isinstance(data,dict) and data.get('status') == 'OK':
-                                        yield event('recommendations',grounded_recommendation_event(data))
+                                        yield event('recommendations',grounded_recommendation_event(data,session=s))
                                         yield event('text',{'text':'Review the catalog choices and their stated limitations before selecting.'})
                                         grounded_browse_emitted=True
                                         continue
@@ -5905,6 +6011,10 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                     # natural-language request may contain constraints we have not
                                     # represented in the recommendation contract.
                                     if not grounded_selection_scope(body.message) or data.get('read_only'):
+                                        active=s.get('recommendation_context') or {}
+                                        evidence=data.get('grounded_evidence') or {}
+                                        if evidence.get('context_id') != active.get('id'):
+                                            active.pop('displayed',None)
                                         yield event(kind,data)
                                         continue
                                     try:
@@ -5917,7 +6027,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                             yield event('grounded_recommendations',evidence)
                                             continue
                                         evidence=save_verified_recommendation(s,evidence)
-                                        yield event('recommendations',grounded_recommendation_event(evidence,data.get('source')))
+                                        yield event('recommendations',grounded_recommendation_event(evidence,data.get('source'),session=s))
                                         yield event('text',{'text':'Review the catalog choices and their stated limitations before selecting.'})
                                         grounded_browse_emitted=True
                                     except Exception:

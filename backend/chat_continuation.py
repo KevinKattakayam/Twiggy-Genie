@@ -5,7 +5,7 @@ from contextlib import closing
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from backend import food_continuation, proposals, request_intelligence
+from backend import compound_cart, food_continuation, proposals, request_intelligence
 from backend.dev_api import connect
 
 TTL = 1800
@@ -41,11 +41,29 @@ class QuantityQuestion(BaseModel):
     deadline: float
 
 
+class RecommendationRevision(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    request_id: str
+    request_revision: int
+    intent_revision: int
+
+
+class CompoundReview(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    intent: compound_cart.Intent
+    message: str = Field(max_length=2000)
+    fingerprint: str
+    cart_version: int
+    recommendation: RecommendationRevision | None = None
+    deadline: float
+
+
 class PendingIntent(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     budget: BudgetQuestion | None = None
     recommendations: RecommendationReferences | None = None
     quantity: QuantityQuestion | None = None
+    compound_review: CompoundReview | None = None
 
 
 def capture(session, fingerprint):
@@ -70,7 +88,10 @@ def capture(session, fingerprint):
         quantity = QuantityQuestion(
             operation=edit['operation'], quantity=edit['quantity'], cart_version=edit['cart_version'],
             deadline=wall + edit['created_at'] + 300 - monotonic)
-    return PendingIntent(budget=budget, recommendations=recommendations, quantity=quantity)
+    review = session.get('compound_review_draft')
+    if review and (review.deadline <= wall or review.fingerprint != fingerprint):
+        review = None
+    return PendingIntent(budget=budget,recommendations=recommendations,quantity=quantity,compound_review=review)
 
 
 def _setup(db):
@@ -116,7 +137,7 @@ def save(path, uid, expected_revision, history, *, intent=None, expected_fingerp
     stamp = time.time() if now is None else now
     history = _history(history)
     payload = history
-    if intent is not None and (intent.budget or intent.recommendations or intent.quantity):
+    if intent is not None and (intent.budget or intent.recommendations or intent.quantity or intent.compound_review):
         payload = {'history': history, 'intent': intent.model_dump(mode='json')}
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError('Invalid revision')
@@ -140,3 +161,20 @@ def save(path, uid, expected_revision, history, *, intent=None, expected_fingerp
 def reset(path, uid, expected_revision):
     """Explicitly discard conversational context without touching cart authority."""
     return save(path, uid, expected_revision, [])
+
+
+def discard_compound_review(path, uid, expected_revision, review):
+    """Remove a durable draft when its owning customer confirms or declines."""
+    with closing(connect(path)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        _setup(db)
+        row = db.execute('SELECT revision,history FROM chat_continuation_v1 WHERE user_id=?',(uid,)).fetchone()
+        if row and row[0] == expected_revision:
+            payload = json.loads(row[1])
+            if (isinstance(payload,dict)
+                    and payload['intent'].get('compound_review') == review.model_dump(mode='json')):
+                payload['intent'].pop('compound_review')
+                db.execute('UPDATE chat_continuation_v1 SET revision=revision+1,history=? WHERE user_id=?',
+                           (json.dumps(payload,ensure_ascii=False),uid))
+                return row[0]+1
+    return None

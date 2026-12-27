@@ -525,6 +525,11 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             from backend.compound_cart import Intent
             parsed=Intent.model_validate({'operations':compound_operations,'requirements':compound_requirements})
             meal_revision_guard=ordinary_repair_meal_revision(db,uid)
+            if recommendation is not None:
+                draft=request_store._load(db,uid,recommendation['request_id'],stamp)
+                if (draft['revision'] != recommendation['request_revision']
+                        or meal_revision_guard != recommendation['intent_revision']):
+                    raise commerce.Rejected('The referenced request changed; search again.')
             requirements=parsed.requirements.model_dump() if parsed.requirements else None
             trial=narrow_order_constraints(conf,requirements,user=user)
             indexed={};counts={}
@@ -533,18 +538,18 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                     counts[dish['id']]=counts.get(dish['id'],0)+1
                     indexed.setdefault(normalized(dish['name'].strip()),[]).append((dish['id'],restaurant.get('city')))
             proposed=dict(items)
-            def resolve(name, *, current_only):
+            def resolve(name, *, current_only, bound_id=None):
                 # Existing items may need removal after a location change.
                 # New choices, however, must be resolved in the customer's
                 # actual city; a same-named dish elsewhere is not a local
                 # ambiguity and must not prevent a valid reviewed edit.
                 choices=[did for did,city in indexed.get(normalized(name.strip()),[])
-                         if counts[did]==1 and (did in proposed if current_only else
+                         if counts[did]==1 and (bound_id is None or bound_id==did) and (did in proposed if current_only else
                              isinstance(city,str) and normalized(city)==normalized(user['city']))]
                 if len(choices)!=1: raise commerce.Rejected('A named dish is missing or ambiguous. Please specify the exact item.')
                 return choices[0]
             for op in parsed.operations:
-                old=resolve(op.target,current_only=op.operation!='add')
+                old=resolve(op.target,current_only=op.operation!='add',bound_id=op.target_id)
                 if op.operation=='remove': del proposed[old]
                 elif op.operation=='set': proposed[old]=op.quantity
                 elif op.operation=='add': proposed[old]=proposed.get(old,0)+op.quantity
@@ -557,7 +562,7 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                     else:
                         del proposed[old]
                 else:
-                    new=resolve(op.replacement,current_only=False)
+                    new=resolve(op.replacement,current_only=False,bound_id=op.replacement_id)
                     if new==old: raise commerce.Rejected('Choose a different replacement.')
                     proposed[new]=proposed.get(new,0)+proposed.pop(old)
                 if any(type(q) is not int or not 1<=q<=20 for q in proposed.values()) or sum(proposed.values())>20:
@@ -574,6 +579,8 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             result={'status':'FEASIBLE','search_complete':True}
             proposals=[{'kind':kind,'items':proposed,'before':before,'snapshot':after,
                         'verification':verification,'ordinary_meal_revision':meal_revision_guard,'order_restrictions':requirements}]
+            if recommendation is not None:
+                proposals[0]['recommendation_dependency'] = recommendation
         elif kind == 'cart_edit':
             if (not isinstance(cart_edit,dict) or set(cart_edit)!={'operation','quantity'}
                     or target not in items or cart_edit['operation'] not in ('set','remove')):
@@ -736,6 +743,11 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
         if fingerprint != record[0]:
             raise commerce.Rejected('Cart, profile or catalog changed; request a new review.')
         proposal = json.loads(record[1])
+        dependency = proposal.get('recommendation_dependency')
+        if proposal['kind']=='compound_cart' and dependency:
+            draft=request_store._load(db,uid,dependency['request_id'],time.time() if now is None else now)
+            if draft['revision'] != dependency['request_revision']:
+                raise commerce.Rejected('The referenced request changed; search again.')
         if proposal['kind'] in {'recommendation_selection','request_requirements'}:
             draft=request_store._load(db,uid,proposal['request_id'],time.time() if now is None else now)
             if draft['revision'] != proposal['request_revision']:

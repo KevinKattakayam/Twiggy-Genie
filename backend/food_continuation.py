@@ -45,6 +45,39 @@ class FoodContinuation(BaseModel):
         return self
 
 
+def refine(previous: FoodContinuation, change: FoodContinuation) -> FoodContinuation:
+    """Narrow a verified search without allowing omission to erase constraints."""
+    values = previous.model_dump()
+    patch = change.model_dump(exclude_unset=True)
+    for field in ('food_query','restaurant_query','catalog_context','quantity'):
+        if field in patch and patch[field] not in (None,''):
+            values[field] = patch[field]
+    for field in ('required_kind','cuisine','restaurant_requirement'):
+        if patch.get(field) is not None:
+            if values[field] not in (None,patch[field]):
+                raise ValueError('Confirm the intended change to the earlier requirement')
+            values[field] = patch[field]
+    for field in ('cuisine_hard','restaurant_hard'):
+        if field in patch:
+            values[field] = values[field] or patch[field]
+    values['request_allergens'] = sorted(set(previous.request_allergens) | set(change.request_allergens))
+    ranks = {None:0,'nonveg':1,'eggetarian':2,'veg':3,'jain':4}
+    if ranks[change.requested_diet] > ranks[previous.requested_diet]:
+        values['requested_diet'] = change.requested_diet
+    if change.budget_paise is not None:
+        if previous.budget_paise is not None and change.budget_scope != previous.budget_scope:
+            raise ValueError('Clarify the two budget scopes')
+        values['budget_scope'] = change.budget_scope
+    for field in ('budget_paise','max_eta_minutes','max_spice_level','min_spice_level'):
+        proposed = patch.get(field)
+        if proposed is not None:
+            current = values[field]
+            tighten = max if field=='min_spice_level' else min
+            values[field] = proposed if current is None else tighten(current,proposed)
+    values['spice_required'] = previous.spice_required or change.spice_required
+    return FoodContinuation.model_validate(values)
+
+
 def extract(message: str) -> FoodContinuation | None:
     """Extract literal dish [from restaurant] only when extra requirements are absent."""
     if re.search(r'(?i)\b(?:without|allerg\w*|avoid|exclude|excluding|free|spicy|mild|spice\s+level|minutes?|eta|vegan|eggetarian|nonveg|non-veg|meat|egg|no|healthy|low|high|keto|sugar|sodium|calorie\w*|protein|organic|halal)\b', message):

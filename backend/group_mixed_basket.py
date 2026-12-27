@@ -565,6 +565,24 @@ def _equivalent_consent(prior, current, member_id, listings):
         return False
 
 
+def unchanged_departure_obligation(payload, member_id, listings):
+    """Compare a survivor's obligations before and after the reviewed departure."""
+    if _consent_facts(payload,member_id,listings) is None:
+        return False
+    before=next((entry for entry in payload['before_personal'] if entry['member_id']==member_id),None)
+    after=next((entry for entry in payload['after_personal'] if entry['member_id']==member_id),None)
+    if before is None or before!=after:
+        return False
+
+    def shares(items):
+        return {item['selection_id']:(
+            item['dish_id'],item['quantity'],item['subtotal_paise'],
+            sum(share['weight'] for share in item['shares']),own,
+        ) for item in items for own in item['shares'] if own['member_id']==member_id}
+
+    return shares(payload['before_shared']) == shares(payload['candidate']['items'])
+
+
 def _effective_approvals(db,review_id,payload,checksum,stamp,listings):
     wanted={(p['member_id'],p['user_id'],p['selection_revision'],checksum) for p in payload['before_personal']}
     direct=set(db.execute('SELECT member_id,user_id,selection_revision,payload_sha256 FROM group_mixed_approvals_v1 WHERE review_id=?',

@@ -113,11 +113,15 @@ class DepartureAllocationTest(unittest.TestCase):
         regenerated=mixed.departure_repair(self.db,2,self.gid,revision,bearer_digest=self.digests[2])
         self.assertEqual(regenerated['alternatives'][0]['review_id'],rid)
         with self.assertRaises(groups.GroupConflict):mixed.apply(self.db,1,self.gid,rid,bearer_digest=self.digests[1])
-        mixed.approve(self.db,3,self.gid,rid,bearer_digest=self.digests[3])
+        mixed.approve(self.db,3,self.gid,rid,allow_equivalent=True,bearer_digest=self.digests[3])
         revision=mixed.apply(self.db,1,self.gid,rid,bearer_digest=self.digests[1])['group_revision']
         revision=groups.leave_reviewed(self.db,2,self.gid,revision,bearer_digest=self.digests[2])['group_revision']
         fresh=basket.rereview_current(self.db,1,self.gid,revision,bearer_digest=self.digests[1])['review_id']
-        for uid in (1,3):basket.approve(self.db,uid,self.gid,fresh,bearer_digest=self.digests[uid])
+        self.assertFalse(basket.inspect(self.db,1,self.gid,fresh,bearer_digest=self.digests[1])['approval_required'])
+        self.assertTrue(basket.inspect(self.db,3,self.gid,fresh,bearer_digest=self.digests[3])['approval_required'])
+        with self.assertRaises(groups.GroupConflict):
+            basket.apply(self.db,1,self.gid,fresh,bearer_digest=self.digests[1])
+        basket.approve(self.db,3,self.gid,fresh,bearer_digest=self.digests[3])
         revision=basket.apply(self.db,1,self.gid,fresh,bearer_digest=self.digests[1])['group_revision']
         from backend import group_fractional_checkout as checkout
         from backend.tests import test_group_checkout_v7 as checkout_fixture
