@@ -425,7 +425,7 @@ class PrivateAPIResponses:
 
     async def __call__(self, scope, receive, send):
         if (postgres_enabled() and scope['type']=='http' and scope['path'].startswith('/api/genie/')
-                and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout','/api/genie/profile','/api/genie/state','/api/genie/chat','/api/genie/cart','/api/genie/cart/settle','/api/genie/preview','/api/genie/decline','/api/genie/approve','/api/genie/approve/retry','/api/genie/recover','/api/genie/order/events','/api/genie/order/track','/api/genie/order/cancel')
+                and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout','/api/genie/profile','/api/genie/state','/api/genie/chat','/api/genie/cart','/api/genie/cart/settle','/api/genie/cart/replacement-review','/api/genie/proposals/apply','/api/genie/proposals/decline','/api/genie/preview','/api/genie/decline','/api/genie/approve','/api/genie/approve/retry','/api/genie/recover','/api/genie/order/events','/api/genie/order/track','/api/genie/order/cancel')
                 and not re.fullmatch(r'/api/genie/cart/operations/[A-Za-z0-9_-]{16,80}/reconcile',scope['path'])):
             return await JSONResponse({'detail':'This customer capability is not yet available for PostgreSQL.'},status_code=503)(scope,receive,send)
         if scope['type'] != 'http' or not scope['path'].startswith(('/api/', '/mcp')):
@@ -544,6 +544,27 @@ def postgres_local_order_event(order_id: str, authorization: str | None = Header
 # SQLite continues through its original handlers with unchanged semantics.
 from fastapi import Cookie
 from backend import genie as genie_module
+
+@app.post('/api/genie/cart/replacement-review')
+async def v22_replacement_review(body: genie_module.TargetedRepair,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.replacement_review(body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.targeted_replacement_review(body,request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/proposals/apply')
+async def v22_replacement_apply(body: genie_module.ProposalApproval,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.replacement_apply(body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.approve_proposal(body,request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/proposals/decline')
+async def v22_replacement_decline(body: genie_module.ProposalApproval,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.replacement_decline(body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.decline_proposal(body,request,x_twiggy_request,twiggy_session)
 
 @app.post('/api/genie/chat')
 async def v19_chat(body: genie_module.Chat, request: Request, x_twiggy_request: str | None=Header(default=None), twiggy_session: str | None=Cookie(default=None)):
