@@ -830,6 +830,32 @@ function providerLabel(provider) {
     root.append(node('p','These results cover only supplied choices. The requirement, basket, and checkout each need your approval.','fine'));
     root.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
   }
+  function showConversationalRequirements(result) {
+    const proposal=result?.proposals?.[0],review=proposal?.review,before=review?.before?.constraints,after=review?.snapshot?.constraints;
+    if(!proposal||!before||!after){announce('The requirements could not be reviewed.');return;}
+    const scope=currentCartScope,root=$('proposal'),card=node('article',undefined,'card');
+    root.replaceChildren(node('h2','Review order requirements'));root.hidden=false;
+    const line=(label,a,b)=>card.append(node('p',`${label}: ${a} → ${b}.`));
+    const exclusions=values=>Array.isArray(values)&&values.length?values.join(', '):'none';
+    const budget=value=>Number.isInteger(value)?money(value):'none';
+    const spice=c=>c.min_spice_level==null&&c.max_spice_level==null?'none':`${c.min_spice_level??1}–${c.max_spice_level??5}/5`;
+    line('Order diet',before.request_diet||'none',after.request_diet||'none');
+    line('Order exclusions',exclusions(before.request_allergens),exclusions(after.request_allergens));
+    line('Food subtotal limit',budget(before.budget_paise),budget(after.budget_paise));
+    line('Per-dish limit',budget(before.per_item_budget_paise),budget(after.per_item_budget_paise));
+    line('ETA limit',before.max_eta_minutes==null?'none':before.max_eta_minutes+' minutes',after.max_eta_minutes==null?'none':after.max_eta_minutes+' minutes');
+    line('Listed spice range',spice(before),spice(after));
+    card.append(node('p','Existing requirements are retained. This only adds or tightens order requirements; account preferences and cart items do not change.','fine'));
+    if(review.snapshot.checkout_ready===false)card.append(node('p','The current cart needs attention under these requirements: '+(review.snapshot.review_reason||'verification unavailable')+'.','fine'));
+    const accept=node('button','Apply order requirements','primary'),decline=node('button','Keep current requirements','secondary');accept.type=decline.type='button';
+    accept.onclick=async()=>{accept.disabled=true;try{if(scope!==currentCartScope)return;
+      const applied=await post('proposals/apply',{proposal_id:proposal.proposal_id});root.hidden=true;if(applied.cart)renderCart(applied.cart);
+      if(applied.status==='UNKNOWN')showContractRecovery();announce(applied.message || (applied.status==='OK'?'Order requirements updated.':'The outcome was not confirmed.'));
+    }catch(_){root.hidden=true;showContractRecovery();announce('The outcome could not be confirmed. Check the order change before retrying.');}finally{accept.disabled=false;}};
+    decline.onclick=async()=>{decline.disabled=true;try{const result=await post('proposals/decline',{proposal_id:proposal.proposal_id});root.hidden=true;announce(result.message);}
+      catch(_){announce('The review could not be declined. Check the order.');}finally{decline.disabled=false;}};
+    card.append(accept,decline);root.append(card);accept.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
+  }
   function showConversationalCartEdit(result) {
     const proposal=result?.proposals?.[0],review=proposal?.review,change=review?.cart_change;
     if (!proposal || !change || !Array.isArray(review.before?.items) || !Array.isArray(review.snapshot?.items)) {
@@ -1850,6 +1876,7 @@ function providerLabel(provider) {
         if(type==='meal_basket_review')await requestProposal(data.kind,null,null,Boolean(data.choices_truncated),{},data);
         if(type==='replacement_review')await requestProposal('repair',null,null,false,{},data);
         if(type==='cart_edit_review')showConversationalCartEdit(data);
+        if(type==='order_requirements_review')showConversationalRequirements(data);
         if(type==='restriction_review')showRestrictionReview(data,data.kind,data.target);
         if(type==='cart')renderCart(data);
         if(type==='error')reply.textContent+=(reply.textContent?' ':'')+data.message;

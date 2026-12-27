@@ -453,6 +453,20 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                     'impact':repair_impact(before,checked,{**result,'minimum_change_proven':
                         result['minimum_change_proven'] and assignment==result['slot_assignments']}) if repair_search else None,
                     'trigger_reason':before.get('review_reason'),'checked':result['checked'],'approval_required':True})
+        elif kind == 'conversational_requirements':
+            req=food_continuation.FoodContinuation.model_validate(order_restrictions)
+            if (req.food_query or req.restaurant_query or req.required_kind or req.cuisine or req.restaurant_requirement
+                or req.catalog_context or req.quantity!=1 or req.spice_required or req.budget_scope=='unknown'):
+                raise commerce.Rejected('Resolve unsupported requirements before review.')
+            trial=narrow_order_constraints(conf,req.model_dump(),user=user);trial['version']+=1
+            try:before=commerce.snapshot(user,conf,items,catalog,require_items=False)
+            except commerce.Rejected as error:before=commerce.cart_for_review(user,conf,items,catalog,error)
+            try:after=commerce.snapshot(user,trial,items,catalog,require_items=False)
+            except commerce.Rejected as error:after=commerce.cart_for_review(user,trial,items,catalog,error)
+            impact=requirement_change_impact(user,conf,trial,items,catalog)
+            result={'status':'FEASIBLE' if after.get('checkout_ready') is not False else 'RECONCILIATION_REQUIRED','search_complete':True}
+            proposals=[{'kind':kind,'before':before,'snapshot':after,'order_restrictions':req.model_dump(),
+                        'requirement_impact':impact,'approval_required':True}]
         elif kind == 'request_requirements':
             if not isinstance(recommendation,dict): raise commerce.Rejected('Request unavailable.')
             draft=request_store._load(db,uid,recommendation['request_id'],stamp)
@@ -685,7 +699,7 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
             trial['version']+=1
             if requirement_change_impact(user,conf,trial,items,catalog)!=proposal.get('requirement_impact'):
                 raise commerce.Rejected('Budget impact changed; request a new review.')
-        if proposal['kind']=='request_requirements':
+        if proposal['kind'] in {'request_requirements','conversational_requirements'}:
             trial=narrow_order_constraints(conf,proposal['order_restrictions'],user=user)
             trial['version']+=1
             if requirement_change_impact(user,conf,trial,items,catalog)!=proposal.get('requirement_impact'):
@@ -734,7 +748,7 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
             conf['max_spice_level'] = proposal['max_spice_level']
         elif proposal['kind'] == 'clear_eta':
             conf['max_eta_minutes'] = None
-        elif proposal['kind'] == 'request_requirements':
+        elif proposal['kind'] in {'request_requirements','conversational_requirements'}:
             conf = narrow_order_constraints(conf, proposal['order_restrictions'],user=user)
         elif proposal['kind'] in {'budgets','budget_reconciliation'}:
             conf = narrow_order_constraints(conf, proposal.get('order_restrictions'),user=user)
@@ -747,10 +761,10 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
         try:
             checked = commerce.snapshot(user, conf, items, catalog, require_items=False)
         except commerce.Rejected as error:
-            if proposal['kind'] not in {'clear_diet', 'remove_allergen', 'spice', 'request_requirements', 'budget_reconciliation', 'cart_edit'} and not (proposal['kind'] == 'budgets' and proposal.get('order_restrictions')):
+            if proposal['kind'] not in {'clear_diet', 'remove_allergen', 'spice', 'request_requirements', 'conversational_requirements', 'budget_reconciliation', 'cart_edit'} and not (proposal['kind'] == 'budgets' and proposal.get('order_restrictions')):
                 raise
             checked = commerce.cart_for_review(user, conf, items, catalog, error)
-        if proposal['kind'] not in {'alternatives', 'budgets', 'budget_reconciliation', 'clear_eta', 'clear_spice', 'clear_diet', 'remove_allergen', 'spice', 'request_requirements'}:
+        if proposal['kind'] not in {'alternatives', 'budgets', 'budget_reconciliation', 'clear_eta', 'clear_spice', 'clear_diet', 'remove_allergen', 'spice', 'request_requirements', 'conversational_requirements'}:
             expected = proposal['snapshot']
             if checked['items'] != expected['items'] or checked['total_paise'] != expected['total_paise']:
                 raise commerce.Rejected('Proposal is stale; request a new review.')
@@ -769,7 +783,7 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
         if proposal['kind'] == 'spice':
             db.execute('DELETE FROM cart_unverified_spice WHERE user_id=?', (uid,))
             db.execute('INSERT INTO cart_spice_levels(user_id,min_spice_level,max_spice_level) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET min_spice_level=excluded.min_spice_level,max_spice_level=excluded.max_spice_level', (uid, proposal['min_spice_level'], proposal['max_spice_level']))
-        if proposal['kind'] in {'budgets','budget_reconciliation','request_requirements'}:
+        if proposal['kind'] in {'budgets','budget_reconciliation','request_requirements','conversational_requirements'}:
             db.execute('UPDATE cart_settings SET request_allergens=? WHERE user_id=?', (commerce.canonical(conf['request_allergens']), uid))
             if conf.get('request_diet'):
                 db.execute('INSERT INTO cart_order_diet VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET request_diet=excluded.request_diet', (uid, conf['request_diet']))

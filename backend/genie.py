@@ -74,6 +74,30 @@ CART_EDIT_TOOL={'type':'function','function':{'name':'review_cart_edit',
     'parameters':ConversationalCartEdit.model_json_schema()}}
 SYSTEM += ' For a quantity correction or item removal, call review_cart_edit with the desired final quantity, or remove. Do not perform this edit without customer review. List any additional requirements not represented by the tool as unresolved. Ask when the affected item is ambiguous.'
 
+class ConversationalRequirements(BaseModel):
+    """Typed, untrusted additions to current-order requirements."""
+    model_config=ConfigDict(extra='forbid',strict=True)
+    requested_diet: Literal['veg','jain','eggetarian','nonveg'] | None=None
+    request_allergens: list[str]=Field(default_factory=list,max_length=20)
+    budget_paise: int | None=Field(default=None,ge=0,le=1_000_000_000)
+    budget_scope: Literal['food_subtotal','per_item'] | None=None
+    max_eta_minutes: int | None=Field(default=None,ge=0,le=1440)
+    min_spice_level: int | None=Field(default=None,ge=1,le=5)
+    max_spice_level: int | None=Field(default=None,ge=1,le=5)
+    unresolved_requirements: list[str]=Field(default_factory=list,max_length=10)
+
+    @model_validator(mode='after')
+    def valid_request(self):
+        if (self.budget_paise is None)!=(self.budget_scope is None):raise ValueError('Budget scope required')
+        if self.min_spice_level is not None and self.max_spice_level is not None and self.min_spice_level>self.max_spice_level:raise ValueError('Invalid spice range')
+        if any(not a.strip() or len(a)>120 for a in self.request_allergens):raise ValueError('Invalid allergen')
+        return self
+
+REQUIREMENTS_TOOL={'type':'function','function':{'name':'review_order_requirements',
+    'description':'Review adding or tightening current-order diet, exclusions, budget, ETA or numeric spice requirements. Never remove or relax restrictions; list every unsupported or ambiguous request in unresolved_requirements. Never apply or approve changes.',
+    'parameters':ConversationalRequirements.model_json_schema()}}
+SYSTEM += ' For a request to add or tighten order restrictions, call review_order_requirements. Put every unsupported requirement or request to relax a restriction in unresolved_requirements. Ask when budget scope or numeric spice is ambiguous. The customer must review and approve the precise changes.'
+
 async def conversational_cart_edit(s,mcp,raw):
     try:
         parsed=ConversationalCartEdit.model_validate_json(raw)
@@ -96,6 +120,24 @@ def remember_cart_review(s,message,result,review_text):
     """Keep the user's turn for later references without recording model tool arguments."""
     text=review_text if result['status']=='REVIEW' else result['message']
     s['history']=(s.get('history',[])+[{'role':'user','content':message},{'role':'assistant','content':text}])[-12:]
+
+async def conversational_requirements(s,mcp,raw):
+    try:
+        parsed=ConversationalRequirements.model_validate_json(raw)
+        if parsed.unresolved_requirements:
+            return {'status':'CLARIFY','message':'Please clarify the remaining requirements before review. Nothing changed.'}
+        fields=parsed.model_dump(exclude={'unresolved_requirements'},exclude_none=True)
+        if not any(value not in (None,[]) for value in fields.values()):
+            return {'status':'CLARIFY','message':'Which order requirements would you like to add or tighten? Nothing changed.'}
+        current=await view(mcp);scope=s.get('_chat_scope')
+        if not isinstance(scope,str) or type(current.get('cart_version')) is not int:
+            raise commerce.Rejected('Current review scope unavailable.')
+        review=proposals.create(DB,s['uid'],'conversational_requirements',scope=scope,
+            expected_cart_version=current['cart_version'],order_restrictions=fields)
+        s['proposal_ids']={p['proposal_id'] for p in review['proposals']}
+        return {'status':'REVIEW','review':public_data(review)}
+    except (ValueError,TypeError,ValidationError,commerce.Rejected,KeyError):
+        return {'status':'REJECTED','message':'The requirements could not be reviewed. Check the cart and try again; nothing changed.'}
 
 async def conversational_replacement(s,mcp,raw):
     """Build only a revision-bound review; selection and application stay explicit."""
@@ -3709,7 +3751,7 @@ async def openai_turn(message, s, mcp):
     listing = await mcp.list_tools()
     tools = [{'type':'function', 'name':tool.name, 'description':tool.description or '', 'parameters':tool.inputSchema, 'strict':False} for tool in listing.tools if tool.name in ALLOWED]
     if type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
-        for tool in (REPLACEMENT_TOOL,CART_EDIT_TOOL):
+        for tool in (REPLACEMENT_TOOL,CART_EDIT_TOOL,REQUIREMENTS_TOOL):
             fn=tool['function']
             tools.append({'type':'function','name':fn['name'],'description':fn['description'],'parameters':fn['parameters'],'strict':False})
     inputs = list(s['history'][-12:]) + [{'role':'user','content':message}]
@@ -3755,7 +3797,7 @@ async def openai_turn(message, s, mcp):
             outputs = payload.get('output', [])
             if payload.get('status') != 'completed': raise RuntimeError('Model response incomplete')
             calls = [item for item in outputs if item.get('type') == 'function_call']
-            if len(calls)!=1 and any(item.get('name') in {'review_cart_replacement','review_cart_edit'} for item in calls):
+            if len(calls)!=1 and any(item.get('name') in {'review_cart_replacement','review_cart_edit','review_order_requirements'} for item in calls):
                 yield ('text',{'text':'Please review one cart change at a time. Nothing changed.'});return
             if calls:
                 try:provider_budget.admit_tools(len(calls))
@@ -3774,6 +3816,16 @@ async def openai_turn(message, s, mcp):
             if total_calls > 4: raise RuntimeError('Tool call limit exceeded')
             for item in calls:
                 name = item.get('name','')
+                if name=='review_order_requirements' and type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
+                    yield ('tool_started',{'label':'Checking order requirements','tool':name,'source':'model'})
+                    result=await conversational_requirements(s,mcp,item.get('arguments','{}'))
+                    remember_cart_review(s,message,result,'Review the order requirements. Nothing has changed yet.')
+                    yield ('tool_completed',{'label':'Checking order requirements','tool':name,'source':'model','status':result['status']})
+                    if result['status']=='REVIEW':
+                        yield ('order_requirements_review',result['review'])
+                        yield ('text',{'text':'Review the order requirements. Nothing has changed yet.'})
+                    else:yield ('text',{'text':result['message']})
+                    return
                 if name=='review_cart_edit' and type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
                     yield ('tool_started',{'label':'Checking cart change','tool':name,'source':'model'})
                     result=await conversational_cart_edit(s,mcp,item.get('arguments','{}'))
@@ -3975,7 +4027,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
     ]
     meal_state = None
     if type(s.get('uid')) is int:
-        if isinstance(s.get('_chat_scope'),str):tools.extend([REPLACEMENT_TOOL,CART_EDIT_TOOL])
+        if isinstance(s.get('_chat_scope'),str):tools.extend([REPLACEMENT_TOOL,CART_EDIT_TOOL,REQUIREMENTS_TOOL])
         try:
             meal_state = meal_intent.read(DB, s['uid'])
         except Exception:
@@ -4162,7 +4214,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 yield ('error', {'message': 'Groq repeated a tool call ID. Review the live cart before retrying.'})
                 return
             seen_call_ids.update(call_ids)
-            if len(calls) != 1 and any(c['function']['name'] in {'review_meal_change','review_meal_batch','review_meal_basket','propose_grounded_recommendations','review_cart_replacement','review_cart_edit'} for c in calls):
+            if len(calls) != 1 and any(c['function']['name'] in {'review_meal_change','review_meal_batch','review_meal_basket','propose_grounded_recommendations','review_cart_replacement','review_cart_edit','review_order_requirements'} for c in calls):
                 yield ('text',{'text':'Please request one meal change at a time. Your meals are unchanged.'})
                 return
             messages.append(assistant)
@@ -4180,6 +4232,16 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 # read-only MCP set, including unrecognized future tools.
                 if name not in {'view_cart','search_restaurants','get_menu'}:
                     unsafe_tool_dispatched=True
+                if name=='review_order_requirements' and name in names and type(s.get('uid')) is int:
+                    yield ('tool_started',{'label':'Checking order requirements','tool':name,'source':'model'})
+                    result=await conversational_requirements(s,mcp,function.get('arguments','{}'))
+                    remember_cart_review(s,message,result,'Review the order requirements. Nothing has changed yet.')
+                    yield ('tool_completed',{'label':'Checking order requirements','tool':name,'source':'model','status':result['status']})
+                    if result['status']=='REVIEW':
+                        yield ('order_requirements_review',result['review'])
+                        yield ('text',{'text':'Review the order requirements. Nothing has changed yet.'})
+                    else:yield ('text',{'text':result['message']})
+                    return
                 if name=='review_cart_edit' and name in names and type(s.get('uid')) is int:
                     yield ('tool_started',{'label':'Checking cart change','tool':name,'source':'model'})
                     result=await conversational_cart_edit(s,mcp,function.get('arguments','{}'))

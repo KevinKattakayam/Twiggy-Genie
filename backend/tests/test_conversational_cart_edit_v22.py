@@ -18,7 +18,7 @@ class CartEditReviewTest(unittest.TestCase):
 
     def tearDown(self):TargetedRepairTest.tearDown(self)
 
-    def turn(self,arguments,provider='groq'):
+    def turn(self,arguments,provider='groq',tool='review_cart_edit'):
         raw=json.dumps(arguments)
         async def local_call(mcp,name,args):
             self.assertEqual(name,'view_cart')
@@ -26,10 +26,10 @@ class CartEditReviewTest(unittest.TestCase):
         async def run():
             mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
             if provider=='groq':
-                response=({'role':'assistant','content':None,'tool_calls':[{'id':'synthetic','type':'function','function':{'name':'review_cart_edit','arguments':raw}}]}, {})
+                response=({'role':'assistant','content':None,'tool_calls':[{'id':'synthetic','type':'function','function':{'name':tool,'arguments':raw}}]}, {})
                 with patch.object(genie,'DB',self.db),patch.object(genie,'call',side_effect=local_call),patch.object(genie,'resilient_groq_complete',AsyncMock(return_value=response)),patch.dict(os.environ,{'GROQ_API_KEY':'fixture-only','GROQ_MODEL':'fixture-only'}):
                     return [item async for item in genie.groq_turn('Please make the earlier selection larger.',self.session,mcp)]
-            response=Mock();response.json.return_value={'status':'completed','usage':{},'output':[{'type':'function_call','name':'review_cart_edit','call_id':'synthetic','arguments':raw}]}
+            response=Mock();response.json.return_value={'status':'completed','usage':{},'output':[{'type':'function_call','name':tool,'call_id':'synthetic','arguments':raw}]}
             with patch.object(genie,'DB',self.db),patch.object(genie,'call',side_effect=local_call),patch('httpx.AsyncClient.post',AsyncMock(return_value=response)),patch.dict(os.environ,{'OPENAI_API_KEY':'fixture-only','OPENAI_MODEL':'fixture-only'}):
                 return [item async for item in genie.openai_turn('Please remove that item.',self.session,mcp)]
         return asyncio.run(run())
@@ -99,6 +99,30 @@ class CartEditReviewTest(unittest.TestCase):
         self.assertEqual(result['status'],'RECONCILIATION_REQUIRED')
         cart=proposals.apply(self.db,1,result['proposals'][0]['proposal_id'])
         self.assertFalse(cart['checkout_ready']);self.assertEqual([i['dish_id'] for i in cart['items']],['fern'])
+
+    def test_combined_requirements_review_preserves_account_and_unrelated_cart(self):
+        before=commerce.view(self.db,1,self.catalog)
+        events=self.turn({'requested_diet':'jain','request_allergens':['sesame'],
+            'budget_paise':60000,'budget_scope':'food_subtotal','max_spice_level':3},tool='review_order_requirements')
+        proposal=next(data for kind,data in events if kind=='order_requirements_review')['proposals'][0]
+        self.assertEqual(commerce.view(self.db,1,self.catalog),before)
+        self.assertFalse(proposal['review']['snapshot']['checkout_ready'])
+        result=proposals.apply(self.db,1,proposal['proposal_id'])
+        self.assertFalse(result['checkout_ready'])
+        self.assertEqual({i['dish_id'] for i in result['items']},{'sun','fern'})
+        self.assertEqual(result['constraints']['profile_allergens'],['peanut'])
+        self.assertEqual(result['constraints']['request_allergens'],['sesame'])
+        self.assertEqual(result['constraints']['request_diet'],'jain')
+        self.assertEqual(result['constraints']['budget_paise'],60000)
+        self.assertEqual(result['constraints']['max_spice_level'],3)
+
+    def test_requirements_ambiguous_invalid_or_stale_do_not_apply(self):
+        for args in ({'budget_paise':50000}, {'request_allergens':['']},
+                     {'max_spice_level':3,'unresolved_requirements':['avoid a particular cuisine']}, {}):
+            self.assertNotIn('order_requirements_review',[kind for kind,_ in self.turn(args,tool='review_order_requirements')])
+        proposal=next(data for kind,data in self.turn({'max_spice_level':4},'openai','review_order_requirements') if kind=='order_requirements_review')['proposals'][0]
+        commerce.update_cart(self.db,1,self.catalog,'fern',2,'set',None,None,None,None,False)
+        with self.assertRaises(commerce.Rejected):proposals.apply(self.db,1,proposal['proposal_id'])
 
 
 if __name__=='__main__':unittest.main()
