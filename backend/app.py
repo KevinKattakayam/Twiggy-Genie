@@ -508,6 +508,22 @@ def get_profile(authorization: str | None = Header(default=None)):
         raise HTTPException(status_code=401, detail='Unauthorized')
     return user
 
+@app.get('/api/orders/{order_id}/local-event')
+def postgres_local_order_event(order_id: str, authorization: str | None = Header(default=None)):
+    """Owner-scoped local PostgreSQL event projection status, not merchant delivery."""
+    if not postgres_enabled():
+        raise HTTPException(status_code=404, detail='Not found')
+    user=profile_for_token(authorization)
+    if not user:
+        raise HTTPException(status_code=401, detail='Unauthorized')
+    from backend import postgres_order_outbox, postgres_app_storage
+    try:
+        return postgres_order_outbox.customer_status(user['id'],sha256(authorization[7:].encode()).hexdigest(),order_id)
+    except postgres_app_storage.Rejected:
+        raise HTTPException(status_code=401, detail='Unauthorized') from None
+    except ValueError:
+        raise HTTPException(status_code=400, detail='Invalid order identity') from None
+
 app.include_router(genie_router)
 app.mount('/assets', StaticFiles(directory=ROOT / 'frontend'), name='assets')
 
