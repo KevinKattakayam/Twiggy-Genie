@@ -13,14 +13,14 @@ import time
 from contextlib import closing
 from anyio import CapacityLimiter, to_thread
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import httpx
 from fastapi import APIRouter, Cookie, Header, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 from backend.policy import catalog_facts, evaluate, normalize_allergen
 from backend.demo_intent import explicit_allergen_request, literal_cuisine_query, literal_food_query, literal_restaurant_query
 from backend import accounts, budget_intent, combined_request, commerce, contract_recovery, diagnostics, food_continuation, groq, meal_intent, order_change_intent, planning, proposals, recovery, workflow_routing, recommendation_assurance, recommendation_recomputation, request_store, request_intelligence, intent_graph
@@ -774,10 +774,10 @@ async def review_recommendation_selection(body: RecommendationSelection, request
         return public_data(result)
 
 class Entry(BaseModel):
-    diet: str = 'veg'
-    allergens: list[str] = Field(default_factory=list, max_length=50)
-    city: str = Field(default='Pune', min_length=1, max_length=120)
-    budget: int = Field(default=500, ge=0, le=10000000, strict=True)
+    diet: Literal['veg','jain','eggetarian','nonveg']
+    allergens: list[Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=120)]] = Field(max_length=50)
+    city: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=120)]
+    budget: int = Field(ge=0, le=10000000, strict=True)
     use_demo_location: bool = Field(default=False, strict=True)
 
 class Chat(BaseModel):
@@ -1802,8 +1802,16 @@ async def entry(body: Entry, request: Request, response: Response, x_twiggy_requ
         raise HTTPException(409, 'A previous placement remains unresolved. Check its outcome before starting another session.')
     if body.diet not in {'veg','jain','eggetarian','nonveg'}:
         raise HTTPException(422, 'Invalid diet')
-    if body.use_demo_location and body.city.strip().casefold() != 'pune':
-        raise HTTPException(422, 'The synthetic demo point is only available for Pune.')
+    demo_point=None
+    if body.use_demo_location:
+        from backend.demo_location import catalog_anchor
+        try:
+            with closing(connect(DB)) as db:
+                demo_point=catalog_anchor(commerce.catalog(db),body.city)
+        except Exception:
+            raise HTTPException(503,'The catalog location is unavailable.') from None
+        if demo_point is None:
+            raise HTTPException(422,'No catalog location is available for a synthetic delivery point in this city.')
     try:
         async with httpx.AsyncClient(timeout=15) as http:
             result = await http.post(API_BASE + '/api/eval/token', json=body.model_dump(exclude={'use_demo_location'}))
@@ -1817,7 +1825,7 @@ async def entry(body: Entry, request: Request, response: Response, x_twiggy_requ
                 owner = db.execute('SELECT user_id FROM tokens WHERE token_hash=?', (sha256(token.encode()).hexdigest(),)).fetchone()
                 if not owner or owner[0] != user_id:
                     raise ValueError('MCP and Genie databases do not match')
-                db.execute('INSERT INTO delivery_points(user_id,latitude,longitude) VALUES(?,?,?)', (user_id, 18.52, 73.856))
+                db.execute('INSERT INTO delivery_points(user_id,latitude,longitude) VALUES(?,?,?)', (user_id, *demo_point))
         async with client(token) as mcp:
             cart = await view(mcp)
     except Exception:

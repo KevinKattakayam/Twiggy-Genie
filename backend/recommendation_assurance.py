@@ -292,9 +292,10 @@ def verify(db_path, session, proposal, *, now=None):
     from backend import contextual_ranking
     active_context=contextual_ranking.active_rules(session.get('context_ranking_context'),session.get('context_ranking_rules',[])) if proposal.ranking=='catalog_order' else []
     explicit_soft=bool(req and ((req.cuisine and not req.cuisine_hard) or (req.restaurant_requirement and not req.restaurant_hard)))
-    if proposal.ranking=='catalog_order' and ((preferences and any((preferences['cuisines'],preferences['preferred_spice'] is not None,preferences['preferred_budget_paise'] is not None))) or (learned and (learned['frequent_dishes'] or learned['frequent_cuisines'] or learned['preferred_spice'] is not None or learned['median_food_subtotal_paise'] is not None)) or active_context or explicit_soft):
-        preferences=preferences or {'cuisines':[],'preferred_spice':None,'preferred_budget_paise':None}
+    if proposal.ranking=='catalog_order' and ((preferences and any((preferences['cuisines'],preferences['preferred_spice'] is not None,preferences['preferred_budget_paise'] is not None,preferences.get('favorite_dish_ids')))) or (learned and (learned['frequent_dishes'] or learned['frequent_cuisines'] or learned['preferred_spice'] is not None or learned['median_food_subtotal_paise'] is not None)) or active_context or explicit_soft):
+        preferences=preferences or {'cuisines':[],'preferred_spice':None,'preferred_budget_paise':None,'favorite_dish_ids':[]}
         cuisines={c.casefold() for c in preferences['cuisines']}
+        favorites=set(preferences.get('favorite_dish_ids',[]))
         frequent={item['dish_id']:item['order_count'] for item in (learned or {}).get('frequent_dishes',[])}
         inferred_cuisines={item['cuisine'] for item in (learned or {}).get('frequent_cuisines',[])} if not cuisines else set()
         inferred_spice=(learned or {}).get('preferred_spice') if preferences['preferred_spice'] is None else None
@@ -312,12 +313,13 @@ def verify(db_path, session, proposal, *, now=None):
             # whole food subtotal, not just the newly suggested dish.
             price=row.get('cart_total_if_added_paise');budget=preferences['preferred_budget_paise']
             budget_penalty=0 if budget is None or type(price) is int and price<=budget else 1
+            favorite_penalty=0 if not favorites or row.get('candidate_id') in favorites else 1
             context_penalty=0 if not active_context or isinstance(cuisine,str) and any(cuisine.casefold()==rule['cuisine'] for rule in active_context) else 1
             inferred_cuisine_penalty=0 if not inferred_cuisines or isinstance(cuisine,str) and cuisine.casefold() in inferred_cuisines else 1
             inferred_spice_unknown=inferred_spice is not None and type(spice) is not int
             inferred_spice_distance=abs(spice-inferred_spice) if inferred_spice is not None and type(spice) is int else 0
             inferred_budget_penalty=0 if inferred_budget is None or type(price) is int and price<=inferred_budget else 1
-            return ({'VERIFIED':0,'CONDITIONAL':1}.get(row['status'],2),request_cuisine_penalty,request_restaurant_penalty,cuisine_penalty,budget_penalty,spice_unknown,spice_distance,context_penalty,inferred_cuisine_penalty,inferred_spice_unknown,inferred_spice_distance,inferred_budget_penalty,-frequent.get(row.get('candidate_id'),0))
+            return ({'VERIFIED':0,'CONDITIONAL':1}.get(row['status'],2),request_cuisine_penalty,request_restaurant_penalty,cuisine_penalty,budget_penalty,spice_unknown,spice_distance,favorite_penalty,context_penalty,inferred_cuisine_penalty,inferred_spice_unknown,inferred_spice_distance,inferred_budget_penalty,-frequent.get(row.get('candidate_id'),0))
         output.sort(key=preference_score)
         for row in output:
             if row['status'] in ('VERIFIED','CONDITIONAL'):
