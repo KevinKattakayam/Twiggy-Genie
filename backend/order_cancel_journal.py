@@ -79,6 +79,8 @@ def apply(path,uid,operation_id,workflow,order_id,*,bearer_digest=None):
         if commerce.order_status(order,now)['state']!='PLACED':raise Conflict('Order cannot be cancelled.')
         if db.execute('UPDATE orders SET cancelled_at=? WHERE id=? AND user_id=? AND cancelled_at IS NULL',(now,order_id,uid)).rowcount!=1:raise Conflict('Order changed.')
         db.execute("UPDATE order_cancellation_operations_v1 SET state='COMMITTED',cancelled_at=?,updated_at=? WHERE user_id=? AND operation_id=?",(now,now,uid,operation_id))
+        from backend import cancellation_reconstruction_evidence
+        cancellation_reconstruction_evidence.capture(db,uid,operation_id,workflow,order_id,order,now)
         return {**commerce.order_status((order[0],order[1],order[2],now),now),'operation':{'id':operation_id,'status':'COMMITTED','replayed':False}}
 
 

@@ -193,18 +193,19 @@ def _validate_policy(policy):
         raise AuthenticationError('Evidence authentication policy is invalid.')
 
 
-def _message(policy,key_id,evidence_id,digest,stream_id,sequence,binding,backup):
+def _message(policy,key_id,evidence_id,digest,stream_id,sequence,binding,backup,*,purpose='twiggy.cart-evidence'):
     if (not re.fullmatch('[0-9a-f]{32}',evidence_id) or not re.fullmatch('[0-9a-f]{64}',digest)
         or not re.fullmatch('[0-9a-f]{32}',stream_id) or type(sequence) is not int or sequence<1
         or not isinstance(binding,dict) or not isinstance(backup,str) or not re.fullmatch('[0-9a-f]{64}',backup)):
         raise AuthenticationError('Evidence authentication inputs are invalid.')
-    return {'schema_version':1,'purpose':'twiggy.cart-evidence','algorithm':'Ed25519',
+    if purpose not in {'twiggy.cart-evidence','twiggy.cancel-reconstruction'}:raise AuthenticationError('Invalid evidence purpose.')
+    return {'schema_version':1,'purpose':purpose,'algorithm':'Ed25519',
             'producer':policy['producer'],'key_id':key_id,'evidence_id':evidence_id,
             'evidence_sha256':digest,'stream_id':stream_id,'sequence':sequence,
             'recovery_binding':binding,'backup_sha256':backup}
 
 
-def sign_locked(record,policy,destination_policy,body,sequence,evidence_id,digest):
+def sign_locked(record,policy,destination_policy,body,sequence,evidence_id,digest,*,purpose='twiggy.cart-evidence'):
     """Publish a signature before anchoring it in the already-locked reference."""
     _validate_policy(policy)
     keydir=os.environ.get('TWIGGY_EVIDENCE_KEY_DIRECTORY')
@@ -218,12 +219,12 @@ def sign_locked(record,policy,destination_policy,body,sequence,evidence_id,diges
         kid=previous.get('key_id') if isinstance(previous,dict) else policy['active_key']
         if kid not in policy['public_keys']:raise AuthenticationError('Evidence signing key unavailable.')
         message=_message(policy,kid,evidence_id,digest,destination_policy[0],sequence,
-                         body['before']['binding'],body['before']['backup_sha256'])
+                         body['before']['binding'],body['before']['backup_sha256'],purpose=purpose)
         pub=_read_key(fd,kid+'.public')
         if pub.hex()!=policy['public_keys'][kid]:raise AuthenticationError('Evidence public key changed.')
         filename=evidence_id+'.'+kid+'.signature'
         if previous:
-            verify_locked(record,destination_policy,evidence_id,digest,sequence,body,keydir,required=True)
+            verify_locked(record,destination_policy,evidence_id,digest,sequence,body,keydir,required=True,purpose=purpose)
             return
         private=_read_key(fd,kid+'.private')
         key=Ed25519PrivateKey.from_private_bytes(private)
@@ -236,7 +237,7 @@ def sign_locked(record,policy,destination_policy,body,sequence,evidence_id,diges
     finally:os.close(fd)
 
 
-def verify_locked(record,destination_policy,evidence_id,digest,sequence,body,key_directory,*,required=False):
+def verify_locked(record,destination_policy,evidence_id,digest,sequence,body,key_directory,*,required=False,purpose='twiggy.cart-evidence'):
     """Verify an anchored signature using the separately protected key ring."""
     policy=record.get('cart_evidence_auth_v1')
     if policy is None:
@@ -262,7 +263,7 @@ def verify_locked(record,destination_policy,evidence_id,digest,sequence,body,key
     except (OSError,ValueError,TypeError):raise AuthenticationError('Evidence signature unavailable.') from None
     finally:os.close(fd)
     message=_message(policy,kid,evidence_id,digest,destination_policy[0],sequence,
-                     body['before']['binding'],body['before']['backup_sha256'])
+                     body['before']['binding'],body['before']['backup_sha256'],purpose=purpose)
     try:
         if (not isinstance(envelope,dict) or set(envelope)!={'message','signature'} or envelope['message']!=message
             or not isinstance(envelope['signature'],str) or not re.fullmatch('[0-9a-f]{128}',envelope['signature'])):
