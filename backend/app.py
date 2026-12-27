@@ -345,7 +345,7 @@ def preview_order(ctx: Context) -> Result:
     """Validate the live cart and issue an expiring, single-use confirmation."""
     if postgres_enabled():
         from backend import postgres_app_storage
-        return result_call(postgres_app_storage.preview,user_for(ctx)['id'],authority_for(ctx))
+        return result_call(postgres_app_storage.preview,user_for(ctx)['id'],authority_for(ctx),workflow=ctx.request_context.request.scope['state'].get('twiggy_workflow'))
     return result_call(commerce.preview, DB, user_for(ctx)['id'], fixture(),bearer_digest=authority_for(ctx))
 
 @mcp.tool()
@@ -353,7 +353,7 @@ def place_order(confirmation_id: str, ctx: Context, high_value_acknowledged_tota
     """Place a previewed simulated order; totals above 200000 paise require exact-total acknowledgement."""
     if postgres_enabled():
         from backend import postgres_app_storage
-        return result_call(postgres_app_storage.place,user_for(ctx)['id'],authority_for(ctx),confirmation_id,high_value_acknowledged_total_paise)
+        return result_call(postgres_app_storage.place,user_for(ctx)['id'],authority_for(ctx),confirmation_id,high_value_acknowledged_total_paise,workflow=ctx.request_context.request.scope['state'].get('twiggy_workflow'))
     return result_call(commerce.place, DB, user_for(ctx)['id'], fixture(), confirmation_id, high_value_acknowledged_total_paise,bearer_digest=authority_for(ctx))
 
 @mcp.tool()
@@ -378,7 +378,7 @@ def cancel_order(order_id: str, ctx: Context, operation_id: str | None = None, w
     if postgres_enabled():
         from backend import postgres_app_storage
         if workflow_id is not None:return Result(status='NOT_IMPLEMENTED',message='Workflow-owned cancellation is unavailable on this backend.')
-        return result_call(postgres_app_storage.cancel,user_for(ctx)['id'],authority_for(ctx),order_id,operation_id)
+        return result_call(postgres_app_storage.cancel,user_for(ctx)['id'],authority_for(ctx),order_id,operation_id,workflow=ctx.request_context.request.scope['state'].get('twiggy_workflow'))
     uid=user_for(ctx)['id'];authority=authority_for(ctx)
     if operation_id is not None or workflow_id is not None:
         # IDs are references only: an existing server-prepared lease-bound

@@ -406,7 +406,7 @@ def edit(uid,digest,dish,quantity,operation,operation_id,expected,*,workflow=Non
         return result
 
 
-def preview(uid,digest):
+def preview(uid,digest,*,workflow=None):
     """Issue a review-bound token; preview itself is not approval."""
     dsn,epoch=_settings()
     with connection(dsn) as db,transaction(db):
@@ -415,23 +415,33 @@ def preview(uid,digest):
         if not row:raise Rejected('Cart unavailable.')
         from backend.postgres_genie_checkout import require_clear
         require_clear(db,uid,epoch)
+        workflow_id=None
+        if workflow is not None:
+            from backend import postgres_cart_workflow
+            workflow_id=postgres_cart_workflow.validate_effect(db,uid,digest,epoch,workflow,'preview',{})
         version=int(row[0][0]);items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
         snapshot=commerce.snapshot(user,_conf(version,row[0][1]),items,catalog)
         token=secrets.token_urlsafe(32);now=time.time();expiry=now+commerce.PREVIEW_TTL_SECONDS
         db.params('INSERT INTO twiggy_app_v1.confirmations VALUES($1,$2,$3::jsonb,$4,FALSE,$5,$6,$7,$8)',
                   (sha256(token.encode()).hexdigest(),uid,_json(snapshot),expiry,version,generation,revision,epoch))
+        if workflow_id is not None:postgres_cart_workflow.complete(db,workflow_id)
         return {'confirmation_id':token,'expires_at':commerce.timestamp(expiry),'preview':snapshot,
                 'high_value_acknowledgement_required':snapshot['total_paise']>commerce.HIGH_VALUE_PAISE,
                 'warnings':['Synthetic simulated order; preview does not establish approval.']}
 
 
-def place(uid,digest,confirmation,acknowledgement):
+def place(uid,digest,confirmation,acknowledgement,*,workflow=None):
     """An explicit direct customer call consumes a bound single-use preview."""
     if not isinstance(confirmation,str) or not 1<=len(confirmation)<=200:raise Rejected('Invalid confirmation.')
     token_hash=sha256(confirmation.encode()).hexdigest();dsn,epoch=_settings()
     with connection(dsn) as db,transaction(db):
         _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
         cart_row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        if not cart_row:raise Rejected('Cart unavailable.')
+        workflow_id=None
+        if workflow is not None:
+            from backend import postgres_cart_workflow
+            workflow_id=postgres_cart_workflow.validate_effect(db,uid,digest,epoch,workflow,'placement',{'confirmation_id':confirmation,'acknowledgement':acknowledgement})
         marker=db.params('SELECT confirmation_hash,recovery_epoch,state FROM twiggy_app_v1.genie_checkout_v1 WHERE user_id=$1',(uid,))
         if marker and (int(marker[0][1])!=epoch or (marker[0][2]=='DISPATCHED' and marker[0][0]!=token_hash)):
             raise Rejected('An earlier order requires reconciliation.')
@@ -442,6 +452,7 @@ def place(uid,digest,confirmation,acknowledgement):
         if consumed=='t':
             orders=db.params('SELECT id FROM twiggy_app_v1.orders WHERE confirmation_hash=$1 AND user_id=$2',(token_hash,uid))
             if not orders:raise Rejected('Order outcome requires reconciliation.')
+            if workflow_id is not None:postgres_cart_workflow.complete(db,workflow_id)
             return {'order_id':orders[0][0],'retry':True}
         now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0])
         if now>=float(expiry) or int(cart_row[0][0])!=int(version) or (generation,revision)!=(saved_generation,int(saved_revision)):
@@ -457,6 +468,7 @@ def place(uid,digest,confirmation,acknowledgement):
         db.params('UPDATE twiggy_app_v1.confirmations SET consumed=TRUE WHERE token_hash=$1 AND user_id=$2',(token_hash,uid))
         db.params('DELETE FROM twiggy_app_v1.cart_items WHERE user_id=$1',(uid,))
         db.params("UPDATE twiggy_app_v1.carts SET version=version+1,constraints='{}'::jsonb WHERE user_id=$1",(uid,))
+        if workflow_id is not None:postgres_cart_workflow.complete(db,workflow_id)
         return {'order_id':order,'retry':False,'state':'PLACED','snapshot':live,'simulated':True}
 
 
@@ -476,7 +488,7 @@ def track(uid,digest,order_id=None,confirmation=None):
         return commerce.order_status((r[0],r[1],float(r[2]),float(r[3]) if r[3] is not None else None),time.time())
 
 
-def cancel(uid,digest,order_id,operation_id=None):
+def cancel(uid,digest,order_id,operation_id=None,*,workflow=None):
     if not isinstance(order_id,str) or not 1<=len(order_id)<=120:raise Rejected('Invalid order.')
     if operation_id is not None and (not isinstance(operation_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id)):
         raise Rejected('Invalid cancellation operation identity.')
@@ -485,12 +497,17 @@ def cancel(uid,digest,order_id,operation_id=None):
         _guard(db,epoch);_auth(db,uid,digest)
         row=db.params('SELECT id,snapshot::text,placed_at,cancelled_at,recovery_epoch FROM twiggy_app_v1.orders WHERE id=$1 AND user_id=$2 FOR UPDATE',(order_id,uid))
         if not row:raise Rejected('Order not found.')
+        workflow_id=None
+        if workflow is not None:
+            from backend import postgres_cart_workflow
+            workflow_id=postgres_cart_workflow.validate_effect(db,uid,digest,epoch,workflow,'cancellation',{'order_id':order_id,'operation_id':operation_id})
         r=row[0]
         if int(r[4])!=epoch:raise Rejected('Order requires recovery reconciliation.')
         if operation_id:
             old=db.params('SELECT request_hash,cancelled_at,recovery_epoch FROM twiggy_app_v1.cancellation_operations WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
             if old:
                 if int(old[0][2])!=epoch or old[0][0]!=request_hash or r[3] is None or float(r[3])!=float(old[0][1]):raise Rejected('Cancellation requires reconciliation.')
+                if workflow_id is not None:postgres_cart_workflow.complete(db,workflow_id)
                 return {**commerce.order_status((r[0],r[1],float(r[2]),float(r[3])),time.time()),'operation':{'id':operation_id,'status':'COMMITTED','replayed':True}}
         now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0])
         current=commerce.order_status((r[0],r[1],float(r[2]),float(r[3]) if r[3] is not None else None),now)
@@ -501,4 +518,5 @@ def cancel(uid,digest,order_id,operation_id=None):
             db.params('INSERT INTO twiggy_app_v1.cancellation_operations VALUES($1,$2,$3,$4,$5,$6)',(uid,operation_id,request_hash,order_id,now,epoch))
         result=commerce.order_status((r[0],r[1],float(r[2]),now),now)
         if operation_id:result['operation']={'id':operation_id,'status':'COMMITTED','replayed':False}
+        if workflow_id is not None:postgres_cart_workflow.complete(db,workflow_id)
         return result

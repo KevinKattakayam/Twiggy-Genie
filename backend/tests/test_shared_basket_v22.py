@@ -27,6 +27,27 @@ class BasketTests(unittest.TestCase):
         self.assertEqual(result['status'],'NEEDS_CUSTOMER_DECISION');self.assertNotIn('review_id',result)
         with self.assertRaises(groups.GroupConflict):basket.repair(self.db,2,self.gid,locked['group_revision'],bearer_digest=self.digests[2])
 
+    def test_auto_repair_reports_truncated_search_as_unresolved(self):
+        import copy,json
+        from unittest.mock import patch
+        from backend.dev_api import connect
+        from backend import group_shared_dishes
+        state=groups.inspect(self.db,1,self.gid);members=[m['member_id'] for m in state['members']]
+        item={'selection_id':None,'dish_id':'d4','quantity':1,'shares':[{'member_id':members[0],'weight':1},{'member_id':members[1],'weight':2}]}
+        review=basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        with connect(self.db) as db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            template=next(d for r in catalog for d in r['dishes'] if d['id']=='d4')
+            for i in range(520):
+                extra=copy.deepcopy(template);extra['id']='unfamiliar-'+str(i);catalog[0]['dishes'].append(extra)
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+        with patch.object(group_shared_dishes,'_quote_in_transaction',return_value={'status':'INVALID'}):
+            result=basket.repair(self.db,1,self.gid,applied['group_revision'],bearer_digest=self.digests[1])
+        self.assertEqual(result['status'],'NEEDS_CUSTOMER_DECISION');self.assertFalse(result['search_complete'])
+        self.assertNotIn('review_id',result)
+
     def test_two_shared_dishes_and_personal_checkout(self):
         state=groups.inspect(self.db,1,self.gid)
         groups.select(self.db,1,self.gid,state['revision'],state['selection_revision'],[{'dish_id':'d4','quantity':1,'locked':True}])

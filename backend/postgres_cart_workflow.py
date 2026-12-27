@@ -15,21 +15,35 @@ def _request(operation,dish,quantity,operation_id,expected):
         'operation_id':operation_id,'expected_cart_version':expected}).encode()).hexdigest()
 
 
-def prepare(uid,digest,sid,operation,dish,quantity,operation_id,expected):
-    if (operation not in ('add','set','remove') or not isinstance(dish,str) or not 1<=len(dish)<=120
-        or type(quantity) is not int or not isinstance(operation_id,str)
-        or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id) or type(expected) is not int or expected<0):
-        raise store.Rejected('Invalid workflow request.')
+def _prepare(uid,digest,sid,kind,request_hash):
     session=leases._session(sid);dsn,epoch=store._settings();ident=secrets.token_urlsafe(24)
     with connection(dsn) as db,transaction(db):
         store._guard(db,epoch);store._auth(db,uid,digest)
         now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0])
         db.params('''INSERT INTO twiggy_app_v1.replacement_workflow_v1
           (workflow_id,user_id,session_hash,token_hash,recovery_epoch,deadline,state,operation_kind,request_hash)
-          VALUES($1,$2,$3,$4,$5,$6,'ACTIVE','cart_edit',$7)''',
-          (ident,uid,session,digest,epoch,now+60,_request(operation,dish,quantity,operation_id,expected)))
+          VALUES($1,$2,$3,$4,$5,$6,'ACTIVE',$7,$8)''',
+          (ident,uid,session,digest,epoch,now+60,kind,request_hash))
     lease=leases.acquire(uid,digest,sid,ident)
     return {'id':ident,'fence':lease['fence'],'secret':lease['lease']}
+
+
+def prepare(uid,digest,sid,operation,dish,quantity,operation_id,expected):
+    if (operation not in ('add','set','remove') or not isinstance(dish,str) or not 1<=len(dish)<=120
+        or type(quantity) is not int or not isinstance(operation_id,str)
+        or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id) or type(expected) is not int or expected<0):
+        raise store.Rejected('Invalid workflow request.')
+    return _prepare(uid,digest,sid,'cart_edit',_request(operation,dish,quantity,operation_id,expected))
+
+
+def _effect_hash(kind,arguments):
+    return sha256(store._json({'operation':kind,'arguments':arguments}).encode()).hexdigest()
+
+
+def prepare_effect(uid,digest,sid,kind,arguments):
+    if kind not in ('preview','placement','cancellation') or not isinstance(arguments,dict):
+        raise store.Rejected('Invalid workflow request.')
+    return _prepare(uid,digest,sid,kind,_effect_hash(kind,arguments))
 
 
 def headers(capability):
@@ -37,8 +51,8 @@ def headers(capability):
             'X-Twiggy-Workflow-Lease':capability['secret']}
 
 
-def validate(db,uid,digest,epoch,capability,operation,dish,quantity,operation_id,expected):
-    """Call after taking the cart write lock, inside the effect transaction."""
+def validate_effect(db,uid,digest,epoch,capability,kind,arguments):
+    """Validate the request and lease under the effect transaction's locks."""
     if not isinstance(capability,dict) or set(capability)!={'id','fence','secret'}:
         raise store.Rejected('Invalid workflow authority.')
     ident,fence,secret=capability['id'],capability['fence'],capability['secret']
@@ -50,13 +64,22 @@ def validate(db,uid,digest,epoch,capability,operation,dish,quantity,operation_id
       FROM twiggy_app_v1.replacement_workflow_v1 WHERE workflow_id=$1 AND user_id=$2 FOR UPDATE''',(ident,uid))
     now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0])
     if not rows:raise store.Rejected('Workflow unavailable.')
-    token,stored_epoch,stored_fence,hashed,expires,deadline,state,kind,request_hash=rows[0]
-    if (token!=digest or int(stored_epoch)!=epoch or kind!='cart_edit'
-        or request_hash!=_request(operation,dish,quantity,operation_id,expected)):
+    token,stored_epoch,stored_fence,hashed,expires,deadline,state,stored_kind,request_hash=rows[0]
+    expected_hash=(_request(arguments['operation'],arguments['dish_id'],arguments['quantity'],arguments['operation_id'],arguments['expected_cart_version'])
+        if kind=='cart_edit' else _effect_hash(kind,arguments))
+    if (token!=digest or int(stored_epoch)!=epoch or stored_kind!=kind
+        or request_hash!=expected_hash):
         raise store.Rejected('Workflow does not match this operation.')
     leases.verify_locked_lease(stored_fence,hashed,expires,deadline,state,
         {'status':'LEASED','fence':int(fence),'lease':secret},now)
     return ident
+
+
+def validate(db,uid,digest,epoch,capability,operation,dish,quantity,operation_id,expected):
+    """Check a cart lease after the cart write lock is held."""
+    return validate_effect(db,uid,digest,epoch,capability,'cart_edit',
+        {'operation':operation,'dish_id':dish,'quantity':quantity,
+         'operation_id':operation_id,'expected_cart_version':expected})
 
 
 def complete(db,ident):

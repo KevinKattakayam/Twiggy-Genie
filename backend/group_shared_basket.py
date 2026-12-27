@@ -160,7 +160,7 @@ def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
                 if quote.get('status')=='VERIFIED_QUOTE':valid.append(dish)
                 elif quote.get('status') in ('UNKNOWN','STALE'):unknown=True
             if not valid:
-                return {'status':'NEEDS_CUSTOMER_DECISION' if locked or unknown else 'NO_VERIFIED_ALTERNATIVE',
+                return {'status':'NEEDS_CUSTOMER_DECISION' if locked or unknown or incomplete else 'NO_VERIFIED_ALTERNATIVE',
                     'search_complete':not incomplete and not unknown,'candidate_checks':checks,'combinations_checked':0,
                     'message':'No verified basket was found. Check locks, participant requirements, individual selections and catalog facts.',
                     'checkout_authorization':'NOT_GRANTED'}

@@ -858,3 +858,28 @@ reported conservatively. An unavailable locked selection requires customer
 action. Active-selection departure, selective approvals and automated changes
 to individual selections or shares remain open. Existing 20-selection and
 20-purchased-unit bounds remain in force.
+
+V26 also extends the existing PostgreSQL Genie lease journal to preview,
+placement and cancellation. Each internally dispatched request is bound to
+its operation kind and arguments; the transaction locks and checks the lease,
+current bearer and recovery epoch before creating the preview, placing the
+order or cancelling it. Placement retains the existing customer review,
+high-value approval, confirmation and dispatch reconciliation. Cancellation
+retains owner-scoped order locking and operation idempotency. Direct external
+MCP clients continue to use their established authority without internal lease
+headers. The V25 authority matrix remains accurate for cart and reviewed
+proposals; its preview, placement and cancellation rows are superseded for
+Genie dispatch by this paragraph. Explicit approval remains session review and
+checkout-marker authority, not a separately leased operation. Restriction
+changes do not yet use the common lease. An interrupted cancellation still
+requires order-status reconciliation; it is not automatically replayed.
+
+Focused tests used synthetic catalogs and disposable local databases. An
+unavailable shared dish was replaced in a three-account, multi-restaurant HTTP
+journey with a participant lock, unanimous review, simulated checkout and
+participant receipts. PostgreSQL tests rejected expired placement and
+cancellation leases, changed arguments and revoked credentials, and exercised
+successful placement, cancellation, direct MCP compatibility and the existing
+cart lease path. Cross-operation recovery ordering and authenticated group
+effect reconstruction remain unimplemented; independent stream sequence
+numbers do not establish their order.
