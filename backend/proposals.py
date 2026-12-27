@@ -209,7 +209,47 @@ def narrow_order_constraints(conf, raw, *, user=None):
     return result
 
 
-def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, recommendation=None, targeted_filters=None, cart_edit=None, compound_operations=None, compound_requirements=None):
+def revise_applied_constraints(conf, raw, removed, *, user):
+    """Replace only explicit current-order fields. Profile policy stays independent."""
+    intent=food_continuation.FoodContinuation.model_validate(raw or {})
+    if (intent.food_query or intent.restaurant_query or intent.required_kind or intent.cuisine
+            or intent.restaurant_requirement or intent.catalog_context or intent.quantity!=1
+            or intent.spice_required or intent.budget_scope=='unknown'):
+        raise commerce.Rejected('Resolve unsupported requirements before review.')
+    current={normalize_allergen(value) for value in conf['request_allergens']}
+    excluded={normalize_allergen(value) for value in intent.request_allergens}
+    remove={normalize_allergen(value) for value in removed}
+    profile={normalize_allergen(value) for value in user['allergens']}
+    if remove & profile:
+        raise commerce.Rejected('That allergen is excluded by your profile. This revision only changes the current order.')
+    if remove & excluded or not remove<=current:
+        raise commerce.Rejected('Specify which current-order exclusion you want to keep or withdraw.')
+    result={**conf,'request_allergens':sorted((current | excluded)-remove)}
+    if intent.requested_diet is not None:
+        result['request_diet']=intent.requested_diet
+    if intent.budget_paise is not None:
+        field='budget_paise' if intent.budget_scope=='food_subtotal' else 'per_item_budget_paise'
+        result[field]=intent.budget_paise
+    for field in ('min_spice_level','max_spice_level','max_eta_minutes'):
+        value=getattr(intent,field)
+        if value is not None:
+            result[field]=value
+    if intent.min_spice_level is not None:
+        result['spice_required']=False
+    if (result['min_spice_level'] is not None and result['max_spice_level'] is not None
+            and result['min_spice_level']>result['max_spice_level']):
+        raise commerce.Rejected('The revised spice range conflicts with the current-order limit.')
+    return result
+
+
+def proposal_constraints(conf,proposal,*,user):
+    if proposal.get('applied_revision'):
+        return revise_applied_constraints(conf,proposal.get('order_restrictions'),
+                                          proposal.get('remove_order_allergens',[]),user=user)
+    return narrow_order_constraints(conf,proposal.get('order_restrictions'),user=user)
+
+
+def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, recommendation=None, targeted_filters=None, cart_edit=None, compound_operations=None, compound_requirements=None, applied_revision=False, remove_order_allergens=()):
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         try:
@@ -459,7 +499,10 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             if (req.food_query or req.restaurant_query or req.required_kind or req.cuisine or req.restaurant_requirement
                 or req.catalog_context or req.quantity!=1 or req.spice_required or req.budget_scope=='unknown'):
                 raise commerce.Rejected('Resolve unsupported requirements before review.')
-            trial=narrow_order_constraints(conf,req.model_dump(),user=user);trial['version']+=1
+            revisions={'applied_revision':True,'remove_order_allergens':list(remove_order_allergens)} if applied_revision else {}
+            trial=proposal_constraints(conf,{'order_restrictions':req.model_dump(),**revisions},user=user)
+            if applied_revision and trial==conf:raise commerce.Rejected('The revised requirements already match this order.')
+            trial['version']+=1
             try:before=commerce.snapshot(user,conf,items,catalog,require_items=False)
             except commerce.Rejected as error:before=commerce.cart_for_review(user,conf,items,catalog,error)
             try:after=commerce.snapshot(user,trial,items,catalog,require_items=False)
@@ -467,7 +510,7 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             impact=requirement_change_impact(user,conf,trial,items,catalog)
             result={'status':'FEASIBLE' if after.get('checkout_ready') is not False else 'RECONCILIATION_REQUIRED','search_complete':True}
             proposals=[{'kind':kind,'before':before,'snapshot':after,'order_restrictions':req.model_dump(),
-                        'requirement_impact':impact,'approval_required':True}]
+                        'requirement_impact':impact,'approval_required':True,**revisions}]
         elif kind == 'request_requirements':
             if not isinstance(recommendation,dict): raise commerce.Rejected('Request unavailable.')
             draft=request_store._load(db,uid,recommendation['request_id'],stamp)
@@ -531,7 +574,8 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                         or meal_revision_guard != recommendation['intent_revision']):
                     raise commerce.Rejected('The referenced request changed; search again.')
             requirements=parsed.requirements.model_dump() if parsed.requirements else None
-            trial=narrow_order_constraints(conf,requirements,user=user)
+            revisions={'applied_revision':True,'remove_order_allergens':list(remove_order_allergens)} if applied_revision else {}
+            trial=proposal_constraints(conf,{'order_restrictions':requirements,**revisions},user=user)
             indexed={};counts={}
             for restaurant in catalog:
                 for dish in restaurant['dishes']:
@@ -592,7 +636,7 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                 raise commerce.Rejected('The complete proposed cart could not be independently verified.')
             result={'status':'FEASIBLE','search_complete':True}
             proposals=[{'kind':kind,'items':proposed,'before':before,'snapshot':after,
-                        'verification':verification,'ordinary_meal_revision':meal_revision_guard,'order_restrictions':requirements}]
+                        'verification':verification,'ordinary_meal_revision':meal_revision_guard,'order_restrictions':requirements,**revisions}]
             if protected:
                 proposals[0]['protected_items']=protected
             if recommendation is not None:
@@ -782,7 +826,7 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
             if requirement_change_impact(user,conf,trial,items,catalog)!=proposal.get('requirement_impact'):
                 raise commerce.Rejected('Budget impact changed; request a new review.')
         if proposal['kind'] in {'request_requirements','conversational_requirements'}:
-            trial=narrow_order_constraints(conf,proposal['order_restrictions'],user=user)
+            trial=proposal_constraints(conf,proposal,user=user)
             trial['version']+=1
             if requirement_change_impact(user,conf,trial,items,catalog)!=proposal.get('requirement_impact'):
                 raise commerce.Rejected('Requirement impact changed; request a new review.')
@@ -798,7 +842,7 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
             if any(items.get(dish,0)!=quantity or proposal['items'].get(dish,0)!=quantity
                    for dish,quantity in proposal.get('protected_items',{}).items()):
                 raise commerce.Rejected('A protected cart item changed; request a new review.')
-            verification_conf=narrow_order_constraints(conf,proposal.get('order_restrictions'),user=user) if proposal['kind']=='compound_cart' else conf
+            verification_conf=proposal_constraints(conf,proposal,user=user) if proposal['kind']=='compound_cart' else conf
             check=allocation_verifier.verify(user,verification_conf,catalog,
                 [{'quantity':quantity,'requirements':{}} for _,quantity in ordered],
                 [dish_id for dish_id,_ in ordered]) if ordered else {'status':'VERIFIED','subtotal_paise':0}
@@ -837,10 +881,10 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
         elif proposal['kind'] == 'clear_eta':
             conf['max_eta_minutes'] = None
         elif proposal['kind'] == 'compound_cart':
-            conf = narrow_order_constraints(conf,proposal.get('order_restrictions'),user=user)
+            conf = verification_conf
             items = proposal['items']
         elif proposal['kind'] in {'request_requirements','conversational_requirements'}:
-            conf = narrow_order_constraints(conf, proposal['order_restrictions'],user=user)
+            conf = proposal_constraints(conf,proposal,user=user)
         elif proposal['kind'] in {'budgets','budget_reconciliation'}:
             conf = narrow_order_constraints(conf, proposal.get('order_restrictions'),user=user)
             if proposal['budget_paise'] is not None: conf['budget_paise'] = proposal['budget_paise']

@@ -276,7 +276,7 @@ def participant_shares(items,member_id):
     ) for item in items for own in item['shares'] if own['member_id']==member_id}
 
 
-def repair_obligations(db,group_id,quote,*,catalog=None,listings=None):
+def repair_obligations(db,group_id,quote,*,catalog=None,listings=None,before_members=None):
     """Bind each participant's obligation to authenticated review evidence."""
     from backend.group_mixed_basket import _consent_catalog
     if catalog is None:
@@ -293,6 +293,8 @@ def repair_obligations(db,group_id,quote,*,catalog=None,listings=None):
                  for venue in catalog if venue['id'] in partitions}
     bindings={key:value for key,value in quote['bindings'].items()
               if key not in ('group_revision','catalog_revision')}
+    if before_members is not None:
+        bindings['members']=before_members
     result={}
     for uid,member,revision in db.execute('SELECT user_id,member_id,selection_revision FROM collaborative_members_v1 WHERE group_id=?',
                                           (group_id,)).fetchall():
@@ -300,6 +302,8 @@ def repair_obligations(db,group_id,quote,*,catalog=None,listings=None):
             WHERE group_id=? AND user_id=? ORDER BY dish_id""",(group_id,uid)).fetchall()
         shares=participant_shares(quote['items'],member)
         selections={entry[0] for entry in personal} | {share[0] for share in shares.values()}
+        if not selections.issubset(listings):
+            continue
         locks=[lock for lock in quote.get('locks',[])
                if lock['member_id']==member or lock['selection_id'] in shares]
         result[member]=digest({
@@ -311,11 +315,11 @@ def repair_obligations(db,group_id,quote,*,catalog=None,listings=None):
     return result
 
 
-def repair_consent_source(db,host,group_id,revision,previous,stamp):
+def repair_consent_source(db,host,group_id,revision,previous,stamp,*,active=True):
     source=db.execute("""SELECT r.review_id,r.quote_id,r.quote_json,r.expires_at
         FROM group_fractional_selections_v1 b JOIN group_shared_reviews_v1 r ON r.review_id=b.review_id
-        WHERE b.selection_id=? AND b.group_id=? AND b.active=1 AND r.state='PREPARED' AND r.expires_at>?""",
-        (previous[0],group_id,stamp)).fetchone()
+        WHERE b.selection_id=? AND b.group_id=? AND b.active=? AND r.state='PREPARED' AND r.expires_at>?""",
+        (previous[0],group_id,int(active),stamp)).fetchone()
     if not source:
         return None
     review_id,checksum,raw,expiry=source

@@ -37,10 +37,11 @@ class Intent(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     operations: list[ResolvedOperation] = Field(max_length=8)
     requirements: FoodContinuation | None = None
+    remove_order_allergens: list[str] = Field(default_factory=list,max_length=20)
 
     @model_validator(mode='after')
     def require_a_change(self):
-        if not self.operations and not self.requirements:
+        if not self.operations and not self.requirements and not self.remove_order_allergens:
             raise ValueError('A cart edit or order requirement is required')
         return self
 
@@ -79,7 +80,7 @@ _OPERATION_WORDS = {
     'set': set('set change make rakho रखें रखो करें'.split()),
 }
 _RELATIVE_INCREASE = {'more', 'extra', 'additional', 'और', 'अधिक', 'aur'}
-_GLUE = set(('please the to with from my cart of portion portions plate plates serving servings by '
+_GLUE = set(('please the to with from my cart of portion portions plate plates serving servings by off out '
              'ko mein mujhe kar karo कृपया का की के को में से लिए कर दीजिए दोबारा '
              'मात्रा हिस्सा हिस्से परोस प्लेट जगह बदले कीजिए').split())
 _CONNECTORS = set('and then but aur phir lekin please could would can you me और फिर लेकिन कृपया'.split())
@@ -106,6 +107,10 @@ def correction_reference(text):
     match=re.fullmatch(r'(?is)\s*(?:edit|revise|correct|सुधार|बदलाव|badlav)\s+([^:\n]{1,120})\s*:\s*(.*)',text)
     if match:
         return match[1].strip(),match[2].strip()
+    applied=re.fullmatch(r'(?is)\s*(?:(?:update|revise|change)\s+(?:my\s+|the\s+)?(?:current\s+)?(?:order\s+)?'
+                         r'(?:requirements|restrictions)\s+to|(?:इस ऑर्डर की )?शर्तें बदलें|(?:order ki )?shartein badlo)\s+(.+)',text)
+    if applied:
+        return 'requirements',applied[1].strip()
     instead=re.fullmatch(r'(?is)\s*(?:actually|instead|बल्कि|असल में|balki)\s*[, :]\s*(.+)',text)
     return ('',instead[1].strip()) if instead else None
 
@@ -140,6 +145,8 @@ def revise_requirements(previous, change):
     update=change.model_dump(exclude_unset=True)
     if previous.budget_paise is not None and 'budget_scope' in update and previous.budget_scope!=update['budget_scope']:
         raise ValueError('Specify whether to keep or replace the previous budget scope.')
+    if previous.cuisine and previous.cuisine_hard and change.cuisine and not change.cuisine_hard:
+        raise ValueError('State explicitly if the earlier required cuisine should change.')
     if 'request_allergens' in update:
         update['request_allergens']=sorted(set(previous.request_allergens)|set(update['request_allergens']))
     return FoodContinuation.model_validate(previous.model_dump() | update)
@@ -231,6 +238,30 @@ def _verify_operation_words(operation, residue, quantity, *, negated=False):
     if {word for word in words if not word.isdecimal()} - consumed or any(
             category(char) == 'Sc' for char in residue):
         raise ValueError('Operation contains unrepresented requirements')
+
+
+def quantity_target_has_requirements(target):
+    from backend.search import normalized
+    words=set(_words(normalized(target)))
+    return bool(contains_condition(target) or _NEGATION.search(target)
+                or words & {'only','until','when','without','avoid','budget','allergy','delivery','minutes','सिर्फ','बिना'}
+                or any(category(char)=='Sc' for char in target))
+
+
+def verify_quantity_wording(message, operation, quantity, target, reference):
+    """Independently check the complete older quantity grammar before dispatch."""
+    from backend.search import normalized
+    text=normalized(message)
+    if target:
+        if quantity_target_has_requirements(target):
+            raise ValueError('The target includes unrepresented requirements')
+        text=_hide_spans(text,[_literal_span(text,normalized(target))])
+    elif reference:
+        text=re.sub(r'(?<!\w)(?:it|that|this|isko|ise|yeh|ye)(?!\w)',' ',text,count=1)
+    else:
+        text=re.sub(r'(?<!\w)(?:the quantity|quantity|the total|total)(?!\w)',' ',text,count=1)
+    direction={'add':'increase','subtract':'decrease'}.get(operation,operation)
+    _verify_operation_words(direction,text,None if direction=='remove' else quantity)
 
 
 def verify_single_edit(message, item_name, operation, quantity, *, has_reference=False):
@@ -446,18 +477,18 @@ def cart_position(text):
     return int(match[1])-1 if match else None
 
 
-def extract(message, *, requirements_only=False, allow_single=False):
+def extract(message, *, requirements_only=False, allow_single=False, applied_revision=False):
     """Interpret complete explicit clauses only; unknown text is never discarded."""
     text=re.sub(r'(?i)(\b(?:spice(?:\s+level)?\s+)?between\s+[1-5])\s+and\s+([1-5]\b)',
                 r'\1 to \2',message.strip().rstrip('.!'))
-    connectors=r'and|then|but|और|फिर|लेकिन|aur|phir|lekin' if requirements_only else r'and|then|but'
+    connectors=r'and|then|but|और|फिर|लेकिन|aur|phir|lekin' if requirements_only or applied_revision else r'and|then|but'
     parts = re.split(rf'(?i)\s*,?\s+(?:{connectors})\s+',text)
     if not (1 if requirements_only or allow_single else 2) <= len(parts) <= 8:
         return None
     numbers = {'one':1,'two':2,'three':3,'four':4,'five':5,'six':6,'seven':7,'eight':8,'nine':9,'ten':10,
                'ek':1,'do':2,'teen':3,'char':4,'chaar':4,'paanch':5}
     num = r'(?:one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|char|chaar|paanch|\d{1,2})'
-    output=[]; requirements={}; allergens=[]
+    output=[]; requirements={}; allergens=[]; removed=[]
     for part in parts:
         part = re.sub(r'(?i)^\s*please\s+', '', part).strip()
         prefix=re.match(r"(?i)^(?:do\s+not|don['’]t|never)\s+",part)
@@ -479,7 +510,22 @@ def extract(message, *, requirements_only=False, allow_single=False):
                 return None
             continue
         part=requirement_clause(part)
-        diet=re.fullmatch(r'(?i)(?:(?:use|require)\s+)?(?:diet\s+)?(vegetarian|veg|jain|eggetarian)(?:\s+only)?',part)
+        if applied_revision:
+            withdrawal=re.fullmatch(r'(?i)(?:allow|permit|अब अनुमति दें|ab allow karo)\s+([\w\u0900-\u097f -]{1,60})',part)
+            if withdrawal:
+                name=withdrawal[1].strip()
+                if set(_words(name.casefold())) & {'only','if','or','except','budget','under','above','without','minutes','spice','अगर','या','agar','bina'}:
+                    return None
+                from backend.policy import normalize_allergen
+                removed.append(normalize_allergen({'मूंगफली':'peanut','दूध':'milk','अंडा':'egg'}.get(name,name)))
+                continue
+        if requirements_only:
+            cuisine=re.fullmatch(r'(?i)(?:prefer|पसंद|pasand)\s+([\w -]{1,80})\s+(?:cuisine|व्यंजन)',part)
+            if cuisine:
+                if 'cuisine' in requirements:return None
+                requirements.update(cuisine=cuisine[1].strip(),cuisine_hard=False)
+                continue
+        diet=re.fullmatch(r'(?i)(?:(?:use|require)\s+)?(?:diet\s+)?(vegetarian|veg|jain|eggetarian|nonveg)(?:\s+only)?',part)
         allergen=re.fullmatch(r'(?i)(?:avoid|exclude|without|no)\s+([\w\u0900-\u097f -]{1,80})',part)
         if diet:
             if 'requested_diet' in requirements:return None
@@ -539,6 +585,8 @@ def extract(message, *, requirements_only=False, allow_single=False):
         try: output.append(ResolvedOperation(operation=kind,target=target.strip(),quantity=quantity,replacement=replacement.strip() if replacement else None))
         except ValueError: return None
     if requirements_only and output:return None
+    if set(allergens)&set(removed):return None
     if allergens:requirements['request_allergens']=sorted(set(allergens))
-    try:return Intent(operations=output,requirements=FoodContinuation.model_validate(requirements) if requirements else None)
+    try:return Intent(operations=output,requirements=FoodContinuation.model_validate(requirements) if requirements else None,
+                      remove_order_allergens=sorted(set(removed)))
     except ValueError:return None

@@ -11,12 +11,13 @@ class MixedBasketTests(unittest.TestCase):
         fixture.GroupCheckoutTest.setUp(self)
         self.digests={u:sha256(fixture.TOKENS[u].encode()).hexdigest() for u in (1,2,3)}
     def tearDown(self):fixture.GroupCheckoutTest.tearDown(self)
-    def start(self,locked=False,shared_locked=False):
+    def start(self,locked=False,shared_locked=False,*,equivalent=(),share_users=None):
         state=groups.inspect(self.db,1,self.gid);groups.select(self.db,1,self.gid,state['revision'],state['selection_revision'],[{'dish_id':'d4','quantity':1,'locked':locked}])
         state=groups.inspect(self.db,1,self.gid);members=state['members']; ids=[m['member_id'] for m in members]
-        item={'selection_id':None,'dish_id':'d1','quantity':1,'shares':[{'member_id':ids[0],'weight':1},{'member_id':ids[1],'weight':1}]}
+        owners=ids[:2] if share_users is None else [groups.inspect(self.db,uid,self.gid)['member_id'] for uid in share_users]
+        item={'selection_id':None,'dish_id':'d1','quantity':1,'shares':[{'member_id':member,'weight':1} for member in owners]}
         review=basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])['review_id']
-        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,allow_equivalent=uid in equivalent,bearer_digest=self.digests[uid])
         result=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1]);active=basket.inspect_active(self.db,1,self.gid,bearer_digest=self.digests[1])
         if shared_locked:
             with connect(self.db) as db: owner=db.execute('SELECT user_id FROM collaborative_members_v1 WHERE group_id=? AND member_id=?',(self.gid,ids[0])).fetchone()[0]
@@ -52,6 +53,29 @@ class MixedBasketTests(unittest.TestCase):
         preview=checkout.preview(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,result['group_revision'])
         order=checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,preview['checkout_id'],'order')
         self.assertEqual(order['status'],'COMMITTED')
+    def test_applied_consent_survives_mixed_repair_only_for_equivalent_participant(self):
+        revision,_,_=self.start(equivalent=(1,2,3),share_users=(1,2))
+        repairs=mixed.automatic_repair(self.db,1,self.gid,revision,bearer_digest=self.digests[1])
+        self.assertEqual(repairs['status'],'PREPARED')
+        review=next((choice['review_id'] for choice in repairs['alternatives']
+                     if mixed.inspect(self.db,3,self.gid,choice['review_id'],bearer_digest=self.digests[3])['approval_carried']),None)
+        self.assertIsNotNone(review)
+        for uid in (1,2):
+            view=mixed.inspect(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+            self.assertTrue(view['approval_required'])
+        with self.assertRaises(groups.GroupConflict):
+            mixed.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        for uid in (1,2):
+            mixed.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        applied=mixed.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        self.assertEqual(applied['checkout_authorization'],'NOT_GRANTED')
+        preview=checkout.preview(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,applied['group_revision'])
+        placed=checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,preview['checkout_id'],'order')
+        self.assertEqual(placed['status'],'COMMITTED')
+        tracked=checkout.inspect(self.db,3,self.gid,preview['checkout_id'])
+        self.assertEqual(tracked['order']['order_id'],placed['order_id'])
+        self.assertEqual(tracked['my_subtotal_paise'],0)
+
     def test_automatic_repairs_compare_verified_cost_and_disruption(self):
         revision,_,_=self.start()
         with connect(self.db) as db:

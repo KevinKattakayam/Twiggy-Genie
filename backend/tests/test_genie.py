@@ -66,6 +66,83 @@ class GenieTest(unittest.TestCase):
             self.assertIn('between one and twenty', response.text)
             self.assertEqual(c.get('/api/genie/state').json()['cart']['items'][0]['quantity'], 5)
 
+    def test_applied_chat_requirements_keep_cart_for_reviewed_repair(self):
+        from backend.dev_api import connect
+        with closing(self.make_client(budget=1000)) as customer, closing(self.make_client()) as other:
+            with connect(self.db) as db:
+                owner=db.execute('SELECT max(id)-1 FROM users').fetchone()[0]
+                db.execute('INSERT OR REPLACE INTO delivery_points VALUES(?,?,?)',(owner,18.52,73.856))
+            def review(message):
+                response=customer.post('/api/genie/chat',json={'message':message})
+                response.raise_for_status()
+                return next((json.loads(frame.split('\ndata: ',1)[1])['proposals'][0] for frame in response.text.split('\n\n')
+                             if frame.startswith('event: order_requirements_review\n')),None)
+            self.post(customer,'cart',{'dish_id':'d1'})
+            self.post(customer,'cart',{'dish_id':'d4'})
+            initial=review('Update my order requirements to budget ₹550 total and avoid sesame and within 90 minutes')
+            self.assertEqual(self.post(customer,'proposals/apply',{'proposal_id':initial['proposal_id']})['status'],'OK')
+            preview=self.post(customer,'preview')['preview']['review_id']
+            change=review('सुधार शर्तें: कुल बजट ₹850 और शाकाहारी और बिना दूध और 60 मिनट के अंदर')
+            self.assertIsNotNone(change)
+            self.assertEqual(self.post(other,'proposals/apply',{'proposal_id':change['proposal_id']})['status'],'REJECTED')
+            self.assertEqual(self.post(customer,'approve',{'stage':'order','review_id':preview})['status'],'REJECTED')
+            applied=self.post(customer,'proposals/apply',{'proposal_id':change['proposal_id']})['cart']
+            self.assertFalse(applied['checkout_ready'])
+            self.assertEqual({i['dish_id']:i['quantity'] for i in applied['items']},{'d1':1,'d4':1})
+            self.assertEqual(applied['constraints']['budget_paise'],85000)
+            self.assertEqual(applied['constraints']['max_eta_minutes'],60)
+            self.assertEqual(set(applied['constraints']['request_allergens']),{'milk','sesame'})
+            self.assertIsNone(review('Revise requirements: allow peanut'))
+            withdrawal=review('badlav shartein: ab allow karo sesame')
+            self.assertIsNotNone(withdrawal)
+            cart=self.post(customer,'proposals/apply',{'proposal_id':withdrawal['proposal_id']})['cart']
+            self.assertEqual(cart['constraints']['request_allergens'],['milk'])
+            self.assertEqual(cart['constraints']['profile_allergens'],['peanut'])
+            self.assertEqual(self.post(customer,'preview')['status'],'REJECTED')
+            choices=self.post(customer,'repair-choices')
+            repair=self.post(customer,'proposals',{'kind':'repair','slots':[['d4'],['d4']],
+                'expected_cart_version':choices['cart_version']})['proposals'][0]
+            repaired=self.post(customer,'proposals/apply',{'proposal_id':repair['proposal_id']})['cart']
+            self.assertEqual([(item['dish_id'],item['quantity']) for item in repaired['items']],[('d4',2)])
+            message='Revise requirements: set Jain dal rice to one and budget ₹700 total'
+            response=customer.post('/api/genie/chat',json={'message':message})
+            frame=next(f for f in response.text.split('\n\n') if f.startswith('event: compound_cart_review\n'))
+            proposal=json.loads(frame.split('\ndata: ',1)[1])['proposals'][0]
+            self.assertEqual(self.post(customer,'preview')['status'],'REJECTED')
+            cart=self.post(customer,'proposals/apply',{'proposal_id':proposal['proposal_id']})['cart']
+            self.assertEqual([(item['dish_id'],item['quantity']) for item in cart['items']],[('d4',1)])
+            self.assertEqual(cart['constraints']['budget_paise'],70000)
+            self.assertEqual(cart['constraints']['request_allergens'],['milk'])
+            self.assertEqual(self.post(customer,'preview')['status'],'OK')
+
+    def test_conditional_legacy_quantity_does_not_mutate_even_with_unique_target(self):
+        with closing(self.make_client(budget=1000)) as customer:
+            self.post(customer,'cart',{'dish_id':'d1'})
+            before=customer.get('/api/genie/state').json()['cart']
+            for message in ('one more of paneer only if it is hot','set paneer when delivered to two',
+                            'remove one portion of paneer if below ₹10','do not change paneer to two'):
+                response=customer.post('/api/genie/chat',json={'message':message})
+                response.raise_for_status()
+                self.assertEqual(customer.get('/api/genie/state').json()['cart'],before)
+            with sqlite3.connect(self.db) as db:
+                original=db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0]
+                catalog=json.loads(original)
+                dish=next(dish for venue in catalog for dish in venue['dishes'] if dish['id']=='d1')
+                dish['name']='Paneer when hot'
+                db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+            try:
+                before=customer.get('/api/genie/state').json()['cart']
+                response=customer.post('/api/genie/chat',json={'message':'one more of Paneer when hot'})
+                self.assertIn('clarify',response.text.lower())
+                self.assertEqual(customer.get('/api/genie/state').json()['cart'],before)
+                self.assertIn('Which cart item',customer.post('/api/genie/chat',json={'message':'make it two'}).text)
+                answer=customer.post('/api/genie/chat',json={'message':'Paneer when hot'})
+                self.assertIn('Which cart item',answer.text)
+                self.assertEqual(customer.get('/api/genie/state').json()['cart'],before)
+            finally:
+                with sqlite3.connect(self.db) as db:
+                    db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(original,))
+
     def test_repair_choices_survive_unavailable_cart_item_and_are_version_bound(self):
         with closing(self.make_client(budget=1000)) as c, closing(self.make_client()) as other:
             self.assertEqual(self.post(c,'cart',{'dish_id':'d1'})['result']['status'], 'OK')
@@ -1791,12 +1868,16 @@ class GenieTest(unittest.TestCase):
             stream=c.post('/api/genie/chat',json={'message':'Make it two'}).text
             self.assertIn('Which cart item',stream)
             self.post(c,'cart',{'dish_id':'d4','quantity':0,'operation':'set'})
-            stream=c.post('/api/genie/chat',json={'message':'swap paneer for jain dal rice'}).text
-            self.assertIn('Cart updated',stream)
+            c.post('/api/genie/chat',json={'message':'/new'}).raise_for_status()
+            stream=c.post('/api/genie/chat',json={'message':'swap paneer rice bowl for jain dal rice'}).text
+            frame=next(f for f in stream.split('\n\n') if f.startswith('event: compound_cart_review\n'))
+            proposal=json.loads(frame.split('\ndata: ',1)[1])['proposals'][0]['proposal_id']
+            self.assertEqual(c.get('/api/genie/state').json()['cart']['items'][0]['dish_id'],'d1')
+            self.assertEqual(self.post(c,'proposals/apply',{'proposal_id':proposal})['status'],'OK')
             state=c.get('/api/genie/state').json()
             self.assertEqual(state['cart']['items'][0]['dish_id'],'d4')
             stream=c.post('/api/genie/chat',json={'message':'swap jain dal rice for groundnut curry'}).text
-            self.assertIn('unchanged',stream)
+            self.assertNotIn('event: compound_cart_review',stream)
             self.assertEqual(c.get('/api/genie/state').json()['cart']['items'][0]['dish_id'],'d4')
             self.assertLess(stream.index('event: tool_started'),stream.index('event: tool_completed'))
 
@@ -1816,7 +1897,9 @@ class GenieTest(unittest.TestCase):
             answer = c.post('/api/genie/chat', json={'message':'paneer please'}).text
             self.assertIn('Updated Paneer', answer)
             self.assertEqual({i['dish_id']:i['quantity'] for i in c.get('/api/genie/state').json()['cart']['items']}, {'d1':2,'d4':1})
-            c.post('/api/genie/chat', json={'message':'Make it two'}).raise_for_status()
+            c.post('/api/genie/chat', json={'message':'Show my cart'}).raise_for_status()
+            pending=c.post('/api/genie/chat', json={'message':'Make it two'})
+            self.assertIn('Which cart item',pending.text)
             self.post(c, 'cart', {'dish_id':'d4','quantity':2,'operation':'set'})
             stale = c.post('/api/genie/chat', json={'message':'paneer'}).text
             self.assertIn('changed', stale)

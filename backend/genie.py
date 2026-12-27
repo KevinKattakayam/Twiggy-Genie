@@ -3300,7 +3300,7 @@ async def preview(request: Request, x_twiggy_request: str | None = Header(defaul
 
 async def prepare_checkout_review(s,mcp):
     clear_pending(s)
-    if any(s.get(key) for key in ('pending_budget','pending_quantity','pending_replacement','spice_pending')):
+    if any(s.get(key) for key in ('pending_budget','pending_quantity','pending_replacement','spice_pending','compound_review_draft')):
         return {'status':'REJECTED','message':'Resolve the earlier order question before checkout, or type /new to start over.'}
     result = await call(mcp,'preview_order',{})
     if result['status'] != 'OK':
@@ -4074,8 +4074,10 @@ async def create_model_compound_review(message,s,mcp,arguments,*,current=None,co
 def stage_compound_correction(s,current,wording,draft,index,prior,*,dependency=None):
     from backend import chat_continuation,compound_cart
     fingerprint=proposals.clarification_fingerprint(DB,s['uid'])
-    operations=[]
+    operations=list(draft.operations) if prior is None else []
     requirements=draft.requirements
+    removed=list(draft.remove_order_allergens)
+    applied_revision=prior.applied_revision if prior else index is None
     recommendation=None
     deadline=time.time()+proposals.TTL
     if prior is not None:
@@ -4085,8 +4087,13 @@ def stage_compound_correction(s,current,wording,draft,index,prior,*,dependency=N
         operations=list(prior.intent.operations)
         before=prior.intent.requirements
         if index is None:
-            requirements=compound_cart.revise_requirements(before,requirements)
+            if requirements:
+                requirements=compound_cart.revise_requirements(before,requirements)
+            else:
+                requirements=before
+            removed=sorted(set(prior.intent.remove_order_allergens)|set(removed))
         else:
+            removed=list(prior.intent.remove_order_allergens)
             if len(draft.operations)!=1 or not 0<=index<len(operations):
                 raise commerce.Rejected('Choose one edit to correct.')
             operations[index]=draft.operations[0]
@@ -4100,7 +4107,8 @@ def stage_compound_correction(s,current,wording,draft,index,prior,*,dependency=N
         deadline=min(deadline,prior.deadline)
     label='Requirements' if index is None else f'Edit {index+1}'
     pending=chat_continuation.CompoundReview(
-        intent=compound_cart.Intent(operations=operations,requirements=requirements),
+        intent=compound_cart.Intent(operations=operations,requirements=requirements,remove_order_allergens=removed),
+        applied_revision=applied_revision,
         message=f'{label}: {wording}'[:2000],fingerprint=fingerprint,cart_version=current['cart_version'],
         deadline=deadline,recommendation=recommendation)
     result=issue_compound_review(s,s['_chat_scope'],pending)
@@ -4144,13 +4152,19 @@ def issue_compound_review(s,scope,pending):
     if pending.deadline <= time.time():
         raise commerce.Rejected('The earlier review expired. Please repeat the request.')
     draft=pending.intent
-    review=proposals.create(DB,s['uid'],'compound_cart',scope=scope,
-        expected_cart_version=pending.cart_version, expected_state_hash=pending.fingerprint,
-        compound_operations=[op.model_dump() for op in draft.operations],
-        compound_requirements=draft.requirements.model_dump() if draft.requirements else None,
-        recommendation=pending.recommendation.model_dump() if pending.recommendation else None)
+    requirements=draft.requirements.model_dump() if draft.requirements else None
+    binding={'scope':scope,'expected_cart_version':pending.cart_version,'expected_state_hash':pending.fingerprint,
+             'applied_revision':pending.applied_revision,'remove_order_allergens':draft.remove_order_allergens}
+    if pending.applied_revision and not draft.operations:
+        review=proposals.create(DB,s['uid'],'conversational_requirements',order_restrictions=requirements or {},**binding)
+    else:
+        review=proposals.create(DB,s['uid'],'compound_cart',**binding,
+            compound_operations=[op.model_dump() for op in draft.operations],
+            compound_requirements=requirements,
+            recommendation=pending.recommendation.model_dump() if pending.recommendation else None)
     s['proposal_ids']={p['proposal_id'] for p in review['proposals']}
     review['request_text'] = pending.message
+    review['applied_revision'] = pending.applied_revision
     review['operations'] = [op.model_dump(exclude={'target_id','replacement_id','target_reference','replacement_reference'})
                             for op in draft.operations]
     return public_data(review)
@@ -4215,6 +4229,11 @@ def quantity_edit_intent(message):
     # Compound requests must not be partially executed as a single cart edit.
     if target and re.search(r'(?i)\b(?:and|or|but|then|also|except|without|instead)\b', target):
         raise CompoundQuantityEdit('Please request each cart change separately so I can preserve the rest of your basket.')
+    from backend.compound_cart import verify_quantity_wording
+    try:
+        verify_quantity_wording(message,operation,count,target,reference)
+    except ValueError:
+        raise CompoundQuantityEdit('Please clarify the full quantity change and its conditions. Nothing changed.') from None
     return QuantityEditIntent(operation=operation, quantity=count, target=target, reference=reference)
 
 
@@ -4237,8 +4256,9 @@ async def validate_quantity_edit(mcp, intent, args, *, session=None):
         return {'status':'REJECTED', 'message':'The requested quantity or target does not match this cart edit.'}
     # Bind the mutation to the very snapshot used to resolve its target.  A
     # later cart read must not silently authorize an edit against a new cart.
-    if args.get('expected_cart_version') is None:
-        args['expected_cart_version'] = current['data']['cart_version']
+    if args.get('expected_cart_version') not in (None,current['data']['cart_version']):
+        return {'status':'REJECTED','message':'That cart reference is stale. Check the current cart.'}
+    args['expected_cart_version'] = current['data']['cart_version']
     return None
 
 
@@ -4280,7 +4300,9 @@ async def resolve_pending_quantity(mcp, pending, message, *, session=None):
     """Resolve a prior ambiguous cart edit only from a unique item name."""
     choice = message.strip().casefold().rstrip('.!').removeprefix('the ')
     choice = re.sub(r'\s+please$', '', choice).strip()
-    if not re.fullmatch(r'[\w -]{1,80}', choice) or choice in {'yes', 'no', 'ok', 'okay', 'confirm'}:
+    from backend.compound_cart import quantity_target_has_requirements
+    if (not re.fullmatch(r'[\w\u0900-\u097f -]{1,80}',choice)
+            or choice in {'yes','no','ok','okay','confirm'} or quantity_target_has_requirements(choice)):
         return None
     current = await call(mcp, 'view_cart', {})
     if current.get('status') != 'OK':
@@ -5693,7 +5715,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                     try:
                         scope=proposals.advance_scope(DB,s['uid'],twiggy_session)
                         result=issue_compound_review(s,scope,pending_review)
-                        yield event('compound_cart_review',result)
+                        yield event('order_requirements_review' if pending_review.applied_revision and not pending_review.intent.operations else 'compound_cart_review',result)
                         text='Review the earlier request against your current cart before confirming.'
                     except (commerce.Rejected,ValueError):
                         s.pop('compound_review_draft',None)
@@ -5758,7 +5780,11 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                 else:
                                     text='I could not verify the earlier search or your revision. Please repeat the search.'
                         elif revise or index is not None:
-                            draft=compound_cart.extract(wording,requirements_only=revise,allow_single=True)
+                            applied=revise and (prior is None or prior.applied_revision)
+                            draft=compound_cart.extract(wording,requirements_only=revise and prior is not None,allow_single=True,
+                                                        applied_revision=applied)
+                            if revise and draft and not (draft.requirements or draft.remove_order_allergens):
+                                draft=None
                             # Contextual aliases require the provider evidence and the
                             # previously recorded authoritative recommendation binding.
                             if draft and any((compound_cart.recommendation_position(phrase,1) is not None
@@ -5779,7 +5805,8 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                         httpx.HTTPError,provider_orchestration.Exhausted):
                                     review=None
                             if review:
-                                yield event('compound_cart_review',review)
+                                stored=s['compound_review_draft']
+                                yield event('order_requirements_review' if stored.applied_revision and not stored.intent.operations else 'compound_cart_review',review)
                                 text='Review the revised cart and requirements before applying them.'
                             elif revise:
                                 text='State the exact requirement changes, including the budget scope, numeric spice limits or delivery limit where applicable.'
@@ -5829,6 +5856,10 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 s.pop('multilingual_review',None)
             from backend import compound_cart
             compound_requested=compound_cart_edit(body.message)
+            if s.get('pending_quantity') and compound_requested:
+                yield event('text',{'text':'Which cart item should the earlier quantity change affect? Name it or use /new to start over.'})
+                yield event('done',{'provider':'application','mcp_calls':0})
+                return
             if compound_requested and targetless_portions_with_budget(body.message):
                 compound_requested=False
             # A prior amount with unresolved scope is a material customer
@@ -5965,7 +5996,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             text='Check that the reviewed cart includes every requested change and restriction. Decline it if anything is missing. Nothing has changed or been authorized for checkout.'
                         except Exception:
                             yield event('tool_completed',{'label':'Interpreting combined cart changes','source':'model','status':'REJECTED'})
-                            text='I could not verify the combined request. Please clarify the items and requirements; nothing changed.'
+                            text='I could not verify the combined request. Please clarify the items and requirements. Nothing was changed.'
                         yield event('text',{'text':text})
                         s['history']=(s['history']+[{'role':'user','content':body.message},{'role':'assistant','content':text}])[-12:]
                         yield event('done',metrics)
@@ -6034,8 +6065,27 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                     # all proposed changes still require review and validation.
                     if provider == 'groq' and not pending_budget and re.search(r'(?i)\b(?:meals|meal\s+slots|diners|people)\b',body.message):
                         budget=None; combined=None; explicit_spice=None; order_change=None
+                    if pending_quantity:
+                        try:
+                            fresh_edit=quantity_edit_intent(body.message)
+                        except ValueError:
+                            fresh_edit=None
+                        if fresh_edit and fresh_edit.target and fresh_edit.operation in ('set','remove'):
+                            # A complete, named absolute edit supersedes the
+                            # earlier unresolved quantity without replaying it.
+                            pending_quantity=None
                     resolved = await resolve_pending_quantity(mcp, pending_quantity, body.message, session=s) if pending_quantity and budget is None and not budget_error and not order_change else None
                     trace['unresolved_quantity'] = pending_quantity is not None and resolved is None
+                    if trace['unresolved_quantity']:
+                        if body.message.strip().casefold()=='cancel':
+                            text='Quantity change cancelled. Your cart is unchanged.'
+                        else:
+                            s['pending_quantity']=pending_quantity
+                            text='Which cart item should the earlier quantity change affect? Name it or use /new to start over.'
+                        remember_chat_turn(s,body.message,text)
+                        yield event('text',{'text':text})
+                        yield event('done',metrics)
+                        return
                     if budget_error:
                         yield event('text', {'text':budget_error})
                     elif constrained_browse is not None:

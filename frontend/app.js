@@ -861,7 +861,9 @@ function providerLabel(provider) {
     line('Per-dish limit',budget(before.per_item_budget_paise),budget(after.per_item_budget_paise));
     line('ETA limit',before.max_eta_minutes==null?'none':before.max_eta_minutes+' minutes',after.max_eta_minutes==null?'none':after.max_eta_minutes+' minutes');
     line('Listed spice range',spice(before),spice(after));
-    card.append(node('p','Existing requirements are retained. This only adds or tightens order requirements; account preferences and cart items do not change.','fine'));
+    card.append(node('p',result.applied_revision
+      ? 'Apply the listed current-order changes. Your account preferences stay in force.'
+      : 'Review the additional requirements for this order. Your account preferences stay in force.','fine'));
     if(review.snapshot.checkout_ready===false)card.append(node('p','The current cart needs attention under these requirements: '+(review.snapshot.review_reason||'verification unavailable')+'.','fine'));
     const accept=node('button','Apply order requirements','primary'),decline=node('button','Keep current requirements','secondary');accept.type=decline.type='button';
     accept.onclick=async()=>{accept.disabled=true;try{if(scope!==currentCartScope)return;

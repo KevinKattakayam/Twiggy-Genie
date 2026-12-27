@@ -56,6 +56,7 @@ class CompoundReview(BaseModel):
     cart_version: int
     recommendation: RecommendationRevision | None = None
     deadline: float
+    applied_revision: bool = False
     correction_pending: bool = False
     correction_wording: str | None = Field(default=None,max_length=2000)
 
