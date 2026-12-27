@@ -34,9 +34,11 @@ class PostgresReplacementTests(unittest.TestCase):
         result=repair.review(uid,digest,session,'plate-53',2,{'lower_price':True,'lower_spice':False,'cuisine':''})
         choice=next(x for x in result['proposals'] if x['review']['targeted_replacement']['candidate_dish_id']=='plate-77')
         self.assertEqual({x['dish_id'] for x in store.cart(uid,digest)['items']},{'plate-53','plate-88'})
-        with self.assertRaises(store.Rejected):repair.apply(uid,digest,'session-B',choice['proposal_id'])
-        self.assertFalse(repair.apply(uid,digest,session,choice['proposal_id'])['replayed'])
-        self.assertTrue(repair.apply(uid,digest,session,choice['proposal_id'])['replayed'])
+        with self.assertRaises(store.Rejected):repair.acquire(uid,digest,'session-B',choice['proposal_id'])
+        lease=repair.acquire(uid,digest,session,choice['proposal_id']);repair.renew(uid,digest,session,choice['proposal_id'],lease)
+        self.assertFalse(repair.apply(uid,digest,session,choice['proposal_id'],lease)['replayed'])
+        replay=repair.acquire(uid,digest,session,choice['proposal_id'])
+        self.assertTrue(repair.apply(uid,digest,session,choice['proposal_id'],replay)['replayed'])
         cart=store.cart(uid,digest);self.assertEqual({x['dish_id'] for x in cart['items']},{'plate-77','plate-88'})
         self.assertEqual(cart['total_paise'],18004)
 
@@ -45,11 +47,11 @@ class PostgresReplacementTests(unittest.TestCase):
         store,uid,digest=self.prepare();session='session-A'
         choice=repair.review(uid,digest,session,'plate-53',2,{})['proposals'][0]['proposal_id']
         store.edit(uid,digest,'plate-88',2,'set',uuid4().hex,2)
-        with self.assertRaises(store.Rejected):repair.apply(uid,digest,session,choice)
+        with self.assertRaises(store.Rejected):repair.apply(uid,digest,session,choice,repair.acquire(uid,digest,session,choice))
         choice=repair.review(uid,digest,session,'plate-53',3,{})['proposals'][0]['proposal_id']
         self.dishes[0]['price']=14001;self.write()
         self.assertEqual(self.cli('--expected-source','unfamiliar-source','--expected-revision','1').returncode,0)
-        with self.assertRaises(store.Rejected):repair.apply(uid,digest,session,choice)
+        with self.assertRaises(store.Rejected):repair.apply(uid,digest,session,choice,repair.acquire(uid,digest,session,choice))
         self.assertEqual({x['dish_id'] for x in store.cart(uid,digest)['items']},{'plate-53','plate-88'})
 
     def test_revoked_or_different_bearer_cannot_apply(self):
@@ -59,19 +61,19 @@ class PostgresReplacementTests(unittest.TestCase):
         store,uid,digest=self.prepare();session='session-A'
         proposal=repair.review(uid,digest,session,'plate-53',2,{})['proposals'][0]['proposal_id']
         other=store.issue_eval(ProfileIn(diet='veg',allergens=[],city='Newborough',budget=1000))
-        with self.assertRaises(store.Rejected):repair.apply(uid,sha256(other.encode()).hexdigest(),session,proposal)
+        with self.assertRaises(store.Rejected):repair.acquire(uid,sha256(other.encode()).hexdigest(),session,proposal)
         with connection(self.dsn) as db:db.params('UPDATE twiggy_app_v1.tokens SET revoked=TRUE WHERE token_hash=$1',(digest,))
-        with self.assertRaises(store.Rejected):repair.apply(uid,digest,session,proposal)
+        with self.assertRaises(store.Rejected):repair.acquire(uid,digest,session,proposal)
 
     def test_competing_review_and_cart_edit_commit_at_most_one(self):
         import threading
         from backend import postgres_replacements as repair
         store,uid,digest=self.prepare();session='session-A'
         proposal=repair.review(uid,digest,session,'plate-53',2,{})['proposals'][0]['proposal_id']
-        barrier=threading.Barrier(2);out={}
+        lease=repair.acquire(uid,digest,session,proposal);barrier=threading.Barrier(2);out={}
         def replacement():
             barrier.wait()
-            try:repair.apply(uid,digest,session,proposal);out['review']=True
+            try:repair.apply(uid,digest,session,proposal,lease);out['review']=True
             except store.Rejected:out['review']=False
         def edit():
             barrier.wait()
@@ -83,6 +85,19 @@ class PostgresReplacementTests(unittest.TestCase):
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(sum(out.values()),1)
         self.assertEqual(store.cart(uid,digest)['cart_version'],3)
+
+    def test_expired_and_cancelled_leases_cannot_commit(self):
+        from backend import postgres_replacements as repair
+        from backend.postgres_workflow_pilot import connection
+        store,uid,digest=self.prepare();session='session-A'
+        proposal=repair.review(uid,digest,session,'plate-53',2,{})['proposals'][0]['proposal_id']
+        first=repair.acquire(uid,digest,session,proposal)
+        with connection(self.dsn) as db:db.params('UPDATE twiggy_app_v1.replacement_workflow_v1 SET lease_expires_at=0 WHERE workflow_id=$1',(proposal,))
+        second=repair.acquire(uid,digest,session,proposal);self.assertGreater(second['fence'],first['fence'])
+        with self.assertRaises(store.Rejected):repair.apply(uid,digest,session,proposal,first)
+        repair.decline(uid,digest,session,proposal)
+        with self.assertRaises(store.Rejected):repair.apply(uid,digest,session,proposal,second)
+        self.assertEqual(store.cart(uid,digest)['cart_version'],2)
 
     def test_controlled_provider_to_review_checkout_and_cancel(self):
         import json,socket,threading,time

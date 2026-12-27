@@ -79,13 +79,55 @@ def review(uid,digest,sid,target,expected,filters):
              (proposal_id,user_id,session_hash,token_hash,recovery_epoch,catalog_generation,catalog_revision,cart_version,profile_hash,before_items,after_items,reviewed_snapshot,expires_at,state)
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,'PREPARED')''',
              (ident,uid,session,digest,epoch,generation,revision,expected,_hash(user),store._json(items),store._json(changed),store._json(snapshot),now+300))
+            db.params('''INSERT INTO twiggy_app_v1.replacement_workflow_v1
+             (workflow_id,user_id,session_hash,token_hash,recovery_epoch,deadline,state)
+             VALUES($1,$2,$3,$4,$5,$6,'ACTIVE')''',(ident,uid,session,digest,epoch,now+300))
             result.append({'proposal_id':ident,'review':{'kind':'repair','before':before,'snapshot':snapshot,'verification':verification,
                 'targeted_replacement':{'target_dish_id':target,'candidate_dish_id':candidate,'preferences':filters},'approval_required':True}})
         return {'status':'FEASIBLE' if choices else 'UNKNOWN' if unknown or not complete else 'INFEASIBLE',
                 'checked':checked,'search_complete':complete,'missing_evidence':unknown,'proposals':result}
 
 
-def apply(uid,digest,sid,ident):
+def acquire(uid,digest,sid,ident):
+    """Acquire an owner-bound short lease, incrementing its monotonic fence."""
+    if not isinstance(ident,str) or not 16<=len(ident)<=120:raise store.Rejected('Invalid review.')
+    session=_session(sid);dsn,epoch=store._settings()
+    with connection(dsn) as db,transaction(db):
+        store._guard(db,epoch);store._auth(db,uid,digest)
+        rows=db.params('''SELECT session_hash,token_hash,recovery_epoch,fence,lease_expires_at,deadline,state
+          FROM twiggy_app_v1.replacement_workflow_v1 WHERE workflow_id=$1 AND user_id=$2 FOR UPDATE''',(ident,uid))
+        if not rows:raise store.Rejected('Workflow unavailable.')
+        sh,token,stored_epoch,fence,lease_expiry,deadline,state=rows[0]
+        if sh!=session or token!=digest or int(stored_epoch)!=epoch:raise store.Rejected('Workflow authority changed.')
+        if state=='APPLIED':return {'status':'APPLIED'}
+        now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0])
+        if state!='ACTIVE' or float(deadline)<=now:raise store.Rejected('Workflow is no longer active.')
+        if lease_expiry is not None and float(lease_expiry)>now:raise store.Rejected('Review is in progress; check its outcome.')
+        lease=secrets.token_urlsafe(24);fence=int(fence)+1
+        db.params('''UPDATE twiggy_app_v1.replacement_workflow_v1 SET revision=revision+1,fence=$2,
+          lease_hash=$3,lease_expires_at=$4 WHERE workflow_id=$1''',(ident,fence,sha256(lease.encode()).hexdigest(),min(now+15,float(deadline))))
+        return {'status':'LEASED','lease':lease,'fence':fence}
+
+
+def renew(uid,digest,sid,ident,lease):
+    """Renew only the current unexpired owner/session lease."""
+    session=_session(sid);dsn,epoch=store._settings()
+    if not isinstance(lease,dict) or lease.get('status')!='LEASED' or type(lease.get('fence')) is not int or not isinstance(lease.get('lease'),str):raise store.Rejected('Invalid workflow lease.')
+    with connection(dsn) as db,transaction(db):
+        store._guard(db,epoch);store._auth(db,uid,digest)
+        rows=db.params('''SELECT session_hash,token_hash,recovery_epoch,fence,lease_hash,lease_expires_at,deadline,state
+          FROM twiggy_app_v1.replacement_workflow_v1 WHERE workflow_id=$1 AND user_id=$2 FOR UPDATE''',(ident,uid))
+        now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0])
+        if not rows:raise store.Rejected('Workflow unavailable.')
+        sh,token,stored_epoch,fence,hashed,expires,deadline,state=rows[0]
+        if (sh!=session or token!=digest or int(stored_epoch)!=epoch or state!='ACTIVE' or int(fence)!=lease['fence']
+            or hashed!=sha256(lease['lease'].encode()).hexdigest() or expires is None or float(expires)<=now or float(deadline)<=now):
+            raise store.Rejected('Workflow lease expired or was fenced.')
+        db.params('UPDATE twiggy_app_v1.replacement_workflow_v1 SET revision=revision+1,lease_expires_at=$2 WHERE workflow_id=$1',(ident,min(now+15,float(deadline))))
+        return lease
+
+
+def apply(uid,digest,sid,ident,lease):
     if not isinstance(ident,str) or not 16<=len(ident)<=120:raise store.Rejected('Invalid review.')
     session=_session(sid);dsn,epoch=store._settings()
     with connection(dsn) as db,transaction(db):
@@ -100,8 +142,17 @@ def apply(uid,digest,sid,ident):
         if not rows:raise store.Rejected('Review unavailable.')
         sh,token,stored_epoch,gen,rev,version,profile,before_raw,after_raw,snapshot_raw,expires,state,result_version=rows[0]
         if sh!=session or token!=digest or int(stored_epoch)!=epoch:raise store.Rejected('Review authority changed.')
-        if state=='APPLIED':return {'status':'OK','replayed':True,'result_cart_version':int(result_version)}
+        workflows=db.params('''SELECT session_hash,token_hash,recovery_epoch,fence,lease_hash,lease_expires_at,deadline,state
+          FROM twiggy_app_v1.replacement_workflow_v1 WHERE workflow_id=$1 AND user_id=$2 FOR UPDATE''',(ident,uid))
+        if not workflows:raise store.Rejected('Workflow unavailable.')
+        wsh,wtoken,wepoch,wfence,whash,wexpires,wdeadline,wstate=workflows[0]
+        if wsh!=session or wtoken!=digest or int(wepoch)!=epoch:raise store.Rejected('Workflow authority changed.')
+        if state=='APPLIED' and wstate=='APPLIED':return {'status':'OK','replayed':True,'result_cart_version':int(result_version)}
         now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0])
+        if (not isinstance(lease,dict) or lease.get('status')!='LEASED' or type(lease.get('fence')) is not int
+            or not isinstance(lease.get('lease'),str) or wstate!='ACTIVE' or int(wfence)!=lease['fence']
+            or whash!=sha256(lease['lease'].encode()).hexdigest() or wexpires is None
+            or float(wexpires)<=now or float(wdeadline)<=now):raise store.Rejected('Workflow lease expired or was fenced.')
         if state!='PREPARED' or float(expires)<=now or (gen,int(rev),int(version),profile)!=(generation,revision,int(cart[0][0]),_hash(user)):
             raise store.Rejected('Review is stale. Request a new review.')
         before=json.loads(before_raw);after=json.loads(after_raw);snapshot=json.loads(snapshot_raw)
@@ -113,6 +164,7 @@ def apply(uid,digest,sid,ident):
         for dish,quantity in sorted(after.items()):db.params('INSERT INTO twiggy_app_v1.cart_items(user_id,dish_id,quantity) VALUES($1,$2,$3)',(uid,dish,quantity))
         db.params('UPDATE twiggy_app_v1.carts SET version=version+1 WHERE user_id=$1',(uid,))
         db.params("UPDATE twiggy_app_v1.reviewed_replacements_v1 SET state='APPLIED',result_version=$2 WHERE proposal_id=$1",(ident,int(version)+1))
+        db.params("UPDATE twiggy_app_v1.replacement_workflow_v1 SET state='APPLIED',revision=revision+1,lease_hash=NULL,lease_expires_at=NULL WHERE workflow_id=$1",(ident,))
         return {'status':'OK','replayed':False,'result_cart_version':int(version)+1}
 
 
@@ -122,4 +174,6 @@ def decline(uid,digest,sid,ident):
         store._guard(db,epoch);store._auth(db,uid,digest)
         rows=db.params("UPDATE twiggy_app_v1.reviewed_replacements_v1 SET state='DECLINED' WHERE proposal_id=$1 AND user_id=$2 AND session_hash=$3 AND token_hash=$4 AND recovery_epoch=$5 AND state='PREPARED' RETURNING proposal_id",(ident,uid,session,digest,epoch))
         if not rows:raise store.Rejected('Review unavailable.')
+        workflow=db.params("UPDATE twiggy_app_v1.replacement_workflow_v1 SET state='CANCELLED',revision=revision+1,fence=fence+1,lease_hash=NULL,lease_expires_at=NULL WHERE workflow_id=$1 AND user_id=$2 AND session_hash=$3 AND token_hash=$4 AND recovery_epoch=$5 AND state='ACTIVE' RETURNING workflow_id",(ident,uid,session,digest,epoch))
+        if not workflow:raise store.Rejected('Workflow unavailable.')
         return {'status':'OK','message':'No changes made.'}

@@ -321,7 +321,9 @@ async def replacement_apply(body,request,marker,sid):
         if body.proposal_id not in s.get('proposal_ids',set()):
             return {'status':'REJECTED','message':'No matching current review. Request a new proposal.'}
         try:
-            result=postgres_replacements.apply(uid,digest,sid,body.proposal_id)
+            lease=postgres_replacements.acquire(uid,digest,sid,body.proposal_id)
+            if lease['status']=='LEASED':lease=postgres_replacements.renew(uid,digest,sid,body.proposal_id,lease)
+            result=postgres_replacements.apply(uid,digest,sid,body.proposal_id,lease)
             result['cart']=genie.public_data(storage.cart(uid,digest))
             result['message']='Reviewed replacement applied.'
             genie.clear_pending(s)
