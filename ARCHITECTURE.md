@@ -41,6 +41,55 @@ reconciliation instead of a blind retry. The production token budget currently
 precludes verified progressive provider text; tool activity and tracking have
 separate streaming paths. Full current-release integration remains pending.
 
+### Data and trust boundaries
+
+```mermaid
+erDiagram
+  USER ||--o| ACCOUNT : has
+  USER ||--o{ TOKEN : authenticates
+  USER ||--o{ CART_ITEM : owns
+  USER ||--o{ CONFIRMATION : previews
+  USER ||--o{ ORDER : places
+  USER ||--o{ GROUP_MEMBER : joins
+  COLLABORATIVE_GROUP ||--o{ GROUP_MEMBER : includes
+  COLLABORATIVE_GROUP ||--o{ GROUP_INVITE : issues
+  GROUP_MEMBER ||--o{ GROUP_SELECTION : chooses
+```
+
+This is a conceptual view; the schema uses versioned tables and additional
+records for restrictions, allocation, consent, operation journals and recovery.
+Tokens and invitation secrets are stored as hashes. Catalog content and model
+responses are untrusted. Authenticated server code scopes user data, validates
+cart changes and enforces confirmation ownership and freshness. Merchant text
+does not confer tool authority. The model is not offered a checkout tool by the
+Genie chat workflow.
+
+### Ask, act and recover
+
+The application can ask for clarification when a request lacks the information
+needed for a safe action; a proposed cart change is checked against current
+catalog and order constraints. The backend remains authoritative even when a
+model proposes an action. Group ordering maintains participant selections and
+consent separately from host checkout. Repairs and allocation operate against
+bounded candidates and state-bound reviews; they do not establish that every
+possible alternative was examined. See the later implementation notes for the
+scope of individual mechanisms.
+
+Versioned carts and durable journals support reconciliation after interruption.
+The server must not blindly retry a potentially committed placement. The
+simulator derives tracking progress from persisted order state and time, not
+from a real delivery feed. Production uses one application worker: SQLite
+keeps deployment and recovery manageable but serializes writes, and admission
+limits are per process rather than a distributed quota. Further V64 intent
+assurance and decision-evidence changes are pending final integration and are
+not represented here as deployed.
+
+## Historical implementation notes
+
+The sections below document successive implementation checkpoints. Where a
+historical deployment or feature-status statement conflicts with the current
+overview above, it describes the earlier checkpoint only.
+
 `POST /api/eval/token` creates a fresh SQLite user and stores only a SHA-256 digest of a random bearer token. The FastAPI app hosts the official MCP SDK Streamable HTTP endpoint at `/mcp`. Request-scoped ASGI authentication resolves each token to its user; tool callers cannot supply a user ID. Stateless transport avoids carrying identity between requests. SDK localhost host and Origin checks remain enabled. Eval token issuance has no rate limit, expiry, revocation or production authentication; this service is for loopback development only.
 
 The synthetic fixture is copied once into a SQLite development catalog. Search and menu read that catalog, and checkout reads the profile, catalog, cart and constraints in a SQLite transaction. There is no live merchant feed. The organizer format remains unknown; a future adapter must audit nulls, diet/allergen semantics, hours and location before importing. Unknown allergen metadata is not treated as an empty list, and menu labels cannot rule out cross-contact.
