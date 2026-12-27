@@ -49,7 +49,9 @@ def catalog_source_in(db):
     return 'synthetic-development-only'
 
 def catalog_source():
-    if postgres_enabled():return 'synthetic-development-only'
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        return postgres_app_storage.catalog_info()['source']
     with closing(connect(DB)) as db:return catalog_source_in(db)
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
@@ -464,7 +466,9 @@ def health():
 
 @app.get('/api/catalog/source')
 def catalog_info():
-    if postgres_enabled():return {'source':'synthetic-development-only','availability_policy':None}
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        return postgres_app_storage.catalog_info()
     source = catalog_source()
     policy = None
     with closing(connect(DB)) as db:

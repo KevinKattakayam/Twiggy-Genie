@@ -36,8 +36,13 @@ def _guard(db,epoch):
     if not row or int(row[0][0])!=epoch or row[0][1]!='READY':raise Rejected('Recovery admission unavailable.')
 
 
+def _selected_source(source):
+    expected=os.environ.get('TWIGGY_CATALOG_SOURCE') or 'synthetic-development-only'
+    if source!=expected:raise StorageUnavailable('PostgreSQL catalog source mismatch')
+
+
 def setup(restaurants, source):
-    if source!='synthetic-development-only':raise StorageUnavailable('PostgreSQL catalog import is not supported for this source')
+    if not isinstance(source,str) or not source.strip() or len(source)>120:raise StorageUnavailable('Invalid PostgreSQL catalog source')
     dsn,epoch=_settings()
     migrations=Path(__file__).with_name('postgres_migrations')
     with connection(dsn) as db,transaction(db):
@@ -46,9 +51,22 @@ def setup(restaurants, source):
             db.static(migration.read_text())
         db.params("INSERT INTO twiggy_app_v1.recovery(singleton,epoch,state) VALUES(TRUE,$1,'READY') ON CONFLICT DO NOTHING",(epoch,))
         _guard(db,epoch)
-        db.params("INSERT INTO twiggy_app_v1.catalog(singleton,generation,revision,source,restaurants) VALUES(TRUE,$1,1,$2,$3::jsonb) ON CONFLICT DO NOTHING",(secrets.token_hex(16),source,_json(restaurants)))
+        if source=='synthetic-development-only':
+            db.params("INSERT INTO twiggy_app_v1.catalog(singleton,generation,revision,source,restaurants) VALUES(TRUE,$1,1,$2,$3::jsonb) ON CONFLICT DO NOTHING",(secrets.token_hex(16),source,_json(restaurants)))
         row=db.static('SELECT source FROM twiggy_app_v1.catalog WHERE singleton=TRUE')
         if not row or row[0][0]!=source:raise StorageUnavailable('PostgreSQL catalog source mismatch')
+
+
+def catalog_info():
+    dsn,epoch=_settings()
+    with connection(dsn) as db,transaction(db):
+        _guard(db,epoch)
+        row=db.static('''SELECT c.source,p.availability_policy FROM twiggy_app_v1.catalog c
+          LEFT JOIN twiggy_app_v1.catalog_provenance_v1 p ON p.singleton=c.singleton AND p.generation=c.generation AND p.revision=c.revision
+          WHERE c.singleton=TRUE''')
+        if not row:raise StorageUnavailable('PostgreSQL catalog unavailable')
+        _selected_source(row[0][0])
+        return {'source':row[0][0],'availability_policy':row[0][1]}
 
 
 def _profile(row):
@@ -163,6 +181,7 @@ def _catalog(db):
     row=db.static('SELECT generation,revision,source,restaurants::text FROM twiggy_app_v1.catalog WHERE singleton=TRUE FOR SHARE')
     if not row:raise Rejected('Catalog unavailable.')
     generation,revision,source,raw=row[0]
+    _selected_source(source)
     return generation,int(revision),source,[{**r,'catalog_source':source} for r in json.loads(raw)]
 
 
