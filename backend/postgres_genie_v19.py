@@ -472,3 +472,52 @@ async def order(action,body,request,marker,sid):
         except Exception:
             if action=='cancel':return {'status':'UNKNOWN','message':'Cancellation may have completed. Check order status before trying again.'}
             raise HTTPException(503,'Order status unavailable.') from None
+
+
+async def save_review_checkpoint(body,request,marker,sid):
+    from backend import postgres_review_checkpoint as checkpoints
+    genie.guard(request,marker);s=genie.session_for(sid)
+    async with s['lock']:
+        uid,digest=owner(s)
+        if body.proposal_id not in s.get('proposal_ids',set()):raise HTTPException(409,'Review unavailable. Request a new review.')
+        if s.get('approval') in {'PLACEMENT_UNKNOWN','PLACING_ORDER'}:raise HTTPException(409,'Check the earlier placement outcome first.')
+        try:return checkpoints.capture(uid,digest,sid,body.kind,body.proposal_id)
+        except storage.Rejected as error:raise HTTPException(409,str(error)) from None
+
+
+async def list_review_checkpoints(sid):
+    from backend import postgres_review_checkpoint as checkpoints
+    s=genie.session_for(sid);uid,digest=owner(s)
+    try:return {'reviews':checkpoints.list_owner(uid,digest)}
+    except storage.Rejected:raise HTTPException(401,'Session unavailable.') from None
+
+
+async def resume_review_checkpoint(ident,body,request,marker,sid):
+    from backend import postgres_review_checkpoint as checkpoints, postgres_replacements
+    genie.guard(request,marker);s=genie.session_for(sid)
+    async with s['lock']:
+        uid,digest=owner(s)
+        if s.get('approval') in {'PLACEMENT_UNKNOWN','PLACING_ORDER'}:raise HTTPException(409,'Check the earlier placement outcome first.')
+        try:
+            saved=checkpoints.prepare(uid,digest,ident,body.expected_revision);intent=saved['intent']
+            if saved['kind']=='cart_edit':
+                result=postgres_replacements.review_edit(uid,digest,sid,intent['target'],saved['cart_version'],intent['operation'],intent['quantity'])
+            elif saved['kind']=='targeted_repair':
+                result=postgres_replacements.review(uid,digest,sid,intent['target'],saved['cart_version'],intent['filters'])
+            else:raise storage.Rejected('Saved review type unavailable.')
+            genie.clear_pending(s);s['proposal_ids']=set()
+            if result['proposals']:
+                checkpoints.close(uid,digest,ident,body.expected_revision)
+                s['proposal_ids']={item['proposal_id'] for item in result['proposals']}
+            return {'kind':saved['kind'],'state_changed':saved['state_changed'],'result':genie.public_data(result),'prior_approval_restored':False}
+        except (storage.Rejected,KeyError,TypeError) as error:raise HTTPException(409,str(error)) from None
+
+
+async def delete_review_checkpoint(ident,body,request,marker,sid):
+    from backend import postgres_review_checkpoint as checkpoints
+    genie.guard(request,marker);s=genie.session_for(sid)
+    async with s['lock']:
+        uid,digest=owner(s)
+        try:checkpoints.close(uid,digest,ident,body.expected_revision)
+        except storage.Rejected as error:raise HTTPException(409,str(error)) from None
+        return {'status':'DELETED'}

@@ -760,3 +760,46 @@ unknown. `python -m backend.proposal_reconstruction_evidence --help` describes
 the bounded operator interface. Group reconstruction, automatic delivery
 reconciliation and cross-host disaster recovery remain open. Local checks are
 not independent acceptance.
+
+## V24 — PostgreSQL saved-review continuation (partial)
+
+The previous paragraph's PostgreSQL limitation is superseded for reviewed
+quantity changes, removals and targeted replacements. A customer can save a
+server-produced review intent, sign in again after logout or application
+restart, and request a fresh review of current PostgreSQL facts. The old review
+and its active worker are fenced under the authoritative cart and workflow
+locks before a fresh review is created. A prior applied or indeterminate outcome
+is not replayed. No earlier approval or checkout authority is restored. Legacy
+reviews without server-captured intent cannot be saved; request a new review.
+Only intent and necessary revision bindings are stored, not the raw provider
+conversation. `TWIGGY_POSTGRES_REVIEW_CHECKPOINT_TTL_SECONDS` defaults to 1800
+and permits 60–86400 seconds; `TWIGGY_POSTGRES_REVIEW_CHECKPOINT_LIMIT` defaults
+to 64 and permits 1–256 per owner. Expired and closed rows are removed on the
+next save by that owner. This is not general durable continuation.
+
+PostgreSQL transaction-time authority coverage remains deliberately explicit:
+
+| Operation | Current transaction-time authority | General workflow lease |
+| --- | --- | --- |
+| Direct cart add, quantity and removal | Recovery epoch, live bearer, cart version, operation identity and absent-operation fence | Not integrated |
+| Reviewed quantity, removal and replacement | Recovery epoch, live bearer and session, cart/catalog/profile revisions, reviewed snapshot and fenced lease | Existing proposal-bound lease |
+| Saved reviewed-change continuation | Current bearer and epoch, cart lock and original proposal/workflow lock; fences prior proposal before generating fresh review | Reuses original proposal lease; not a general lease |
+| Profile restriction change | Current bearer and epoch, profile/cart locking and existing checkout reconciliation guard | Not integrated |
+| Checkout preview | Current bearer and epoch, cart/catalog binding and checkout reconciliation guard | Not integrated |
+| Explicit checkout approval and placement | Session review and checkout dispatch marker; placement transaction revalidates bearer, epoch, snapshot and single-use confirmation | Not integrated |
+| Cancellation | Current bearer and epoch, owner-scoped order lock and optional operation identity | Not integrated |
+
+External MCP callers do not provide internal lease tokens. The above direct
+paths and the review paths have distinct authority mechanisms: unifying them,
+PostgreSQL discovery/clarification continuation, automatic group repair,
+forced departure, selective approval preservation, group reconstruction and
+cross-operation recovery ordering remain open. Existing SQLite behavior and the
+A–M roadmap, including the provisional 226-cluster inventory, remain in force.
+Local synthetic checks are not independent provider or browser acceptance.
+
+Focused local verification used an unfamiliar imported catalog and a
+disposable PostgreSQL 16 database: seven continuation tests covered stale worker
+fencing, changed facts, prior committed outcomes, owner and bearer isolation,
+recovery epochs, logout and a real application-process restart. A separate
+three-test SQLite saved-review regression passed. The HTTP journeys used local
+simulated commerce, not an external browser or live provider.

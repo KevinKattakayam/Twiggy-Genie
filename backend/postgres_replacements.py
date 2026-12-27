@@ -49,9 +49,9 @@ def review_edit(uid,digest,sid,target,expected,operation,quantity):
             after=commerce.cart_for_review(user,conf,changed,catalog,error)
         now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0]);ident=secrets.token_urlsafe(24)
         db.params('''INSERT INTO twiggy_app_v1.reviewed_replacements_v1
-         (proposal_id,user_id,session_hash,token_hash,recovery_epoch,catalog_generation,catalog_revision,cart_version,profile_hash,before_items,after_items,reviewed_snapshot,expires_at,state,proposal_kind)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,'PREPARED','cart_edit')''',
-         (ident,uid,session,digest,epoch,generation,revision,expected,_hash(user),store._json(items),store._json(changed),store._json(after),now+300))
+         (proposal_id,user_id,session_hash,token_hash,recovery_epoch,catalog_generation,catalog_revision,cart_version,profile_hash,before_items,after_items,reviewed_snapshot,expires_at,state,proposal_kind,review_intent)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,'PREPARED','cart_edit',$14::jsonb)''',
+         (ident,uid,session,digest,epoch,generation,revision,expected,_hash(user),store._json(items),store._json(changed),store._json(after),now+300,store._json({'target':target,'operation':operation,'quantity':quantity})))
         db.params('''INSERT INTO twiggy_app_v1.replacement_workflow_v1
          (workflow_id,user_id,session_hash,token_hash,recovery_epoch,deadline,state)
          VALUES($1,$2,$3,$4,$5,$6,'ACTIVE')''',(ident,uid,session,digest,epoch,now+300))
@@ -115,9 +115,9 @@ def review(uid,digest,sid,target,expected,filters):
         for _,candidate,changed,snapshot,verification in choices[:5]:
             ident=secrets.token_urlsafe(24)
             db.params('''INSERT INTO twiggy_app_v1.reviewed_replacements_v1
-             (proposal_id,user_id,session_hash,token_hash,recovery_epoch,catalog_generation,catalog_revision,cart_version,profile_hash,before_items,after_items,reviewed_snapshot,expires_at,state)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,'PREPARED')''',
-             (ident,uid,session,digest,epoch,generation,revision,expected,_hash(user),store._json(items),store._json(changed),store._json(snapshot),now+300))
+             (proposal_id,user_id,session_hash,token_hash,recovery_epoch,catalog_generation,catalog_revision,cart_version,profile_hash,before_items,after_items,reviewed_snapshot,expires_at,state,review_intent)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,'PREPARED',$14::jsonb)''',
+             (ident,uid,session,digest,epoch,generation,revision,expected,_hash(user),store._json(items),store._json(changed),store._json(snapshot),now+300,store._json({'target':target,'filters':filters})))
             db.params('''INSERT INTO twiggy_app_v1.replacement_workflow_v1
              (workflow_id,user_id,session_hash,token_hash,recovery_epoch,deadline,state)
              VALUES($1,$2,$3,$4,$5,$6,'ACTIVE')''',(ident,uid,session,digest,epoch,now+300))

@@ -426,6 +426,8 @@ class PrivateAPIResponses:
     async def __call__(self, scope, receive, send):
         if (postgres_enabled() and scope['type']=='http' and scope['path'].startswith('/api/genie/')
                 and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout','/api/genie/profile','/api/genie/state','/api/genie/chat','/api/genie/cart','/api/genie/cart/settle','/api/genie/cart/replacement-review','/api/genie/proposals/apply','/api/genie/proposals/decline','/api/genie/preview','/api/genie/decline','/api/genie/approve','/api/genie/approve/retry','/api/genie/recover','/api/genie/order/events','/api/genie/order/track','/api/genie/order/cancel')
+                and scope['path'] != '/api/genie/cart-review-checkpoints'
+                and not re.fullmatch(r'/api/genie/cart-review-checkpoints/[A-Za-z0-9_-]{16,120}/(?:resume|delete)',scope['path'])
                 and not re.fullmatch(r'/api/genie/cart/operations/[A-Za-z0-9_-]{16,80}/reconcile',scope['path'])):
             return await JSONResponse({'detail':'This customer capability is not yet available for PostgreSQL.'},status_code=503)(scope,receive,send)
         if scope['type'] != 'http' or not scope['path'].startswith(('/api/', '/mcp')):
@@ -544,6 +546,34 @@ def postgres_local_order_event(order_id: str, authorization: str | None = Header
 # SQLite continues through its original handlers with unchanged semantics.
 from fastapi import Cookie
 from backend import genie as genie_module
+
+@app.post('/api/genie/cart-review-checkpoints')
+async def v24_save_cart_review(body: genie_module.CartReviewCheckpointSave,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.save_review_checkpoint(body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.save_cart_review_checkpoint(body,request,x_twiggy_request,twiggy_session)
+
+@app.get('/api/genie/cart-review-checkpoints')
+async def v24_list_cart_reviews(twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.list_review_checkpoints(twiggy_session)
+    return await genie_module.list_cart_review_checkpoints(twiggy_session)
+
+@app.post('/api/genie/cart-review-checkpoints/{checkpoint_id}/resume')
+async def v24_resume_cart_review(checkpoint_id: str,body: genie_module.CartReviewCheckpointRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.resume_review_checkpoint(checkpoint_id,body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.resume_cart_review_checkpoint(checkpoint_id,body,request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/cart-review-checkpoints/{checkpoint_id}/delete')
+async def v24_delete_cart_review(checkpoint_id: str,body: genie_module.CartReviewCheckpointRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.delete_review_checkpoint(checkpoint_id,body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.delete_cart_review_checkpoint(checkpoint_id,body,request,x_twiggy_request,twiggy_session)
 
 @app.post('/api/genie/cart/replacement-review')
 async def v22_replacement_review(body: genie_module.TargetedRepair,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
