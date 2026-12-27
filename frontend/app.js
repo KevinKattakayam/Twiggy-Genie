@@ -2228,6 +2228,17 @@ function providerLabel(provider) {
             }catch(_){quoteResult.append(node('p','Review could not be created or the quote changed. Check the group before trying again.','fine'));}
             finally{requestReview.disabled=created;}};
           quoteResult.append(requestReview);
+          if(body.shares.reduce((sum,share)=>sum+share.weight,0)===body.quantity){
+            const propose=node('button','Propose whole purchased units','secondary');propose.type='button';
+            quoteResult.append(node('p','The weights add up to the quantity, so each weight can represent whole purchased units. This is not a nutritional serving size. Participants must review and approve the group proposal before the host can apply it.','fine'),propose);
+            propose.onclick=async()=>{if(!groupReady()||scope!==currentCartScope||groupState.group_id!==state.group_id||groupState.revision!==revision)return;propose.disabled=true;let created=false;
+              try{const proposal=await post(`groups/${encodeURIComponent(state.group_id)}/shared-dish/whole-units/propose`,{...body,quote_id:result.quote_id,expected_bindings:result.bindings});
+                if(scope!==currentCartScope)return;
+                if(proposal.status!=='PREPARED'||typeof proposal.proposal_id!=='string')throw Error();
+                created=true;quoteResult.append(node('p','Group proposal created. Open group reviews to inspect and approve it. The basket is unchanged until the host applies it; no checkout was authorized.','fine'));
+              }catch(_){quoteResult.append(node('p','Proposal could not be created. Check selections, locked items, requirements and the current group state.','fine'));}
+              finally{propose.disabled=created;}};
+          }
         }catch(_){quoteResult.replaceChildren(node('p','The quote is unavailable. Check the dish, at least two positive whole-number weights, and the current group state.','fine'));}
         finally{submit.disabled=!dishIds.length;}
       };
