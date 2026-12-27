@@ -34,4 +34,10 @@ class TargetedRepairTest(unittest.TestCase):
   with connect(self.db) as db:
    current=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0]);current[0]['dishes'][0]['spice_level']=0;db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(commerce.canonical(current),))
   result=self.review(lower_spice=True);self.assertEqual(result['status'],'UNKNOWN');self.assertEqual(result['proposals'],[])
+ def test_candidate_limit_is_bounded_and_never_claims_complete_search(self):
+  from unittest.mock import patch
+  with patch.dict('os.environ',{'TWIGGY_TARGETED_REPAIR_CANDIDATES':'1'}):
+   self.assertFalse(self.review(lower_price=True)['search_complete'])
+  with patch.dict('os.environ',{'TWIGGY_TARGETED_REPAIR_CANDIDATES':'1001'}):
+   with self.assertRaises(commerce.Rejected):self.review(lower_price=True)
 if __name__=='__main__':unittest.main()

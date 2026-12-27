@@ -24,7 +24,7 @@ class FractionalSelectionTests(unittest.TestCase):
         self.approve_all(review)
         with self.assertRaises(groups.GroupConflict):shared.apply_fractional(self.db,2,self.gid,review,bearer_digest=self.digest(2),now=102)
         applied=shared.apply_fractional(self.db,1,self.gid,review,bearer_digest=self.digest(1),now=102)
-        self.assertEqual(applied['status'],'APPLIED');self.assertFalse(applied['checkout_supported'])
+        self.assertEqual(applied['status'],'APPLIED');self.assertTrue(applied['checkout_supported']);self.assertEqual(applied['checkout_authorization'],'NOT_GRANTED')
         self.assertTrue(shared.apply_fractional(self.db,1,self.gid,review,bearer_digest=self.digest(1),now=103)['replayed'])
         with connect(self.db) as db:
             self.assertEqual(db.execute('select count(*) from group_fractional_selections_v1').fetchone()[0],1)

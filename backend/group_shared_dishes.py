@@ -308,7 +308,7 @@ def apply_fractional(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
             try:valid=group[1]==prior[2] and _fractional_current(db,group_id,uid,prior[2],review_id,json.loads(prior[3]))
             except (ValueError,TypeError,json.JSONDecodeError):valid=False
             if not valid:return {'status':'STALE','selection_id':prior[0],'checkout_authorization':'NOT_GRANTED'}
-            return {'status':'APPLIED','selection_id':prior[0],'group_revision':prior[2],'replayed':True,'checkout_authorization':'NOT_GRANTED'}
+            return {'status':'APPLIED','selection_id':prior[0],'group_revision':prior[2],'replayed':True,'checkout_supported':True,'checkout_authorization':'NOT_GRANTED'}
         _,row,payload=_review_state(db,uid,group_id,review_id,stamp,host=True)
         expected={s['member_id'] for s in payload['shares']}
         approved=db.execute('''SELECT a.member_id,a.user_id,a.selection_revision,m.user_id,m.selection_revision
@@ -328,7 +328,7 @@ def apply_fractional(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         db.execute('INSERT INTO group_fractional_selections_v1 VALUES(?,?,?,?,?,?)',
                    (selection,group_id,review_id,newrev,json.dumps(refreshed,sort_keys=True,separators=(',',':'),ensure_ascii=False),stamp))
         return {'status':'APPLIED','selection_id':selection,'group_revision':newrev,'replayed':False,
-                'checkout_supported':False,'checkout_authorization':'NOT_GRANTED'}
+                'checkout_supported':True,'checkout_authorization':'NOT_GRANTED'}
 
 
 def inspect_fractional(path,uid,group_id,*,bearer_digest=None):
@@ -350,7 +350,7 @@ def inspect_fractional(path,uid,group_id,*,bearer_digest=None):
                 'my_share':{'weight':own['weight'],'cost_paise':own['cost_paise']} if own else None,
                 'total_weight':sum(s['weight'] for s in payload['shares']),
                 'portion_semantics':'DECLARED_COST_WEIGHTS_NOT_NUTRITIONAL_SERVINGS',
-                'checkout_supported':False,'checkout_authorization':'NOT_GRANTED'}
+                'checkout_supported':True,'checkout_authorization':'NOT_GRANTED'}
 
 
 def remove_fractional(path,uid,group_id,expected_revision,selection_id,*,bearer_digest=None):

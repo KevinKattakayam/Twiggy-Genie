@@ -1552,6 +1552,53 @@ class GroupCheckoutApproval(BaseModel):
     acknowledgement: int | None = Field(default=None,ge=0,le=1_000_000_000)
 
 
+@router.post('/groups/{group_id}/fractional-checkout')
+async def fractional_checkout_preview(group_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_fractional_checkout
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);uid=group_owner(twiggy_session)
+    return group_call(group_fractional_checkout.preview,uid,session['token'],twiggy_session,group_id,body.expected_revision)
+
+
+@router.get('/groups/{group_id}/fractional-checkouts')
+async def fractional_checkout_recent(group_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_fractional_checkout
+    return group_authorized_call(group_fractional_checkout.recent,twiggy_session,group_id)
+
+
+@router.post('/groups/{group_id}/fractional-checkout/{checkout_id}/resolve')
+async def fractional_checkout_resolve(group_id: str,checkout_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_fractional_checkout
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_fractional_checkout.resolve,twiggy_session,group_id,checkout_id)
+
+
+@router.post('/groups/{group_id}/fractional-checkout/{checkout_id}/cancel')
+async def fractional_checkout_cancel(group_id: str,checkout_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_fractional_checkout
+    guard(request,x_twiggy_request)
+    verified=group_authorized_call(group_fractional_checkout.order_for_cancellation,twiggy_session,group_id,checkout_id)
+    return await order('cancel',OrderAction(order_id=verified['order_id']),request,x_twiggy_request,twiggy_session)
+
+
+@router.post('/groups/{group_id}/fractional-checkout/{checkout_id}/approve')
+async def fractional_checkout_approve(group_id: str,checkout_id: str,body: GroupCheckoutApproval,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_fractional_checkout
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);uid=group_owner(twiggy_session)
+    return group_call(group_fractional_checkout.approve,uid,session['token'],twiggy_session,group_id,checkout_id,body.stage,body.acknowledgement)
+
+
+@router.get('/groups/{group_id}/fractional-checkout/{checkout_id}/status')
+async def fractional_checkout_status(group_id: str,checkout_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_fractional_checkout
+    return group_authorized_call(group_fractional_checkout.status,twiggy_session,group_id,checkout_id)
+
+
+@router.get('/groups/{group_id}/fractional-checkout/{checkout_id}')
+async def fractional_checkout_inspect(group_id: str,checkout_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_fractional_checkout
+    return group_authorized_call(group_fractional_checkout.inspect,twiggy_session,group_id,checkout_id)
+
+
 @router.post('/groups/{group_id}/checkout')
 async def group_checkout_preview(group_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_checkout

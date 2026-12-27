@@ -613,3 +613,34 @@ path, including a fenced operation recovery mechanism; general provider chat,
 checkout, durable workflow leases and complete PostgreSQL parity remain open.
 These are scoped implementation results, not independent live or browser
 acceptance. No earlier requirements are removed.
+
+## V20 workflow continuity
+
+The A–M roadmap and provisional 226-cluster inventory remain in force. A
+group can review and approve one fractional shared selection, purchase its
+quantity once, and inspect requester-scoped cost attribution. Checkout uses
+exact paise, current constraints, explicit approval and an additional
+high-value confirmation when applicable. A host can reconcile an uncertain
+checkout without replay and cancel an eligible order. Local tests cover
+multi-restaurant baskets, competing checkout and recovery, authorization and
+conservation. This is currently limited to one active fractional selection
+and at most 20 purchased units; shared-specific disruption repair, multiple
+shared selections and authenticated reconstruction remain open. Weight is a
+declared cost share, not a verified nutritional portion.
+
+Customers can review a catalog-grounded replacement for a cart item and
+explicitly save favorite dishes for ranking among eligible results. Guest
+profile requirements are supplied by the customer, and an opted-in synthetic
+location is derived from available catalog coordinates rather than a fixed
+city. Targeted replacement search is bounded by the configurable
+`TWIGGY_TARGETED_REPAIR_CANDIDATES` (1–1000, default 200); a bounded search
+does not establish that no other eligible choice exists. Conversational
+interpretation of all such corrections and comprehensive browser acceptance
+remain open.
+
+PostgreSQL Genie now connects explicit checkout approval, placement,
+tracking, cancellation and fenced outcome reconciliation to PostgreSQL
+commerce. General provider-driven Genie, canonical PostgreSQL catalog import,
+workflow leases, broader reconstruction and external delivery remain open.
+The implemented slices are locally verified, not independently accepted;
+live-provider, browser, real-device and external deployment gates remain open.

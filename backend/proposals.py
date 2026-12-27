@@ -1,7 +1,9 @@
-"""User-bound, short-lived review proposals for the synthetic catalog."""
+"""User-bound, short-lived review proposals against the current catalog."""
 from contextlib import closing
 from hashlib import sha256
 import json
+import os
+import re
 import secrets
 import time
 
@@ -11,6 +13,14 @@ from backend.policy import normalize_allergen
 
 TTL = 300
 PROCESS_ID = secrets.token_urlsafe(24)
+
+
+def targeted_candidate_limit():
+    """Bound interactive search; invalid operator configuration fails closed."""
+    raw=os.environ.get('TWIGGY_TARGETED_REPAIR_CANDIDATES','200')
+    if not re.fullmatch(r'[0-9]{1,4}',raw) or not 1<=int(raw)<=1000:
+        raise commerce.Rejected('Targeted repair candidate limit is invalid.')
+    return int(raw)
 
 
 def setup(db):
@@ -516,7 +526,7 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             missing=(filters.get('lower_price') and (type(old_price) is not int or old_price<0)) or (filters.get('lower_spice') and (type(old_spice) is not int or not 1<=old_spice<=5))
             eligible=sorted(((r,d) for r in catalog if r.get('open') is True and r.get('city','').casefold()==user['city'].casefold()
                 for d in r['dishes'] if d.get('available') is True and d['id']!=target and occurrences[d['id']]==1),key=lambda pair:pair[1]['id'])
-            candidates=eligible[:200];checked_count=0; choices=[]
+            candidates=eligible[:targeted_candidate_limit()];checked_count=0; choices=[]
             unknown=bool(missing) or any(count>1 for count in occurrences.values()) or any(
                 r.get('city','').casefold()==user['city'].casefold() and (r.get('open') is None or any(d.get('available') is None for d in r['dishes'])) for r in catalog)
             try:before=commerce.snapshot(user,conf,items,catalog,require_items=False)
