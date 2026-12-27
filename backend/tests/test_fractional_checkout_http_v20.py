@@ -19,7 +19,8 @@ class FractionalCheckoutHTTPTests(unittest.TestCase):
                 sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
             url=f'http://127.0.0.1:{port}'
             env={**os.environ,'TWIGGY_DEV_DB':database,'TWIGGY_MCP_URL':url+'/mcp','TWIGGY_PROVIDER':'demo','PYTHONDONTWRITEBYTECODE':'1'}
-            process=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(port),'--no-access-log'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            log=(Path(folder)/'server.log').open('w+')
+            process=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(port),'--no-access-log'],env=env,stdout=log,stderr=log)
             clients=[]
             try:
                 for _ in range(120):
@@ -52,7 +53,30 @@ class FractionalCheckoutHTTPTests(unittest.TestCase):
                 for client in clients:
                     approved=client.post(f'/api/genie/groups/{gid}/shared-dish/reviews/{review}/approve');self.assertEqual(approved.status_code,200,approved.text)
                 applied=host.post(f'/api/genie/groups/{gid}/shared-dish/reviews/{review}/apply');self.assertEqual(applied.status_code,200,applied.text)
-                preview=host.post(f'/api/genie/groups/{gid}/fractional-checkout',json={'expected_revision':applied.json()['group_revision']});self.assertEqual(preview.status_code,200,preview.text)
+                def replace_shared(dish_id):
+                    state=host.get(f'/api/genie/groups/{gid}').json()
+                    previous=host.get(f'/api/genie/groups/{gid}/shared-dish/selection').json()
+                    shares=[{'member_id':member['member_id'],'weight':index+2} for index,member in enumerate(state['members'])]
+                    request={'expected_revision':state['revision'],'dish_id':dish_id,'quantity':1,'shares':shares}
+                    response=host.post(f'/api/genie/groups/{gid}/shared-dish/quote',json=request)
+                    self.assertEqual(response.status_code,200,response.text);quote=response.json()
+                    self.assertEqual(quote['status'],'VERIFIED_QUOTE')
+                    response=host.post(f'/api/genie/groups/{gid}/shared-dish/replacement-reviews',json={**request,'selection_id':previous['selection_id'],'quote_id':quote['quote_id'],'expected_bindings':quote['bindings']})
+                    self.assertEqual(response.status_code,200,response.text);review=response.json()['review_id']
+                    denied=host.post(f'/api/genie/groups/{gid}/shared-dish/reviews/{review}/replace',json={'selection_id':previous['selection_id']})
+                    self.assertEqual(denied.status_code,409)
+                    for client in clients:
+                        approval=client.post(f'/api/genie/groups/{gid}/shared-dish/reviews/{review}/approve')
+                        self.assertEqual(approval.status_code,200,approval.text)
+                    denied=participants[0].post(f'/api/genie/groups/{gid}/shared-dish/reviews/{review}/replace',json={'selection_id':previous['selection_id']})
+                    self.assertEqual(denied.status_code,409)
+                    result=host.post(f'/api/genie/groups/{gid}/shared-dish/reviews/{review}/replace',json={'selection_id':previous['selection_id']})
+                    self.assertEqual(result.status_code,200,result.text);self.assertEqual(result.json()['status'],'REPLACED')
+                    self.assertEqual(host.get(f'/api/genie/groups/{gid}/shared-dish/selection').json()['dish_id'],dish_id)
+                    return result.json()['group_revision']
+                replace_shared('d1')
+                revision=replace_shared('d4')
+                preview=host.post(f'/api/genie/groups/{gid}/fractional-checkout',json={'expected_revision':revision});self.assertEqual(preview.status_code,200,preview.text)
                 draft=preview.json();self.assertEqual(draft['snapshot']['items'][0]['quantity'],2)
                 cid=draft['checkout_id'];result=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{cid}/approve',json={'stage':'order'})
                 self.assertEqual(result.status_code,200,result.text);self.assertEqual(result.json()['status'],'COMMITTED')
@@ -63,7 +87,8 @@ class FractionalCheckoutHTTPTests(unittest.TestCase):
                 self.assertEqual(sum(r['my_shared_share']['cost_paise'] for r in receipts),20000)
                 self.assertTrue(all(r['my_shared_share']['purchased_quantity']==1 for r in receipts))
                 denied=participants[0].post(f'/api/genie/groups/{gid}/fractional-checkout/{cid}/cancel');self.assertEqual(denied.status_code,409)
-                cancelled=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{cid}/cancel');self.assertEqual(cancelled.json()['status'],'OK',cancelled.text)
+                cancelled=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{cid}/cancel');log.flush()
+                self.assertEqual(cancelled.json()['status'],'OK',cancelled.text+'\n'+(Path(folder)/'server.log').read_text()[-6000:])
                 self.assertEqual(participants[0].get(f'/api/genie/groups/{gid}/fractional-checkout/{cid}').json()['order']['state'],'CANCELLED')
                 with sqlite3.connect(database) as sql:self.assertEqual(sql.execute('SELECT count(*) FROM orders').fetchone()[0],1)
             finally:
@@ -71,5 +96,6 @@ class FractionalCheckoutHTTPTests(unittest.TestCase):
                 process.terminate()
                 try:process.wait(timeout=10)
                 except subprocess.TimeoutExpired:process.kill();process.wait()
+                log.close()
 
 if __name__=='__main__':unittest.main()

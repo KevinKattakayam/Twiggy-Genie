@@ -438,3 +438,26 @@ separate host. Never substitute a less restrictive browser sandbox.
 `TWIGGY_GROQ_SHARED_TOKEN_LIMIT` and `TWIGGY_OPENAI_SHARED_TOKEN_LIMIT` may be set to positive integers to configure persistent, provider-wide estimated token admission across workflows sharing one SQLite database. Migration `025_provider_shared_budgets.sql` is required. The first successful workflow creation stores the configured limit; later processes enforce the stored limit even if their environment omits it, and conflicting configured values fail closed. Existing provider-attempt history counts toward the stored limit. In-flight attempts retain their estimated input and reserved output; reported usage replaces that reservation. Unknown reported usage blocks further admission for that provider under this policy. There is no automatic reset or unverified force-release mechanism; resolve the underlying evidence before planning operational changes.
 
 This is a lifetime, database-local admission heuristic. Token estimates can differ from provider accounting, and unknown external consumption cannot be inferred from a missing response. It is not a guaranteed provider billing cap, a shared budget across independent databases, or a PostgreSQL application feature. Leave these variables unset to retain the existing per-workflow safeguards on a database where no shared policy has been installed.
+
+### PostgreSQL mapped catalog import (V21)
+
+The earlier PostgreSQL availability notes above describe their historical
+checkpoint. PostgreSQL now has a bounded commerce and Genie integration,
+including reviewed, read-only Groq-assisted discovery; general conversational
+edits, durable workflow leases and full backend parity remain open. Configure `TWIGGY_POSTGRES_DSN` and
+`TWIGGY_POSTGRES_RECOVERY_EPOCH` securely, then import mapped inputs:
+
+```sh
+python -m tools.import_postgres_catalog --format json \
+  --mapping /path/to/mapping.json --restaurants /path/to/restaurants.json \
+  --dishes /path/to/dishes.json --source example-source --availability strict
+```
+
+Use `--format csv` with mapped CSV inputs where applicable. Replacing an
+existing catalog additionally requires `--expected-source` and
+`--expected-revision` matching its current identity. Start the application
+with `TWIGGY_CATALOG_SOURCE` set to the imported source. `listed` availability
+is an explicitly selected simulator assumption; `strict` retains unknown
+availability. Keep credentials and private catalogs out of source control and
+logs. Import does not establish external protocol conformance or independent
+disaster recovery.

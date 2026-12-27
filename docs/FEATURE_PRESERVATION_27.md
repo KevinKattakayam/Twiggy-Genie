@@ -644,3 +644,37 @@ commerce. General provider-driven Genie, canonical PostgreSQL catalog import,
 workflow leases, broader reconstruction and external delivery remain open.
 The implemented slices are locally verified, not independently accepted;
 live-provider, browser, real-device and external deployment gates remain open.
+
+## V21 workflow continuity
+
+The A–M roadmap and provisional 226-cluster inventory remain in force.
+Groq and OpenAI can request a revision-bound cart replacement review; a
+customer must still inspect and apply a proposal. Ambiguous targets and
+explicitly unresolved requirements leave the cart unchanged. Controlled
+provider fixtures are not live-model acceptance. The organizer journey runner
+also supports a source-grounded reviewed replacement and does not supply a
+missing customer budget. Its scoring remains provisional.
+
+Retiring a shared selection now preserves earlier checkout evidence. A host
+can propose a replacement shared dish, affected participants can review and
+approve their old and new shares, and the host can apply the replacement
+atomically before checkout. Participants added to or removed from the share
+must approve; unavailable former participants fail closed. The current path
+still supports only one active fractional selection; participant withdrawal,
+locks, multiple-selection checkout and their repair remain open.
+Declared cost weights are not nutritional portion measurements.
+
+An explicitly mapped JSON or CSV catalog can be imported into PostgreSQL,
+with source digest and revision history. Replacing a catalog requires its
+current source and revision, and invalidates stale previews. A running
+PostgreSQL application and official MCP client were exercised against an
+independent synthetic catalog. A configured Groq provider can propose a typed,
+read-only PostgreSQL search, which is reviewed in chat before the official MCP
+call; these request-specific filters are not saved to the cart. Identified SQLite cancellations of orders in
+an enrolled backup can opt in to authenticated evidence export and fenced
+reconstruction without replay. Later orders may still be cancelled, but
+cancellations outside that backup produce a non-reconstructable coverage gap;
+the unexported tail remains unknown and admission stays blocked. General PostgreSQL Genie edits, other providers,
+workflow leases, broader consequential reconstruction and independent recovery
+remain open. These are local implementation checks, not live or external
+acceptance.
