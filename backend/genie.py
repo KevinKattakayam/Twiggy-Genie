@@ -2045,6 +2045,12 @@ async def group_remove_member(group_id: str,member_id: str,body: GroupRevision,r
     guard(request,x_twiggy_request);return group_authorized_call(collaborative_groups.remove_member,twiggy_session,group_id,member_id,body.expected_revision)
 
 
+@router.post('/groups/{group_id}/leave')
+async def leave_reviewed_group(group_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import collaborative_groups
+    guard(request,x_twiggy_request);return group_authorized_call(collaborative_groups.leave_reviewed,twiggy_session,group_id,body.expected_revision)
+
+
 @router.post('/groups/{group_id}/budget')
 async def group_budget(group_id: str,body: GroupBudget,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import collaborative_groups

@@ -34,19 +34,20 @@ class SharedBasketHTTP(unittest.TestCase):
     result=host.post(f'/api/genie/groups/{gid}/restaurant-policy',json={'expected_revision':revision,'allow_multiple':True});self.assertEqual(result.status_code,200);revision=result.json()['revision']
     state=host.get(f'/api/genie/groups/{gid}').json()
     personal=host.post(f'/api/genie/groups/{gid}/selections',json={'expected_revision':revision,'expected_selection_revision':state['selection_revision'],'items':[{'dish_id':'d4','quantity':1,'locked':True}]});self.assertEqual(personal.status_code,200,personal.text)
-    state=host.get(f'/api/genie/groups/{gid}').json();members=[m['member_id'] for m in state['members']]
+    state=host.get(f'/api/genie/groups/{gid}').json();members=[next(m['member_id'] for m in state['members'] if m['mine'])]+[m['member_id'] for m in state['members'] if not m['mine']]
     items=[{'selection_id':None,'dish_id':'d4','quantity':1,'shares':[{'member_id':members[0],'weight':1},{'member_id':members[1],'weight':2}]},
            {'selection_id':None,'dish_id':'unfamiliar-dish','quantity':1,'shares':[{'member_id':members[1],'weight':3},{'member_id':members[2],'weight':7}]}]
-    def review_and_apply(items,revision):
+    def review_and_apply(items,revision,reviewers=None):
+     reviewers=clients if reviewers is None else reviewers
      response=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews',json={'expected_revision':revision,'items':items});self.assertEqual(response.status_code,200,response.text);review=response.json()['review_id']
      self.assertEqual(host.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{review}/apply').status_code,409)
-     for client in clients:
+     for client in reviewers:
       approved=client.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{review}/approve');self.assertEqual(approved.status_code,200,approved.text)
-     self.assertEqual(participants[0].post(f'/api/genie/groups/{gid}/shared-basket/reviews/{review}/apply').status_code,409)
+     self.assertEqual(next(c for c in reviewers if c is not host).post(f'/api/genie/groups/{gid}/shared-basket/reviews/{review}/apply').status_code,409)
      result=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{review}/apply');self.assertEqual(result.status_code,200,result.text);return result.json()
     applied=review_and_apply(items,state['revision']);active=host.get(f'/api/genie/groups/{gid}/shared-basket').json();self.assertEqual(active['status'],'ACTIVE')
     by_dish={v['dish_id']:v['selection_id'] for v in active['items']}
-    locked_member=items[0]['shares'][0]['member_id']
+    locked_member=items[0]['shares'][1]['member_id']
     owner=next(c for c in clients if any(m['mine'] and m['member_id']==locked_member for m in c.get(f'/api/genie/groups/{gid}').json()['members']))
     locked=owner.post(f'/api/genie/groups/{gid}/shared-basket/selections/{by_dish["d4"]}/lock',json={'expected_revision':applied['group_revision'],'locked':True})
     self.assertEqual(locked.status_code,200,locked.text);applied['group_revision']=locked.json()['group_revision']
@@ -58,16 +59,30 @@ class SharedBasketHTTP(unittest.TestCase):
     self.assertEqual(host.get(f'/api/genie/groups/{gid}/shared-basket').json()['status'],'STALE')
     repaired=[{**item,'selection_id':by_dish[item['dish_id']]} for item in items]
     applied=review_and_apply(repaired,applied['group_revision'])
+    departing=next(c for c in participants if any(m['mine'] and m['member_id']==members[2] for m in c.get(f'/api/genie/groups/{gid}').json()['members']))
+    remaining=next(c for c in participants if c is not departing)
+    denied=departing.post(f'/api/genie/groups/{gid}/leave',json={'expected_revision':applied['group_revision']})
+    self.assertEqual(denied.status_code,409,denied.text)
+    after_departure=[repaired[0],{**repaired[1],'shares':[{'member_id':members[1],'weight':3},{'member_id':members[0],'weight':7}]}]
+    reviewed=review_and_apply(after_departure,applied['group_revision'])
+    obsolete=host.post(f'/api/genie/groups/{gid}/fractional-checkout',json={'expected_revision':reviewed['group_revision']})
+    self.assertEqual(obsolete.status_code,200,obsolete.text)
+    left=departing.post(f'/api/genie/groups/{gid}/leave',json={'expected_revision':reviewed['group_revision']})
+    self.assertEqual(left.json()['status'],'LEFT',left.text)
+    stale=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{obsolete.json()["checkout_id"]}/approve',json={'stage':'order'})
+    self.assertEqual(stale.status_code,409,stale.text)
+    applied=review_and_apply(after_departure,left.json()['group_revision'],[host,remaining])
     preview=host.post(f'/api/genie/groups/{gid}/fractional-checkout',json={'expected_revision':applied['group_revision']});self.assertEqual(preview.status_code,200,preview.text);draft=preview.json()
     self.assertEqual(draft['snapshot']['total_paise'],61001);self.assertEqual(len(draft['snapshot']['restaurant_partitions']),2)
     result=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/approve',json={'stage':'order'});self.assertEqual(result.json()['status'],'COMMITTED',result.text)
-    receipts=[c.get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').json() for c in clients]
+    receipts=[c.get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').json() for c in (host,remaining)]
     self.assertEqual(sum(r['my_subtotal_paise'] for r in receipts),61001);self.assertEqual(sum(len(r['my_shared_shares']) for r in receipts),4)
     self.assertEqual(sum(share['locked_by_me'] for receipt in receipts for share in receipt['my_shared_shares']),1)
-    self.assertEqual(participants[0].post(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/cancel').status_code,409)
+    self.assertEqual(remaining.post(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/cancel').status_code,409)
     cancelled=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/cancel')
     self.assertEqual(cancelled.json()['status'],'OK',cancelled.text)
-    self.assertEqual(participants[1].get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').json()['order']['state'],'CANCELLED')
+    self.assertEqual(remaining.get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').json()['order']['state'],'CANCELLED')
+    self.assertEqual(departing.get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').status_code,409)
    finally:
     for c in clients:c.close()
     proc.terminate()

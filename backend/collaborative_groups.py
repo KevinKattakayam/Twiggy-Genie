@@ -126,6 +126,8 @@ def remove_member(path,uid,group_id,member_id,expected_revision,*,bearer_digest=
         db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);row=_group(db,uid,group_id,expected_revision,host=True)
         member=db.execute("SELECT user_id FROM collaborative_members_v1 WHERE group_id=? AND member_id=? AND role='PARTICIPANT'",(group_id,member_id)).fetchone()
         if not member:raise GroupConflict('Participant unavailable.')
+        if db.execute('SELECT 1 FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? AND locked=1 LIMIT 1',(group_id,member[0])).fetchone():
+            raise GroupConflict('The participant must unlock their protected selections before removal.')
         if db.execute('SELECT 1 FROM group_shared_selection_locks_v1 WHERE group_id=? AND member_id=? LIMIT 1',(group_id,member_id)).fetchone():
             raise GroupConflict('The participant must unlock their shared selection before leaving.')
         # Explicitly remove selections even if database foreign keys are disabled.
@@ -134,6 +136,34 @@ def remove_member(path,uid,group_id,member_id,expected_revision,*,bearer_digest=
         db.execute('DELETE FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))
         db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
         return {'revision':row[1]+1}
+
+
+def leave_reviewed(path,uid,group_id,expected_revision,*,bearer_digest=None,now=None):
+    """Leave only after the approved basket excludes this participant.
+
+    No share or personal selection is transferred by this action. Changing
+    membership invalidates prior previews and reviews.
+    """
+    from backend import group_fractional_checkout
+    stamp=time.time() if now is None else now
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);group=_group(db,uid,group_id,expected_revision)
+        if group[4]!='PARTICIPANT':raise GroupConflict('The host cannot leave this group.')
+        if db.execute('SELECT 1 FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? LIMIT 1',(group_id,uid)).fetchone():
+            raise GroupConflict('Remove your personal selections explicitly before leaving.')
+        if db.execute('SELECT 1 FROM group_shared_selection_locks_v1 WHERE group_id=? AND member_id=? LIMIT 1',(group_id,group[5])).fetchone():
+            raise GroupConflict('Unlock your shared selections before leaving.')
+        if db.execute('SELECT 1 FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone():
+            evidence=group_fractional_checkout._capture(db,group[0],group_id,expected_revision,now=stamp)
+            selections=evidence.get('selections') if evidence.get('version')==2 else [evidence['selection']]
+            if any(share['member_id']==group[5] for selection in selections for share in selection['shares']):
+                raise GroupConflict('The group must review and approve removing your shared portions before you leave.')
+        db.execute('DELETE FROM collaborative_requirements_v1 WHERE group_id=? AND user_id=?',(group_id,uid))
+        if db.execute("DELETE FROM collaborative_members_v1 WHERE group_id=? AND user_id=? AND role='PARTICIPANT'",(group_id,uid)).rowcount!=1:
+            raise GroupConflict('Participant changed.')
+        if db.execute("UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=? AND revision=? AND state='ACTIVE'",(group_id,expected_revision)).rowcount!=1:
+            raise GroupConflict('Group changed.')
+        return {'status':'LEFT','group_revision':expected_revision+1,'checkout_authorization':'NOT_GRANTED'}
 
 
 def set_budget(path,uid,group_id,expected_revision,budget_paise,*,shared=False,bearer_digest=None):

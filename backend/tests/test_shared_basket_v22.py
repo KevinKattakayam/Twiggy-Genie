@@ -140,4 +140,53 @@ class BasketTests(unittest.TestCase):
         ident=basket.inspect_active(self.db,2,self.gid,bearer_digest=self.digests[2])['items'][0]['selection_id']
         basket.set_lock(self.db,2,self.gid,applied['group_revision'],ident,True,bearer_digest=self.digests[2])
         with self.assertRaises(groups.GroupConflict):checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'order')
+
+    def test_voluntary_departure_requires_review_then_fresh_checkout(self):
+        state=groups.inspect(self.db,2,self.gid)
+        departing=next(m['member_id'] for m in state['members'] if m['mine'])
+        others=[m['member_id'] for m in state['members'] if not m['mine']]
+        groups.select(self.db,2,self.gid,state['revision'],state['selection_revision'],[{'dish_id':'d4','quantity':1,'locked':True}],bearer_digest=self.digests[2])
+        state=groups.inspect(self.db,1,self.gid)
+        items=[{'selection_id':None,'dish_id':'d4','quantity':1,'shares':[{'member_id':others[0],'weight':1},{'member_id':departing,'weight':3},{'member_id':others[1],'weight':7}]},
+               {'selection_id':None,'dish_id':'d1','quantity':1,'shares':[{'member_id':others[0],'weight':2},{'member_id':others[1],'weight':5}]}]
+        review=basket.propose(self.db,1,self.gid,state['revision'],items,bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        active=basket.inspect_active(self.db,1,self.gid,bearer_digest=self.digests[1]);ids={i['dish_id']:i['selection_id'] for i in active['items']}
+        with self.assertRaises(groups.GroupConflict):groups.leave_reviewed(self.db,2,self.gid,applied['group_revision'],bearer_digest=self.digests[2])
+        mine=groups.inspect(self.db,2,self.gid)
+        groups.select(self.db,2,self.gid,mine['revision'],mine['selection_revision'],[{'dish_id':'d4','quantity':1,'locked':False}],bearer_digest=self.digests[2])
+        mine=groups.inspect(self.db,2,self.gid)
+        groups.select(self.db,2,self.gid,mine['revision'],mine['selection_revision'],[],bearer_digest=self.digests[2])
+        state=groups.inspect(self.db,1,self.gid)
+        repaired=[{**items[0],'selection_id':ids['d4'],'shares':[{'member_id':others[0],'weight':1},{'member_id':others[1],'weight':7}]},
+                  {**items[1],'selection_id':ids['d1']}]
+        review=basket.propose(self.db,1,self.gid,state['revision'],repaired,bearer_digest=self.digests[1])['review_id']
+        basket.approve(self.db,1,self.gid,review,bearer_digest=self.digests[1]);basket.approve(self.db,3,self.gid,review,bearer_digest=self.digests[3])
+        with self.assertRaises(groups.GroupConflict):basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        basket.approve(self.db,2,self.gid,review,bearer_digest=self.digests[2])
+        repaired_state=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        draft=checkout.preview(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,repaired_state['group_revision'])
+        left=groups.leave_reviewed(self.db,2,self.gid,repaired_state['group_revision'],bearer_digest=self.digests[2])
+        self.assertEqual(left['status'],'LEFT')
+        with self.assertRaises(groups.GroupConflict):checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'order')
+        with self.assertRaises(groups.GroupConflict):groups.inspect(self.db,2,self.gid,bearer_digest=self.digests[2])
+        review=basket.propose(self.db,1,self.gid,left['group_revision'],repaired,bearer_digest=self.digests[1])['review_id']
+        for uid in (1,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        current=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        fresh=checkout.preview(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,current['group_revision'])
+        self.assertEqual(checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,fresh['checkout_id'],'order')['status'],'COMMITTED')
+        receipts=[checkout.inspect(self.db,uid,self.gid,fresh['checkout_id'],bearer_digest=self.digests[uid]) for uid in (1,3)]
+        self.assertEqual(sum(r['my_subtotal_paise'] for r in receipts),fresh['snapshot']['total_paise'])
+        with self.assertRaises(groups.GroupConflict):checkout.inspect(self.db,2,self.gid,fresh['checkout_id'],bearer_digest=self.digests[2])
+
+    def test_host_cannot_remove_a_participant_with_a_locked_personal_selection(self):
+        mine=groups.inspect(self.db,2,self.gid);member=next(m['member_id'] for m in mine['members'] if m['mine'])
+        groups.select(self.db,2,self.gid,mine['revision'],mine['selection_revision'],[{'dish_id':'d4','quantity':1,'locked':True}],bearer_digest=self.digests[2])
+        state=groups.inspect(self.db,1,self.gid)
+        with self.assertRaises(groups.GroupConflict):groups.remove_member(self.db,1,self.gid,member,state['revision'],bearer_digest=self.digests[1])
+        mine=groups.inspect(self.db,2,self.gid)
+        groups.select(self.db,2,self.gid,mine['revision'],mine['selection_revision'],[{'dish_id':'d4','quantity':1,'locked':False}],bearer_digest=self.digests[2])
+        state=groups.inspect(self.db,1,self.gid)
+        groups.remove_member(self.db,1,self.gid,member,state['revision'],bearer_digest=self.digests[1])
 if __name__=='__main__':unittest.main()

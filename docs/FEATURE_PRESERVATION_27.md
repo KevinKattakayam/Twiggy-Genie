@@ -713,3 +713,50 @@ unknown, and cross-operation ordering and cross-host recovery are not
 established. `python -m backend.placement_reconstruction_evidence --help`
 describes the operator interface. Local synthetic checks do not establish
 independent acceptance.
+
+## V23 workflow continuity
+
+The A–M roadmap and provisional 226-cluster inventory remain in force. A
+participant in a combined shared basket may lock their own exact share,
+selection identity, purchased quantity and attributed cost. Changing a lock
+invalidates the existing basket review and checkout preview. A proposed repair
+must preserve each lock or its owner must explicitly unlock it; removing a
+locked basket or its lock holder is rejected. A host also cannot remove a
+participant while that participant has a locked individual selection. Receipts indicate the requester's
+own captured locks. The lock currently covers these facts together, rather
+than offering separate lock scopes. A participant can voluntarily leave after
+explicitly clearing their own selections and locks and after the group reviews
+and approves a basket without their shares. The departure invalidates checkout;
+remaining members must review again. Automated alternatives, forced-departure
+repair, selective approval preservation and shared-basket optimization remain
+open; the existing 20-selection and 20-purchased-unit bounds are unchanged.
+
+PostgreSQL Groq interpretation can now prepare a reviewed quantity change or
+removal using the existing owner/session-bound, fenced replacement workflow.
+The customer explicitly applies the review; unrelated items and constraints
+remain. The lease covers reviewed replacement and these reviewed cart edits,
+not all consequential PostgreSQL operations. General PostgreSQL restriction
+changes, other providers, reauthentication continuation and generalized
+workflow authority remain open.
+
+SQLite customers may explicitly save a review intent and later request a fresh
+review of a cart edit, targeted replacement or combined restriction change.
+The owner and current bearer are revalidated, current cart/catalog/profile facts
+are checked, and no earlier mutation or checkout approval is replayed. Saved
+reviews expire after 30 minutes; if the old proposal or its outcome cannot be
+established, continuation fails closed. This is not general durable workflow
+continuation and is not yet available on PostgreSQL.
+
+An opt-in SQLite proposal-evidence workflow can authenticate and reconstruct
+reviewed cart edits, replacements, recommendation selections and combined
+restriction changes whose preconditions match an enrolled backup. Evidence is
+explicitly exported to a private destination and can contain necessary order
+restrictions. Other proposal applications remain possible and record a
+non-reconstructable coverage gap. Reconstruction applies captured facts rather
+than replaying a customer request, retains consumed approval state and leaves
+admission blocked. Its per-stream ordering does not establish ordering across
+cart, placement, cancellation or group streams; an unobserved tail remains
+unknown. `python -m backend.proposal_reconstruction_evidence --help` describes
+the bounded operator interface. Group reconstruction, automatic delivery
+reconciliation and cross-host disaster recovery remain open. Local checks are
+not independent acceptance.

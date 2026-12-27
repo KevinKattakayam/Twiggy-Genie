@@ -2261,6 +2261,14 @@ function providerLabel(provider) {
     const root=$('group-details'); root.replaceChildren();
     root.append(node('p',`Group ${state.role.toLowerCase()} · Basket ${state.budget_status.toLowerCase().replaceAll('_',' ')} · Checkout requires host review`));
     root.append(node('p',state.allow_multiple_restaurants?'Multiple restaurants enabled for simulated group orders.':'This group currently uses one restaurant.','fine'));
+    if(state.role==='PARTICIPANT'){
+      const leave=node('button','Leave this group','secondary');leave.type='button';
+      root.append(node('p','To leave, remove your own selections and unlock your shares. If a shared basket includes you, the group must review and approve a basket without your shares first. Leaving invalidates the current checkout review.','fine'),leave);
+      leave.onclick=async()=>{if(!groupReady())return;leave.disabled=true;try{
+        const result=await post(`groups/${encodeURIComponent(state.group_id)}/leave`,{expected_revision:groupState.revision});
+        if(result.status!=='LEFT')throw Error();groupState=null;groupScope=null;root.replaceChildren(node('p','You left the group.','fine'));$('group-id').value='';$('group-status').textContent='You left. The remaining group must review its basket again.';
+      }catch(error){$('group-status').textContent=error.message||'Leave could not be completed. Review your selections and shared portions first.';}finally{leave.disabled=false;}};
+    }
     if(state.role==='HOST'){
       const policy=node('button',state.allow_multiple_restaurants?'Use one restaurant':'Allow multiple restaurants','secondary');policy.type='button';
       policy.onclick=async()=>{if(!groupReady())return;try{
