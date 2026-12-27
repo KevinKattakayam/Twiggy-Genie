@@ -100,10 +100,16 @@ TWIGGY_PROVIDER=demo TWIGGY_MCP_URL=http://127.0.0.1:8001/mcp /tmp/twiggy-venv/b
 ```sh
 curl -X POST http://127.0.0.1:8001/api/eval/token \
   -H 'Content-Type: application/json' \
-  -d '{"diet":"veg","allergens":["peanut"],"city":"Pune","budget":500}'
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Hyderabad","budget":500}'
 ```
 
-Each successful request creates a new user; send the returned secret as `Authorization: Bearer <token>` to `http://127.0.0.1:8001/mcp` (exact path, no trailing slash). Never publish the token. `GET /api/profile` accepts the same bearer token. The SDK's Streamable HTTP client can connect as follows, after assigning the token locally:
+The successful HTTP 201 response is `{"token":"<secret>"}`. Supported diets are
+`veg`, `jain`, `eggetarian` and `nonveg`. Each successful request creates a
+new user; send the returned secret as `Authorization: Bearer <token>` to
+`http://127.0.0.1:8001/mcp` (exact path, no trailing slash), or use the live
+HTTPS origin above. Never publish the token. `GET /api/profile` accepts the
+same bearer token. The SDK's Streamable HTTP client can connect as follows,
+after assigning the token locally:
 
 ```python
 import asyncio
