@@ -2162,6 +2162,42 @@ function providerLabel(provider) {
       await showGroup(state.group_id);$('group-status').textContent='Budget saved. Review the group basket.';
     }catch(_){$('group-status').textContent='Budget could not be saved. Refresh the group.';}};
     root.append(budgetForm);
+    // The quote is an additional hypothetical dish, not a selection or order.
+    // All restrictions and budgets are checked by the authoritative endpoint.
+    if(state.role==='HOST') {
+      const sharedQuote=node('details');sharedQuote.append(node('summary','Preview a shared-dish cost split'),
+        node('p','This is a quote for an additional dish on top of saved selections. Cost weights split its listed price; they are not nutritional serving sizes. The quote does not change the basket or authorize checkout.','fine'));
+      const quoteForm=node('form',undefined,'form-grid'), quoteResult=node('div');quoteResult.setAttribute('aria-live','polite');
+      const dishLabel=node('label','Dish from group selections '),dishSelect=node('select');
+      const dishIds=[...new Set(state.members.flatMap(member=>(member.items||[]).map(item=>item.dish_id)))];
+      for(const id of dishIds){const option=node('option',groupDishLabel(id));option.value=id;dishSelect.append(option);}
+      dishLabel.append(dishSelect);quoteForm.append(dishLabel);
+      const quantityLabel=node('label','Additional dish quantity '),quantity=node('input');
+      quantity.type='number';quantity.min='1';quantity.max='20';quantity.step='1';quantity.value='1';quantity.required=true;quantityLabel.append(quantity);quoteForm.append(quantityLabel);
+      const members=state.members.map((member,index)=>{
+        const label=node('label',(member.mine?'You':'Participant '+(index+1))+' cost weight (0 excludes) '),weight=node('input');
+        weight.type='number';weight.min='0';weight.max='10000';weight.step='1';weight.value='0';weight.required=true;label.append(weight);quoteForm.append(label);return {member,weight};
+      });
+      const submit=node('button','Check cost split','secondary');submit.type='submit';submit.disabled=!dishIds.length;
+      if(!dishIds.length)quoteForm.append(node('p','Add a group selection to choose a dish for this preview.','fine'));
+      quoteForm.append(submit,quoteResult);
+      quoteForm.onsubmit=async event=>{event.preventDefault();if(!groupReady())return;submit.disabled=true;
+        const revision=groupState.revision,scope=currentCartScope;
+        try{
+          const body=window.twiggySharedQuote.build(revision,dishSelect.value,Number(quantity.value),members.map(({member,weight})=>({member_id:member.member_id,weight:Number(weight.value)})));
+          const result=await post(`groups/${encodeURIComponent(state.group_id)}/shared-dish/quote`,body);
+          if(scope!==currentCartScope||!groupReady()||groupState.revision!==revision)return;
+          quoteResult.replaceChildren();
+          if(result.status!=='VERIFIED_QUOTE'){quoteResult.append(node('p','The split could not be verified. Refresh the group, check requirements and budgets, and try again.','fine'));return;}
+          quoteResult.append(node('p',`Additional dish subtotal ${money(result.subtotal_paise)} · Proposed group subtotal ${money(result.proposed_group_subtotal_paise)}.`));
+          for(const share of result.shares){const index=members.findIndex(row=>row.member.member_id===share.member_id);if(index<0)throw Error('Unexpected participant');
+            quoteResult.append(node('p',`${members[index].member.mine?'You':'Participant '+(index+1)}: ${money(share.cost_paise)}`,'fine'));}
+          quoteResult.append(node('p','Quote only. Your basket is unchanged and shared-dish checkout is not available from this preview.','fine'));
+        }catch(_){quoteResult.replaceChildren(node('p','The quote is unavailable. Check the dish, at least two positive whole-number weights, and the current group state.','fine'));}
+        finally{submit.disabled=!dishIds.length;}
+      };
+      sharedQuote.append(quoteForm);root.append(sharedQuote);
+    }
     const reviews=node('div'),listReviews=node('button','Show group reviews','secondary');listReviews.type='button';
     async function showReview(proposalId){
       const response=await fetch(`/api/genie/groups/${encodeURIComponent(state.group_id)}/proposals/${encodeURIComponent(proposalId)}`,{cache:'no-store'});
