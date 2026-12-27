@@ -61,6 +61,7 @@ class RestoredSafetyTest(unittest.IsolatedAsyncioTestCase):
 
 class ContinuationHTTPTest(unittest.TestCase):
     def test_authenticated_restart_and_explicit_reset(self):
+        import json
         import os
         import socket
         import subprocess
@@ -108,21 +109,38 @@ class ContinuationHTTPTest(unittest.TestCase):
                     start(client)
                     self.assertEqual(client.post('/api/genie/signup', json={**credentials,'profile':profile}).status_code, 202)
                     self.assertEqual(client.post('/api/genie/login', json=credentials).status_code, 200)
-                    self.assertEqual(client.post('/api/genie/chat', json={'message':'find veg paneer without soy'}).status_code, 200)
+                    def chat(message):
+                        response = client.post('/api/genie/chat', json={'message':message})
+                        self.assertEqual(response.status_code, 200)
+                        return dict((lines[0][7:], json.loads(lines[1][6:]))
+                                    for frame in response.text.strip().split('\n\n')
+                                    if (lines := frame.split('\n'))[0].startswith('event: '))
+
+                    search = chat('find veg paneer without soy')['recommendations']
+                    first = search['restaurants'][0]['matching_dishes'][0]
                     with connect(path) as db:
                         row = db.execute('SELECT user_id,revision,history FROM chat_continuation_v1').fetchone()
                     self.assertIsNotNone(row)
                     self.assertIn('find veg paneer without soy', row[2])
+                    self.assertIn('whole order', chat('Keep it under ₹300')['text']['text'])
                     stop()
                     client.cookies.clear()
                     start(client)
                     self.assertEqual(client.post('/api/genie/login', json=credentials).status_code, 200)
-                    response = client.post('/api/genie/chat', json={'message':'/new'})
-                    self.assertEqual(response.status_code, 200)
-                    self.assertIn('Started a fresh conversation', response.text)
+                    review = chat('the total please')['budget_review']
+                    self.assertTrue(review['proposals'])
+                    state = client.get('/api/genie/state').json()
+                    self.assertEqual(state['cart']['constraints']['budget_paise'], 100000)
+                    self.assertFalse(state['cart']['items'])
+                    resumed = chat('/resume')['recommendations']
+                    current = resumed['restaurants'][0]['matching_dishes'][0]
+                    self.assertEqual(first['id'], current['id'])
+                    self.assertNotEqual(first['recommendation_context'], current['recommendation_context'])
+                    self.assertTrue(resumed['read_only'])
+                    self.assertIn('Started a fresh conversation', chat('/new')['text']['text'])
                     with connect(path) as db:
                         saved = db.execute('SELECT revision,history FROM chat_continuation_v1 WHERE user_id=?', (row[0],)).fetchone()
-                    self.assertEqual(saved[0], row[1] + 1)
+                    self.assertGreater(saved[0], row[1])
                     self.assertEqual(saved[1], '[]')
             finally:
                 stop()

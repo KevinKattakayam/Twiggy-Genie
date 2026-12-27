@@ -16,10 +16,17 @@ from backend.tests.test_request_checkpoint import make_db
 
 
 BOOTSTRAP = r'''
-import json,sys,uvicorn
+import httpx,json,sys,uvicorn
 from backend import genie, provider_openai_normalized
 async def synthetic_provider(http,key,model,messages,tools):
     text=messages[-1]['content']
+    if 'millet' in text and ('दो सौ' in text or 'two hundred' in text):
+        assert any(tool['function']['name']=='find_matching_listings' for tool in tools)
+        criteria={'food_query':'millet','requested_diet':'jain','request_allergens':['sesame'],
+                  'budget_paise':20000,'budget_scope':'per_item','max_spice_level':2}
+        return ({'role':'assistant','tool_calls':[{'id':'fixture-discovery','type':'function','function':{
+            'name':'find_matching_listings','arguments':json.dumps({'criteria':criteria,'unresolved':[]})}}]},
+            {'prompt_tokens':29,'completion_tokens':14})
     assert any(tool['function']['name']=='propose_customer_requirements' for tool in tools)
     if 'मुझे दो हिस्से चाहिए' in text:
         assert any(item.get('role')=='user' and item.get('content')=='दो meals, sesame allergy' for item in messages[:-1])
@@ -34,11 +41,78 @@ async def synthetic_provider(http,key,model,messages,tools):
       {'prompt_tokens':31,'completion_tokens':12})
 provider_openai_normalized.complete=synthetic_provider
 genie.resilient_groq_complete=synthetic_provider
+real_post=httpx.AsyncClient.post
+async def local_responses(self,url,**kwargs):
+    if url!='https://api.openai.com/v1/responses':
+        return await real_post(self,url,**kwargs)
+    body=kwargs['json']
+    tools=[{'function':tool} for tool in body['tools']]
+    assistant,usage=await synthetic_provider(self,None,None,body['input'],tools)
+    output=[{'type':'function_call','call_id':call['id'],**call['function']}
+            for call in assistant['tool_calls']]
+    return httpx.Response(200,request=httpx.Request('POST',url),json={
+        'status':'completed','output':output,
+        'usage':{'input_tokens':usage['prompt_tokens'],'output_tokens':usage['completion_tokens']}})
+httpx.AsyncClient.post=local_responses
 uvicorn.run('backend.app:app',host='127.0.0.1',port=int(sys.argv[1]),access_log=False,ws='none')
 '''
 
 
 class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
+    def assert_typed_discovery(self, customer, message):
+        response = customer.post('/api/genie/chat', json={'message':message})
+        self.assertEqual(response.status_code, 200, response.text)
+        cards = next((json.loads(frame.split('\ndata: ',1)[1]) for frame in response.text.split('\n\n')
+                      if frame.startswith('event: recommendations\n')), None)
+        self.assertIsNotNone(cards, response.text)
+        self.assertTrue(cards['read_only'])
+        dishes = [dish for restaurant in cards['restaurants'] for dish in restaurant['matching_dishes']]
+        self.assertEqual({dish['id'] for dish in dishes}, {'ck-103'})
+        self.assertTrue(all(dish['price_paise'] <= 20000 and dish['spice_level'] <= 2 and dish['jain_friendly']
+                            for dish in dishes))
+        self.assertEqual(customer.get('/api/genie/state').json()['cart']['items'], [])
+        return cards['grounded_evidence'], dishes[0]['id']
+
+    def finish_reviewed_order(self, customer, evidence, dish_id):
+        def post(path, body=None):
+            response = customer.post('/api/genie/' + path, json=body)
+            response.raise_for_status()
+            return response.json()
+
+        question = evidence['request_intelligence']['clarification']
+        resolved = post('recommendations/clarification/quantity', {
+            'context_id':evidence['context_id'], 'request_id':question['request_id'],
+            'expected_revision':question['expected_revision'], 'clarification_id':question['clarification_id'],
+            'quantity':2,
+        })
+        review = post('recommendations/requirements/review', {
+            'context_id':resolved['context_id'], 'request_id':resolved['request_id'],
+            'expected_revision':resolved['draft_revision'], 'expected_cart_version':resolved['cart_version'],
+        })
+        applied = post('proposals/apply', {'proposal_id':review['proposals'][0]['proposal_id']})
+        self.assertEqual(applied['status'], 'OK')
+        self.assertFalse(applied['cart']['items'])
+        current = applied['continuation']['grounded_evidence']
+        selection = post('recommendations/selection/review', {
+            'context_id':current['context_id'], 'candidate_id':dish_id, 'quantity':2,
+            'expected_cart_version':current['cart_version'],
+        })
+        applied = post('proposals/apply', {'proposal_id':selection['proposals'][0]['proposal_id']})
+        self.assertEqual([(item['dish_id'],item['quantity']) for item in applied['cart']['items']], [(dish_id,2)])
+        correction = customer.post('/api/genie/chat',json={'message':'set Golden Lentil Millet to one'})
+        correction.raise_for_status()
+        self.assertIn('Updated', correction.text)
+        preview = post('preview')['preview']
+        self.assertEqual(preview['preview']['items'][0]['quantity'], 1)
+        self.assertIsNone(customer.get('/api/genie/state').json()['order_id'])
+        placed = post('approve', {'stage':'order', 'review_id':preview['review_id']})
+        self.assertEqual(placed['status'], 'OK')
+        order_id = placed['order']['order_id']
+        tracked = post('order/track', {'order_id':order_id})
+        self.assertEqual(tracked['data']['order_id'], order_id)
+        cancelled = post('order/cancel', {'order_id':order_id})
+        self.assertEqual(cancelled['data']['state'], 'CANCELLED')
+
     def test_chat_opens_typed_search_review_and_dispatches_only_after_customer_review(self):
         with tempfile.TemporaryDirectory() as folder:
             db = str(Path(folder)/'catalog.sqlite')
@@ -96,6 +170,9 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
                     state = owner.get('/api/genie/state').json()
                     self.assertEqual(state['cart']['items'], [])
                     self.assertIsNone(state['order_id'])
+                    evidence, dish_id = self.assert_typed_discovery(
+                        owner, 'दो सौ रुपये प्रति डिश में Jain millet दिखाइए, बिना तिल, तीखापन दो तक')
+                    self.finish_reviewed_order(owner, evidence, dish_id)
             finally:
                 process.terminate()
                 try:
@@ -151,6 +228,7 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
                     self.assertEqual(search.json()['status'],'OK')
                     self.assertTrue(search.json()['candidates'])
                     self.assertEqual(owner.get('/api/genie/state').json()['cart']['items'],[])
+                    self.assert_typed_discovery(owner, 'Which Jain millet choices avoid sesame, cost at most two hundred rupees each, and have heat at most two?')
                     stale=owner.post('/api/genie/multilingual/interpret',json={'message':'तीन करो','request_id':request_id})
                     self.assertEqual(stale.status_code,200,stale.text)
                     self.assertEqual(owner.post('/api/genie/cart',json={'dish_id':'ck-103','quantity':1}).json()['result']['status'],'OK')

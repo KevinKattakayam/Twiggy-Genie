@@ -1440,6 +1440,26 @@ def set_session(response, request, uid, token, profile, *, expiry=None):
                 session['history'] = restored['history']
                 session['_continuation_revision'] = restored['revision']
                 session['_restored_conversation'] = restored['restored']
+                saved = restored['intent']
+                wall, monotonic = time.time(), time.monotonic()
+                if saved.budget and saved.budget.deadline > wall:
+                    budget = saved.budget
+                    session['pending_budget'] = {
+                        'uid':uid, 'amount_paise':budget.amount_paise, 'revision':None,
+                        'state_hash':restored['fingerprint'], 'food_intent':budget.food_intent,
+                        'continuation_required':budget.continuation_required,
+                        'expires_at':monotonic + budget.deadline - wall,
+                    }
+                if saved.recommendations and saved.recommendations.deadline > wall:
+                    references = saved.recommendations
+                    session['recommendation_request_revision'] = 1
+                    session['recommendation_context'] = {
+                        **references.model_dump(exclude={'deadline'}),
+                        'id':secrets.token_urlsafe(24), 'clarification_id':secrets.token_urlsafe(24),
+                        'owner':uid, 'request_revision':1, 'fingerprint':restored['fingerprint'],
+                        'expires':monotonic + references.deadline - wall,
+                        'requirements_saved':False, 'read_only':True,
+                    }
             except Exception:
                 # A failed context read never restores execution authority.
                 diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
@@ -4134,10 +4154,16 @@ async def apply_quantity_edit(mcp, pending, item):
             '_cart_event':confirmed_cart_event(result)}
 
 
+def unreviewed_search(s):
+    context = s.get('recommendation_context') or {}
+    return (s.get('_restored_conversation', False)
+            or (context.get('provider_interpreted') and context.get('read_only')))
+
+
 async def model_tool(mcp, name, raw_arguments, message, seen_mutations, *, restored_context=False):
     try:
         if restored_context and name == 'add_to_cart':
-            return {'status':'CLARIFY', 'message':'The earlier conversation cannot authorize a cart change. Review the request, or type /new to start a fresh conversation.'}
+            return {'status':'CLARIFY', 'message':'Review the earlier request before changing the cart, or type /new to start a fresh conversation.'}
         def unique_fields(pairs):
             result = {}
             for key, value in pairs:
@@ -4284,7 +4310,87 @@ async def chat_requirement_review(s, message, arguments):
     yield ('text', {'text': text})
 
 
-async def openai_turn(message, s, mcp):
+class DiscoveryInterpretation(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    criteria: food_continuation.FoodContinuation
+    unresolved: list[multilingual_draft.Clarification] = Field(max_length=12)
+
+
+DISCOVERY_TOOL = {'type':'function', 'function':{
+    'name':'find_matching_listings',
+    'description':('Search without changing the cart. Interpret discovery in English, Hindi or Hinglish. '
+                   'Translate catalog search terms when needed. Keep all explicit restrictions in criteria. '
+                   'List any ambiguous, conditional or unsupported requirement in unresolved. '
+                   'Never use this for a mutation or checkout.'),
+    'parameters':DiscoveryInterpretation.model_json_schema(),
+}}
+SYSTEM += (' Use find_matching_listings for read-only discovery with multiple criteria, including Hindi '
+           'and Hinglish. Use the same criteria for every language. Preserve negation and do not guess '
+           'a quantity, numerical spice level, budget scope or delivery constraint.')
+
+
+async def typed_discovery(s, mcp, message, arguments):
+    text = 'I could not verify that search. Which dish, restaurant or requirements should I use?'
+    name = DISCOVERY_TOOL['function']['name']
+    label = LABELS['search_restaurants']
+    try:
+        parsed = DiscoveryInterpretation.model_validate_json(arguments)
+        intent = parsed.criteria
+        if parsed.unresolved or intent.spice_required or intent.budget_scope == 'unknown':
+            questions = {
+                'budget_scope':'Is that budget for the whole order or for each dish?',
+                'qualitative_spice':'What listed spice level or range from 1 to 5 should I use?',
+                'reference':'Which earlier dish or restaurant do you mean?',
+                'quantity':'How many portions should I search for?',
+                'allergens':'Which ingredients or allergens should I exclude?',
+                'diet':'What dietary restriction should I use?',
+                'delivery_time':'What is the maximum delivery time in minutes?',
+            }
+            reason = ('budget_scope' if intent.budget_scope == 'unknown' else
+                      'qualitative_spice' if intent.spice_required else parsed.unresolved[0])
+            text = questions.get(reason, 'Which requirements should I keep for this search?')
+        else:
+            fingerprint = proposals.clarification_fingerprint(DB, s['uid'])
+            with closing(connect(DB)) as db:
+                if not food_continuation.unambiguous(intent, commerce.profile(db,s['uid']), commerce.catalog(db)):
+                    raise ValueError('Search target is ambiguous')
+            cart = await view(mcp)
+            yield ('tool_started', {'label':label, 'tool':'search_restaurants', 'source':'application'})
+            try:
+                found = await search_continuation(mcp, intent, cart, s['uid'], fingerprint)
+                ref = recommendation_assurance.issue(DB, s, found['data'], requirements=intent,
+                    expected_fingerprint=fingerprint)
+                s['recommendation_context']['provider_interpreted'] = True
+                if ref['candidate_ids']:
+                    evidence = recommendation_assurance.verify(DB, s, {
+                        'context_id':ref['context_id'], 'candidate_ids':ref['candidate_ids'],
+                        'quantity':intent.quantity,
+                    })
+                    if evidence['status'] != 'OK':
+                        raise ValueError('Search state changed')
+                    cards = grounded_recommendation_event(evidence, found['data'].get('source'))
+                else:
+                    cards = {'restaurants':[], 'read_only':True, 'allow_alternatives':False}
+            except (commerce.Rejected, ValueError, KeyError):
+                s.pop('recommendation_context', None)
+                yield ('tool_completed', {'label':label, 'tool':'search_restaurants',
+                    'source':'application', 'status':'REJECTED'})
+            else:
+                yield ('tool_completed', {'label':label, 'tool':'search_restaurants',
+                    'source':'application', 'status':'OK'})
+                yield ('recommendations', cards)
+                text = ('Here are listings checked against the interpreted search criteria.' if cards['restaurants']
+                        else 'I could not verify any matching listings in the available results.')
+    except (commerce.Rejected, ValueError, TypeError, KeyError):
+        yield ('tool_completed', {'label':'Interpreting discovery', 'tool':name, 'source':'model', 'status':'REJECTED'})
+    remember_chat_turn(s,message,text)
+    yield ('text', {'text':text})
+
+
+DISCOVERY_NAME = DISCOVERY_TOOL['function']['name']
+
+
+async def openai_turn(message, s, mcp, *, typed_discovery_only=False):
     key, model = os.environ.get('OPENAI_API_KEY'), os.environ.get('OPENAI_MODEL')
     if not key or not model:
         yield ('text', {'text':'The model is not configured. Set OPENAI_API_KEY and OPENAI_MODEL, or use the labelled development script.'}); return
@@ -4292,9 +4398,11 @@ async def openai_turn(message, s, mcp):
     tools = [{'type':'function', 'name':tool.name, 'description':tool.description or '', 'parameters':tool.inputSchema, 'strict':False} for tool in listing.tools if tool.name in ALLOWED]
     if type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
         from backend import compound_cart
-        for tool in (REPLACEMENT_TOOL,CART_EDIT_TOOL,REQUIREMENTS_TOOL,compound_cart.MODEL_TOOL,multilingual_draft.tool_definition()):
+        for tool in (REPLACEMENT_TOOL,CART_EDIT_TOOL,REQUIREMENTS_TOOL,compound_cart.MODEL_TOOL,multilingual_draft.tool_definition(),DISCOVERY_TOOL):
             fn=tool['function']
             tools.append({'type':'function','name':fn['name'],'description':fn['description'],'parameters':fn['parameters'],'strict':False})
+    if typed_discovery_only:
+        tools = [tool for tool in tools if tool['name'] == DISCOVERY_NAME]
     inputs = list(s['history'][-12:]) + [{'role':'user','content':message}]
     if isinstance(s.get('_chat_scope'),str):
         try:
@@ -4338,13 +4446,16 @@ async def openai_turn(message, s, mcp):
             outputs = payload.get('output', [])
             if payload.get('status') != 'completed': raise RuntimeError('Model response incomplete')
             calls = [item for item in outputs if item.get('type') == 'function_call']
-            if len(calls)!=1 and any(item.get('name') in {'review_cart_replacement','review_cart_edit','review_order_requirements','review_compound_cart','propose_customer_requirements'} for item in calls):
+            if len(calls)!=1 and any(item.get('name') in {'review_cart_replacement','review_cart_edit','review_order_requirements','review_compound_cart','propose_customer_requirements','find_matching_listings'} for item in calls):
                 yield ('text',{'text':'Please review one cart change at a time. Nothing changed.'});return
             if calls:
                 try:provider_budget.admit_tools(len(calls))
                 except orchestration.Exhausted:
                     yield ('error', {'message':'The tool limit or deadline was reached. Review the cart before continuing.'});return
             if not calls:
+                if typed_discovery_only:
+                    yield ('text', {'text':'Which dish and search limits should I check?'})
+                    return
                 parts = [part.get('text','') for item in outputs if item.get('type') == 'message' for part in item.get('content',[]) if part.get('type') == 'output_text']
                 text = '\n'.join(parts).strip() or 'I could not complete that request. Please try again.'
                 text = model_text(text, tool_failed, cart_updated)
@@ -4357,6 +4468,13 @@ async def openai_turn(message, s, mcp):
             if total_calls > 4: raise RuntimeError('Tool call limit exceeded')
             for item in calls:
                 name = item.get('name','')
+                if typed_discovery_only and name != DISCOVERY_NAME:
+                    yield ('text', {'text':'Which dish and search limits should I check?'})
+                    return
+                if name == 'find_matching_listings' and any(tool['name']==name for tool in tools):
+                    async for update in typed_discovery(s, mcp, message, item.get('arguments')):
+                        yield update
+                    return
                 if name == 'propose_customer_requirements' and any(tool['name']==name for tool in tools):
                     if cart_updated:
                         yield ('text', {'text': 'Review the confirmed cart update before starting a new search.'})
@@ -4415,7 +4533,7 @@ async def openai_turn(message, s, mcp):
                     return
                 yield ('tool_started', {'label':LABELS.get(name,'Checking your request')})
                 try:
-                    result = await model_tool(mcp, name, item.get('arguments', '{}'), message, seen_mutations, restored_context=s.get('_restored_conversation',False))
+                    result = await model_tool(mcp, name, item.get('arguments', '{}'), message, seen_mutations, restored_context=unreviewed_search(s))
                 except CartUpdateUnconfirmed:
                     for update in unconfirmed_cart_events():
                         yield update
@@ -4555,7 +4673,7 @@ async def resilient_groq_stream(http, key, model, messages, tools, on_text, expo
     return result
 
 
-async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=frozenset(), workflow_revision=None, workflow_cart_version=None):
+async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=frozenset(), workflow_revision=None, workflow_cart_version=None, typed_discovery_only=False):
     key, model = os.environ.get('GROQ_API_KEY'), os.environ.get('GROQ_MODEL')
     if workflow_action is None and (not key or not model):
         yield ('error', {'message': 'Configure GROQ_API_KEY and GROQ_MODEL to use Groq.'})
@@ -4621,7 +4739,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
     if type(s.get('uid')) is int:
         if isinstance(s.get('_chat_scope'),str):
             from backend import compound_cart
-            tools.extend([REPLACEMENT_TOOL,CART_EDIT_TOOL,REQUIREMENTS_TOOL,compound_cart.MODEL_TOOL,multilingual_draft.tool_definition()])
+            tools.extend([REPLACEMENT_TOOL,CART_EDIT_TOOL,REQUIREMENTS_TOOL,compound_cart.MODEL_TOOL,multilingual_draft.tool_definition(),DISCOVERY_TOOL])
         try:
             meal_state = meal_intent.read(DB, s['uid'])
         except Exception:
@@ -4634,6 +4752,8 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
         current=await view(mcp)
         if current.get('cart_version')!=workflow_cart_version:
             yield ('text',{'text':'Your cart changed. Review it before requesting a basket.'}); return
+    if typed_discovery_only:
+        tools = [DISCOVERY_TOOL]
     names = {tool['function']['name'] for tool in tools}
     # UI cart actions do not appear in model conversation history. Supply a
     # fresh, minimal MCP snapshot for recognized quantity edits; it is context,
@@ -4824,6 +4944,9 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                     if cart_updated:message_text+=' An earlier cart update succeeded.'
                     yield ('error',{'message':message_text});return
             if not calls:
+                if typed_discovery_only:
+                    yield ('text', {'text':'Which dish and search limits should I check?'})
+                    return
                 text = (assistant['content'] or '').strip() or 'I could not complete that request. Please try again.'
                 text = model_text(text, tool_failed, cart_updated)
                 if quantity_request is not None and not cart_updated:
@@ -4852,7 +4975,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 yield ('error', {'message': 'Groq repeated a tool call ID. Review the live cart before retrying.'})
                 return
             seen_call_ids.update(call_ids)
-            if len(calls) != 1 and any(c['function']['name'] in {'review_meal_change','review_meal_batch','review_meal_basket','propose_grounded_recommendations','review_cart_replacement','review_cart_edit','review_order_requirements','review_compound_cart','propose_customer_requirements'} for c in calls):
+            if len(calls) != 1 and any(c['function']['name'] in {'review_meal_change','review_meal_batch','review_meal_basket','propose_grounded_recommendations','review_cart_replacement','review_cart_edit','review_order_requirements','review_compound_cart','propose_customer_requirements','find_matching_listings'} for c in calls):
                 yield ('text',{'text':'Please request one meal change at a time. Your meals are unchanged.'})
                 return
             messages.append(assistant)
@@ -4868,8 +4991,12 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                     return
                 # Fail closed for every operation outside the explicitly audited
                 # read-only MCP set, including unrecognized future tools.
-                if name not in {'view_cart','search_restaurants','get_menu'}:
+                if name not in {'view_cart','search_restaurants','get_menu','find_matching_listings'}:
                     unsafe_tool_dispatched=True
+                if name == 'find_matching_listings' and name in names:
+                    async for update in typed_discovery(s, mcp, message, function.get('arguments')):
+                        yield update
+                    return
                 if name == 'propose_customer_requirements' and name in names:
                     if cart_updated:
                         yield ('text', {'text': 'Review the confirmed cart update before starting a new search.'})
@@ -5100,7 +5227,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 mutation_marker = MUTATION_TRACE.set(mutation)
                 if name in names:
                     try:
-                        result = await model_tool(mcp, name, function['arguments'], message, seen_mutations, restored_context=s.get('_restored_conversation',False))
+                        result = await model_tool(mcp, name, function['arguments'], message, seen_mutations, restored_context=unreviewed_search(s))
                     except CartUpdateUnconfirmed:
                         for update in unconfirmed_cart_events():
                             yield update
@@ -5161,8 +5288,32 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
 async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Header(default=None), twiggy_session: str | None = Cookie(default=None)):
     guard(request, x_twiggy_request); s = session_for(twiggy_session)
     require_resolved(s)
-    async def stream():
+
+    @asynccontextmanager
+    async def continuation_turn():
         async with s['lock']:
+            fingerprint = None
+            if '_continuation_revision' in s:
+                try:
+                    fingerprint = proposals.clarification_fingerprint(DB, s['uid'])
+                except Exception:
+                    pass
+            try:
+                yield
+            finally:
+                if fingerprint is not None and s.get('history'):
+                    try:
+                        from backend import chat_continuation
+                        intent = chat_continuation.capture(s, fingerprint)
+                        s['_continuation_revision'] = chat_continuation.save(
+                            DB, s['uid'], s['_continuation_revision'], s['history'],
+                            intent=intent, expected_fingerprint=fingerprint)
+                    except Exception:
+                        s['_restored_conversation'] = True
+                        diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
+
+    async def stream():
+        async with continuation_turn():
             if s.get('retired') or s.get('expires_at', float('inf')) <= time.time():
                 yield event('error', {'message':'Session ended. Sign in again to continue.'})
                 return
@@ -5207,6 +5358,28 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 s.pop('recommendation_context', None)
                 clear_pending(s)
                 yield event('text', {'text':'Started a fresh conversation. Your cart and saved restrictions are unchanged.'})
+                yield event('done', {'provider':'application','mcp_calls':0})
+                return
+            if body.message.strip().casefold() == '/resume':
+                context = s.get('recommendation_context')
+                budget = s.get('pending_budget')
+                text = 'There is no current search or budget question to resume.'
+                if budget and budget_intent.pending_is_valid(budget, s['uid'], time.monotonic()):
+                    if (not budget.get('invalidated') and budget['state_hash'] ==
+                            proposals.clarification_fingerprint(DB, s['uid'])):
+                        text = 'Is the earlier budget for the whole order or for each dish?'
+                elif context and context['candidates']:
+                    try:
+                        evidence = recommendation_assurance.verify(DB, s, {
+                            'context_id': context['id'], 'candidate_ids': context['candidates'],
+                            'quantity': (context['requirements'] or {}).get('quantity', 1),
+                        })
+                        if evidence['status'] == 'OK':
+                            yield event('recommendations', grounded_recommendation_event(evidence))
+                            text = 'Here are the earlier choices checked against current catalog and order details.'
+                    except (commerce.Rejected, ValueError):
+                        pass
+                yield event('text', {'text':text})
                 yield event('done', {'provider':'application','mcp_calls':0})
                 return
             s['_chat_turn']=s.get('_chat_turn',0)+1
@@ -5396,7 +5569,9 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                 continuation_required=pending_budget['continuation_required'],
                                 **{field:pending_budget['amount_paise']})
                             expected_state_hash = pending_budget['state_hash']
-                            expected_scope_revision = pending_budget['revision'] + 1
+                            prior_revision = pending_budget['revision']
+                            expected_scope_revision = (proposals.scope_revision(DB, s['uid'], scope)
+                                                       if prior_revision is None else prior_revision + 1)
                     else:
                         budget = budget_intent.interpret_budget(combined.budget_text if combined else body.message)
                         if combined and budget:
@@ -5479,6 +5654,14 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                         yield event('text', {'text':text})
                         s['history'] = (s['history'] + [{'role':'user','content':body.message},
                                                        {'role':'assistant','content':text}])[-12:]
+                    elif (budget is not None and budget.status == 'clarify'
+                          and budget.reason in {'ambiguous', 'mixed_or_unsupported', 'unsupported_change'}
+                          and not pending_budget and not pending_quantity
+                          and provider in {'groq','openai'}
+                          and re.match(r'(?i)^\s*(?:show|find|which|recommend)\b', body.message)):
+                        model_turn = groq_turn if provider == 'groq' else openai_turn
+                        async for kind, data in model_turn(body.message, s, mcp, typed_discovery_only=True):
+                            yield event(kind, data)
                     elif budget is not None:
                         if budget.status == 'clarify':
                             if budget.reason == 'scope_needed':
@@ -5663,10 +5846,6 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
         execution.journal_path=DB
         execution.journal_session=twiggy_session
         token=workflow_context.CURRENT.set(execution)
-        continuation_fingerprint = None
-        if '_continuation_revision' in s:
-            try: continuation_fingerprint = proposals.clarification_fingerprint(DB, s['uid'])
-            except Exception: pass
         try:
             # Publish only an already-persisted cancellation target. A client
             # can stop future admissions while an already dispatched call may
@@ -5682,14 +5861,5 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
         finally:
             try:execution.finish_journal()
             except Exception:diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
-            if '_continuation_revision' in s and s.get('history') and continuation_fingerprint is not None:
-                try:
-                    from backend import chat_continuation
-                    s['_continuation_revision'] = chat_continuation.save(DB, s['uid'], s['_continuation_revision'], s['history'], expected_fingerprint=continuation_fingerprint)
-                except Exception:
-                    # A concurrent state or revision change makes retained
-                    # conversational context non-authoritative in this session.
-                    s['_restored_conversation'] = True
-                    diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
             workflow_context.CURRENT.reset(token)
     return StreamingResponse(execution_stream(), media_type='text/event-stream', headers={'Cache-Control':'no-store', 'X-Accel-Buffering':'no'})

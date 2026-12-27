@@ -2,11 +2,59 @@
 import json
 import time
 from contextlib import closing
+from typing import Literal
 
-from backend import proposals
+from pydantic import BaseModel, ConfigDict, Field
+from backend import food_continuation, proposals, request_intelligence
 from backend.dev_api import connect
 
 TTL = 1800
+
+
+class BudgetQuestion(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    amount_paise: int = Field(ge=0, le=1_000_000_000)
+    continuation_required: bool
+    food_intent: food_continuation.FoodContinuation | None
+    deadline: float
+
+
+class RecommendationReferences(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    candidates: list[str] = Field(min_length=1, max_length=20)
+    restaurant_ids: dict[str, str]
+    requirements: food_continuation.FoodContinuation | None
+    request_state: request_intelligence.RequestState | None
+    request_id: str | None
+    draft_revision: int | None
+    intent_revision: int
+    cart_version: int
+    coverage: Literal['UNKNOWN', 'TRUNCATED']
+    deadline: float
+
+
+class PendingIntent(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    budget: BudgetQuestion | None = None
+    recommendations: RecommendationReferences | None = None
+
+
+def capture(session, fingerprint):
+    """Copy intent and server-observed references without review capabilities."""
+    pending = session.get('pending_budget')
+    context = session.get('recommendation_context')
+    monotonic, wall = time.monotonic(), time.time()
+    budget = recommendations = None
+    if (pending and not pending.get('invalidated') and pending['state_hash'] == fingerprint
+            and pending['expires_at'] > monotonic):
+        budget = BudgetQuestion(amount_paise=pending['amount_paise'],
+            continuation_required=pending['continuation_required'], food_intent=pending['food_intent'],
+            deadline=wall + pending['expires_at'] - monotonic)
+    if context and context['fingerprint'] == fingerprint and context['expires'] > monotonic and context['candidates']:
+        fields = {name: context[name] for name in RecommendationReferences.model_fields if name != 'deadline'}
+        recommendations = RecommendationReferences.model_validate({
+            **fields, 'deadline':wall + context['expires'] - monotonic})
+    return PendingIntent(budget=budget, recommendations=recommendations)
 
 
 def _setup(db):
@@ -35,19 +83,25 @@ def load(path, uid, *, now=None):
         _setup(db)
         row = db.execute('SELECT revision, fingerprint, history, expires_at FROM chat_continuation_v1 WHERE user_id=?', (uid,)).fetchone()
         if not row:
-            return {'revision': 0, 'history': [], 'restored': False}
+            return {'revision': 0, 'history': [], 'restored': False, 'intent':PendingIntent()}
         revision, fingerprint, raw, expiry = row
         # Keep the revision even for stale context so a new conversation can
         # replace it without allowing an older concurrent session to overwrite it.
         if stamp >= expiry or fingerprint != proposals.current(db, uid)[-1]:
-            return {'revision': revision, 'history': [], 'restored': False}
-        history = _history(json.loads(raw))
-        return {'revision': revision, 'history': history, 'restored': bool(history)}
+            return {'revision': revision, 'history': [], 'restored': False, 'intent':PendingIntent()}
+        payload = json.loads(raw)
+        history = _history(payload if isinstance(payload, list) else payload['history'])
+        intent = PendingIntent.model_validate({} if isinstance(payload, list) else payload['intent'])
+        return {'revision':revision, 'history':history, 'restored':bool(history),
+                'intent':intent, 'fingerprint':fingerprint}
 
 
-def save(path, uid, expected_revision, history, *, expected_fingerprint=None, now=None):
+def save(path, uid, expected_revision, history, *, intent=None, expected_fingerprint=None, now=None):
     stamp = time.time() if now is None else now
     history = _history(history)
+    payload = history
+    if intent is not None and (intent.budget or intent.recommendations):
+        payload = {'history': history, 'intent': intent.model_dump(mode='json')}
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError('Invalid revision')
     with closing(connect(path)) as db, db:
@@ -63,7 +117,7 @@ def save(path, uid, expected_revision, history, *, expected_fingerprint=None, no
         db.execute('''INSERT INTO chat_continuation_v1 VALUES(?,?,?,?,?)
             ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision,
             fingerprint=excluded.fingerprint, history=excluded.history, expires_at=excluded.expires_at''',
-            (uid, revision, fingerprint, json.dumps(history, ensure_ascii=False), stamp + TTL))
+            (uid, revision, fingerprint, json.dumps(payload, ensure_ascii=False), stamp + TTL))
     return revision
 
 
