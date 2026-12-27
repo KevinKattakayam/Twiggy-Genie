@@ -5,6 +5,7 @@ path, query, headers, identity, payload, or exception text is retained.
 Operators may collect a snapshot from the process; no public endpoint is added.
 """
 from collections import defaultdict
+from contextvars import ContextVar
 import logging
 import json
 import os
@@ -17,6 +18,7 @@ _LIMITS_MS = (10, 50, 100, 250, 500, 1000, 5000, 30000)
 _lock = threading.Lock()
 _counts = defaultdict(int)
 _durations = defaultdict(int)
+EVALUATION_MCP_COUNT = ContextVar('evaluation_mcp_count',default=None)
 
 
 def _category(path):
@@ -74,17 +76,26 @@ class HTTPMetrics:
         start = time.monotonic_ns()
         status = None
         completed = False
+        category=_category(scope.get('path',''))
+        # The local evaluator enables this for request/response actions.
+        # Streaming chat already reports a count in its terminal event.
+        count=[0] if category=='genie' and os.environ.get('TWIGGY_EVALUATION_MCP_COUNT')=='1' else None
+        marker=EVALUATION_MCP_COUNT.set(count)
         async def measured_send(message):
             nonlocal status
             if message['type'] == 'http.response.start':
                 status = message.get('status')
+                if count is not None:
+                    message={**message,'headers':[*message.get('headers',[]),
+                                                  (b'x-twiggy-evaluation-mcp-calls',str(count[0]).encode('ascii'))]}
             await send(message)
         try:
             from backend import runtime_observability
-            with runtime_observability.http_span(scope.get('method'),_category(scope.get('path',''))):
+            with runtime_observability.http_span(scope.get('method'),category):
                 await self.app(scope, receive, measured_send)
             completed = True
         finally:
+            EVALUATION_MCP_COUNT.reset(marker)
             try:
                 _record(scope.get('method'), _category(scope.get('path', '')), status,
                         max(0, (time.monotonic_ns() - start) // 1_000_000), completed)

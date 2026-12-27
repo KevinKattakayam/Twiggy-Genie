@@ -100,6 +100,28 @@ def extract(message: str) -> FoodContinuation | None:
     return FoodContinuation(food_query=food.strip(), restaurant_query=(restaurant or '').strip(), requested_diet=diet)
 
 
+_SERVING_SEARCH=re.compile(
+    r'(?i)\s*(?:(?:find|show|order|get)(?:\s+me)?\s+)?'
+    r'([a-z][a-z -]{1,79}?)\s+for\s+([a-z]+|[0-9]{1,2})(?:\s+(people|diners|portions?|servings?|plates?))?\s*[.!?]?\s*')
+
+
+def confirmed_search_quantity(message: str) -> int | None:
+    """An explicit serving unit is distinct from a count of diners."""
+    match=_SERVING_SEARCH.fullmatch(message)
+    if match and match[3] and match[3].casefold() not in {'people','diners'}:
+        return portion_count(match[2])
+    return None
+
+
+def ordinary_meal_discovery(message: str) -> bool:
+    """A single unspecified meal occasion is a discovery request, not a meal plan."""
+    return bool(re.fullmatch(
+        r'(?i)\s*(?:find|show|get|suggest|recommend)\s+(?:me\s+)?(?:a\s+|some\s+)?'
+        r'(?:(?:light|hearty|quick|simple)\s+)?'
+        r'(?:(?:vegetarian|veg|jain|eggetarian|nonvegetarian|non-veg)\s+)?'
+        r'(?:breakfast|lunch|dinner|dessert)(?:\s+please)?\s*[.!?]?\s*',message))
+
+
 def extract_constrained_discovery(message: str) -> FoodContinuation | None:
     """Recognize a small literal read-only search frame with an optional exclusion.
 
@@ -109,12 +131,9 @@ def extract_constrained_discovery(message: str) -> FoodContinuation | None:
     from backend.policy import normalize_allergen
     # A diner count is a proposed search quantity. The recommendation
     # confirmation still asks the customer to confirm the number of portions.
-    serving=re.fullmatch(
-        r'(?i)\s*(?:(?:find|show|order|get)(?:\s+me)?\s+)?'
-        r'([a-z][a-z -]{1,79}?)\s+for\s+([a-z]+|[0-9]{1,2})(?:\s+(?:people|diners))?\s*[.!?]?\s*',
-        message)
+    serving=_SERVING_SEARCH.fullmatch(message)
     if serving:
-        name, count=serving.groups()
+        name, count, _=serving.groups()
         quantity=portion_count(count)
         if quantity and not re.search(
                 r'(?i)\b(?:no|not|without|only|or|and|allerg\w*|free|veg(?:etarian)?|jain|spic\w*|'
@@ -148,17 +167,23 @@ def extract_constrained_discovery(message: str) -> FoodContinuation | None:
 
 
 def portion_count(value: str) -> int | None:
-    try:
-        count=int(value)
-    except ValueError:
-        numbers=('one','two','three','four','five','six','seven','eight','nine','ten')
-        count=numbers.index(value.casefold())+1 if value.casefold() in numbers else 0
+    value = value.casefold()
+    if re.fullmatch(r'\d{1,2}', value):
+        count = int(value)
+    else:
+        count = next((index for index, names in enumerate((
+            ('one','ek','एक'), ('two','do','दो'), ('three','teen','तीन'),
+            ('four','char','chaar','चार'), ('five','paanch','panch','पाँच','पांच'),
+            ('six','chhe','छह'), ('seven','saat','सात'), ('eight','aath','आठ'),
+            ('nine','nau','नौ'), ('ten','das','दस'),
+        ), 1) if value in names), 0)
     return count if 1<=count<=20 else None
 
 
 def portion_answer(message: str) -> int | None:
-    match=re.fullmatch(r'(?i)\s*(?:(?:i\s+mean|confirm|use)\s+)?([a-z]+|[0-9]{1,2})\s+'
-                       r'(?:portions?|servings?|plates?)(?:\s+please)?\s*[.!]?\s*',message)
+    match=re.fullmatch(r'(?i)\s*(?:(?:i\s+mean|confirm|use|mujhe|मुझे)\s+)?([^\s]+)\s+'
+                       r'(?:portions?|servings?|plates?|hisse|हिस्से|प्लेट)'
+                       r'(?:\s+(?:please|chahiye|चाहिए))?\s*[.!।]?\s*',message)
     return portion_count(match[1]) if match else None
 
 

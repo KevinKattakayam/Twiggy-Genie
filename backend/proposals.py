@@ -249,7 +249,7 @@ def proposal_constraints(conf,proposal,*,user):
     return narrow_order_constraints(conf,proposal.get('order_restrictions'),user=user)
 
 
-def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, recommendation=None, targeted_filters=None, cart_edit=None, compound_operations=None, compound_requirements=None, applied_revision=False, remove_order_allergens=()):
+def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, preserve_meal_slots=frozenset(), recommendation=None, targeted_filters=None, cart_edit=None, compound_operations=None, compound_requirements=None, applied_revision=False, remove_order_allergens=()):
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         try:
@@ -264,6 +264,7 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             raise commerce.Rejected('Cart changed; find repair choices again.')
         if expected_state_hash is not None and expected_state_hash != fingerprint:
             raise commerce.Rejected('Cart, profile or catalog changed; request the budget again.')
+        discovery = None
         if kind == 'alternatives':
             search = intent or {}
             result = planning.single_limit_alternatives(user, conf, catalog, items,
@@ -392,26 +393,32 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                 raise commerce.Rejected('Meal intent changed; review it again.')
             state = json.loads(row[1]); meal_slots = state.get('slots', [])
             original_assignment = None
+            accepted_quantities = {}
+            removed_slots = []
+            prior_checks = {}
             repair_search = None
             if kind == 'meal_repair':
                 reconciliation=meal_intent.allocation_state(db,uid)
-                if reconciliation['status'] not in {'CONSISTENT','REQUIRES_REVALIDATION','SUPERSEDED','REQUIRES_RECONCILIATION'} or 'verification' not in reconciliation:
+                if reconciliation['status'] not in {'CONSISTENT','REQUIRES_REVALIDATION','SUPERSEDED','REQUIRES_RECONCILIATION'} or not (
+                        'verification' in reconciliation or 'slot_changes' in reconciliation):
                     raise commerce.Rejected('Reconcile the current cart and accepted meals before repair.')
                 original_assignment=reconciliation['assignment']
-                if not isinstance(meal_candidates,dict) or set(meal_candidates)!={s['id'] for s in meal_slots}:
-                    raise commerce.Rejected('Supply candidates for every meal slot.')
-                candidate_lists=[]
-                for slot in meal_slots:
-                    choices=meal_candidates[slot['id']]
-                    if not isinstance(choices,list) or not 1<=len(choices)<=20 or any(not isinstance(x,str) or not x or len(x)>120 for x in choices):
-                        raise commerce.Rejected('Invalid meal candidates.')
-                    if slot['locked']:
-                        if slot['dish_id'] != original_assignment[slot['id']]: raise commerce.Rejected('Locked meal differs from the accepted allocation.')
-                        choices=[slot['dish_id']]
-                    candidate_lists.append(choices)
-                original_choice=[original_assignment[s['id']] for s in meal_slots]
+                accepted_quantities=reconciliation['accepted_quantities']
+                prior_checks={entry['slot_id']:entry['verification'] for entry in reconciliation.get('slot_verification',[])}
+                if not meal_slots:
+                    raise commerce.Rejected('Add a meal or exit meal planning to review the cart.')
+                removed_slots=reconciliation.get('slot_changes',{}).get('removed',[])
+                slot_ids={s['id'] for s in meal_slots}
+                if not preserve_meal_slots.issubset(slot_ids.intersection(original_assignment)):
+                    raise commerce.Rejected('The selected meals changed. Request repair again.')
+                original_choice=[original_assignment.get(s['id']) for s in meal_slots]
+                if any(s['locked'] and s['id'] in original_assignment and
+                       s['dish_id'] != original_assignment[s['id']] for s in meal_slots):
+                    raise commerce.Rejected('Locked meal differs from the accepted allocation.')
+                repair_slots=[{**s,'locked':True,'dish_id':original_assignment[s['id']]}
+                              if s['id'] in preserve_meal_slots else s for s in meal_slots]
                 indexed={d['id']:(r,d) for r in catalog for d in r['dishes']}
-                unavailable_locked=[s['id'] for s in meal_slots if s['locked'] and
+                unavailable_locked=[s['id'] for s in repair_slots if s['locked'] and
                     (s['dish_id'] not in indexed or indexed[s['dish_id']][0].get('open') is not True
                      or indexed[s['dish_id']][1].get('available') is not True)]
                 if unavailable_locked:
@@ -419,7 +426,7 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                             'search_complete':False,'checked':0,'proposals':[], 'locked_slot_ids':unavailable_locked}
                 local_conf={**conf,'budget_paise':1_000_000_000}
                 locked_checks=[(s['id'],allocation_verifier.verify(user,local_conf,catalog,[s],[s['dish_id']]))
-                               for s in meal_slots if s['locked']]
+                               for s in repair_slots if s['locked']]
                 locked_conflicts=[sid for sid,verdict in locked_checks if verdict['status']=='INVALID']
                 locked_unknown=[sid for sid,verdict in locked_checks if verdict['status']=='UNKNOWN']
                 if locked_conflicts:
@@ -429,27 +436,57 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                     return {'status':'UNKNOWN','reason':'locked_selection_missing_information',
                             'search_complete':False,'checked':0,'proposals':[],'locked_slot_ids':locked_unknown,
                             'missing_evidence':True}
+                if meal_candidates is None:
+                    from backend import proactive_repair
+                    candidate_lists, discovery = proactive_repair.discover_meal_candidates(
+                        user,conf,catalog,repair_slots,original_choice,max_checks=targeted_candidate_limit())
+                    discovery['slot_candidates']=dict(zip((s['id'] for s in meal_slots),candidate_lists))
+                else:
+                    if not isinstance(meal_candidates,dict) or set(meal_candidates)!=slot_ids:
+                        raise commerce.Rejected('Supply candidates for every meal slot.')
+                    candidate_lists=[]
+                    for slot,original in zip(repair_slots,original_choice):
+                        choices=meal_candidates[slot['id']]
+                        if not isinstance(choices,list) or not 1<=len(choices)<=20 or any(not isinstance(x,str) or not x or len(x)>120 for x in choices):
+                            raise commerce.Rejected('Invalid meal candidates.')
+                        candidate_lists.append([slot['dish_id']] if slot['locked'] else
+                                               list(dict.fromkeys(([original] if original else [])+choices)))
+                if not all(candidate_lists):
+                    incomplete=discovery and (discovery['truncated'] or discovery['missing_evidence'])
+                    return {'status':'UNKNOWN' if incomplete else 'INFEASIBLE',
+                            'search_complete':not incomplete,'checked':0,'proposals':[],'discovery':discovery}
                 repair_search=planning.plan_basket(user,conf,catalog,candidate_lists,original=items,
                     quantities=[s['quantity'] for s in meal_slots],original_assignment=original_choice,
-                    original_quantities=[reconciliation['accepted_quantities'][s['id']] for s in meal_slots],
+                    original_quantities=[accepted_quantities.get(s['id'],s['quantity']) for s in meal_slots],
                     return_alternatives=True,return_pareto=True,
-                    slot_validator=lambda choice: allocation_verifier.verify(user,conf,catalog,meal_slots,choice),hybrid=True)
+                    slot_validator=lambda choice: allocation_verifier.verify(user,conf,catalog,repair_slots,choice),hybrid=True)
                 if repair_search['status']!='FEASIBLE':
                     diagnosis=None
-                    if repair_search['status']=='INFEASIBLE' and repair_search['search_complete']:
+                    discovery_incomplete=discovery and (discovery['truncated'] or discovery['missing_evidence'])
+                    if repair_search['status']=='INFEASIBLE' and repair_search['search_complete'] and not discovery_incomplete:
                         from backend.conflict_diagnosis import diagnose_slot_budgets
-                        diagnosis=diagnose_slot_budgets(user,conf,catalog,meal_slots,candidate_lists)
-                    return {'status':repair_search['status'],
+                        diagnosis=diagnose_slot_budgets(user,conf,catalog,repair_slots,candidate_lists)
+                    return {'status':'UNKNOWN' if discovery_incomplete else repair_search['status'],
                             'search_complete':repair_search['search_complete'],'checked':repair_search['checked'],
                             'proposals':[], 'conflicts':repair_search.get('conflicts',{}),
-                            'pareto':repair_search.get('pareto'),'diagnosis':diagnosis}
+                            'pareto':repair_search.get('pareto'),'diagnosis':diagnosis, 'discovery':discovery,
+                            'missing_evidence':repair_search['missing_evidence'] or bool(discovery and discovery['missing_evidence'])}
                 meal_assignment=dict(zip((s['id'] for s in meal_slots),repair_search['slot_assignments']))
             if (not isinstance(meal_assignment, dict) or len(meal_slots) == 0
                     or set(meal_assignment) != {s['id'] for s in meal_slots}
                     or any(not isinstance(v,str) or not v or len(v)>120 for v in meal_assignment.values())):
                 raise commerce.Rejected('Provide one dish for every meal slot.')
-            try: before = commerce.snapshot(user, conf, items, catalog, require_items=False)
-            except commerce.Rejected as error: before = commerce.cart_for_review(user, conf, items, catalog, error)
+            # An ambiguous listing cannot supply a previous price or ingredient
+            # comparison, even when one of its records looks usable.
+            unique=planning._catalog_index(catalog)
+            ambiguous_items=set(items)-unique.keys()
+            if ambiguous_items:
+                review_catalog=[{**venue,'dishes':[dish for dish in venue['dishes'] if dish['id'] in unique]}
+                                for venue in catalog]
+                before=commerce.cart_for_review(user,conf,items,review_catalog,'Previous catalog listing is missing or ambiguous.')
+            else:
+                try: before = commerce.snapshot(user, conf, items, catalog, require_items=False)
+                except commerce.Rejected as error: before = commerce.cart_for_review(user, conf, items, catalog, error)
             result = repair_search or {'status':'FEASIBLE','search_complete':False,'checked':1}
             options=(repair_search.get('alternatives') if repair_search else None) or [
                 {'slot_assignments':[meal_assignment[s['id']] for s in meal_slots],'objectives':[]}]
@@ -484,13 +521,17 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                     'preserved_quantities':option.get('preserved_quantities'),
                     'preserved_assignments':option.get('preserved_assignments'),
                     'preserved_assigned_quantities':option.get('preserved_assigned_quantities'),
-                    'changed_assignments':option.get('changed_assignments'),
+                    'changed_assignments':option['changed_assignments']+len(removed_slots) if 'changed_assignments' in option else None,
                     'eta_change_minutes':new_eta-old_eta if type(old_eta) is int and type(new_eta) is int else None,
                     'slot_impact':[{'slot_id':s['id'],'before':original_assignment.get(s['id']) if original_assignment else None,
                                     'after':option_assignment[s['id']], 'quantity':s['quantity'],
-                                    'before_quantity':reconciliation.get('accepted_quantities',{}).get(s['id']) if repair_search else None,
-                                    'quantity_delta':s['quantity']-reconciliation.get('accepted_quantities',{}).get(s['id'],s['quantity']) if repair_search else None,
-                                    'locked':s['locked'],'requirements':s.get('requirements')} for s in meal_slots],
+                                    'before_quantity':accepted_quantities.get(s['id'],0) if repair_search else None,
+                                    'quantity_delta':s['quantity']-accepted_quantities.get(s['id'],0) if repair_search else None,
+                                    'before_check':prior_checks.get(s['id']),
+                                    'locked':s['locked'],'requirements':s.get('requirements')} for s in meal_slots]
+                                   +[{'slot_id':sid,'before':original_assignment[sid],'after':None,
+                                      'quantity':0,'before_quantity':accepted_quantities[sid],
+                                      'quantity_delta':-accepted_quantities[sid],'locked':False} for sid in removed_slots],
                     'impact':repair_impact(before,checked,{**result,'minimum_change_proven':
                         result['minimum_change_proven'] and assignment==result['slot_assignments']}) if repair_search else None,
                     'trigger_reason':before.get('review_reason'),'checked':result['checked'],'approval_required':True})
@@ -775,7 +816,8 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                 'checked': result.get('checked'), 'proposals': output,
                 'conflicts':result.get('conflicts', {}),
                 'missing_evidence':result.get('missing_evidence', False),
-                'candidate_combinations':result.get('candidate_combinations')}
+                'candidate_combinations':result.get('candidate_combinations'),
+                **({'discovery':discovery} if discovery is not None else {})}
 
 
 def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_digest=None):
@@ -855,7 +897,8 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
                 raise commerce.Rejected('Meal intent changed; request a new review.')
             if proposal['kind']=='meal_repair':
                 accepted=meal_intent.allocation_state(db,uid)
-                if accepted.get('assignment') != proposal['original_assignment'] or accepted['status'] not in {'CONSISTENT','REQUIRES_REVALIDATION','SUPERSEDED','REQUIRES_RECONCILIATION'} or 'verification' not in accepted:
+                if accepted.get('assignment') != proposal['original_assignment'] or accepted['status'] not in {'CONSISTENT','REQUIRES_REVALIDATION','SUPERSEDED','REQUIRES_RECONCILIATION'} or not (
+                        'verification' in accepted or 'slot_changes' in accepted):
                     raise commerce.Rejected('Accepted allocation changed; request a new review.')
             meal_slots = json.loads(meal_row[1])['slots']
             assignment = [proposal['meal_assignment'][slot['id']] for slot in meal_slots]
@@ -939,7 +982,9 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
             db.execute('INSERT INTO meal_allocations(user_id,intent_revision,cart_version,assignment,accepted_quantities) VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET intent_revision=excluded.intent_revision,cart_version=excluded.cart_version,assignment=excluded.assignment,accepted_quantities=excluded.accepted_quantities',
                        (uid, proposal['meal_revision'], conf['version'], commerce.canonical(proposal['meal_assignment']),commerce.canonical(quantities)))
             db.execute('CREATE TABLE IF NOT EXISTS meal_allocation_fingerprints (user_id INTEGER PRIMARY KEY REFERENCES users(id), state_hash TEXT NOT NULL)')
-            db.execute('INSERT INTO meal_allocation_fingerprints VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET state_hash=excluded.state_hash', (uid,current(db,uid)[-1]))
+            db.execute('INSERT INTO meal_allocation_fingerprints(user_id,state_hash) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET state_hash=excluded.state_hash', (uid,current(db,uid)[-1]))
+            meal_intent.bind_allocation_dependencies(db,uid,proposal['meal_revision'],proposal['meal_state']['slots'],
+                                                     proposal['meal_assignment'],user,conf,catalog)
         # The proposal digest is its stable operation identity. This record
         # and the authoritative mutation commit together; it stores no raw
         # proposal token, prompt, model text or customer requirement payload.
@@ -950,6 +995,9 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
                     workflow_authority[0] if workflow_authority is not None else None,
                     workflow_authority[2] if workflow_authority is not None else None,
                     time.time() if now is None else now))
+        if proposal['kind'] in {'meal_allocation','meal_repair'}:
+            from backend import decision_receipt
+            decision_receipt.record_allocation_outcome(db, uid, digest, proposal, user, conf, catalog, checked)
         contract_recovery.applied(db, uid, digest)
         proposal_reconstruction_evidence.capture_committed(db,uid,digest,proposal_capture)
         if proposal['kind'] in {'budgets','request_requirements','spice'}:

@@ -25,7 +25,7 @@ from backend.policy import catalog_facts, evaluate, normalize_allergen
 from backend.demo_intent import explicit_allergen_request, literal_cuisine_query, literal_food_query, literal_restaurant_query
 from backend import accounts, budget_intent, combined_request, commerce, contract_recovery, diagnostics, food_continuation, groq, meal_intent, order_change_intent, planning, proposals, recovery, workflow_routing, recommendation_assurance, recommendation_recomputation, request_store, request_intelligence, intent_graph
 from backend.dev_api import connect
-from backend import chat_sse, multilingual_draft
+from backend import chat_sse, discovery_clarification, multilingual_draft
 
 router = APIRouter(prefix='/api/genie')
 # Deliberately process-local: restart loses all sessions and pending approvals.
@@ -1079,7 +1079,7 @@ MEAL_BATCH_OPERATION = {**MEAL_REVIEW_TOOL['function']['parameters'],
         'slot_id':{'type':'string','description':'Required for editing an existing slot. For a new slot, omit to let the server assign a stable ID; include one only if a later operation in this batch must refer to it.'},
         'quantity':{'type':'integer','minimum':1,'maximum':20,'description':'Required for add_slot or set_quantity; the requested number of portions.'},
         'requirements':{**MEAL_REVIEW_TOOL['function']['parameters']['properties']['requirements'],
-                        'description':'Explicit slot-specific restrictions. May accompany add_slot or be supplied using set_requirements; never infer unknown facts.'}},
+                        'description':'Explicit slot-specific changes. Omitted fields stay as they are. Use null or an empty allergen list only for explicitly requested removals. May accompany add_slot.'}},
     'required':['operation']}
 
 MEAL_BATCH_TOOL = {'type':'function','function':{'name':'review_meal_batch',
@@ -1188,11 +1188,11 @@ def normalize_meal_operations(raw_ops,slots,revision,message):
             created.add(edit.slot_id)
         elif edit.slot_id not in created and (edit.slot_id not in known or not meal_reference_matches(message,edit,slots)):
             raise MealInputError('invalid_slot_reference','slot_id')
-        operations.append(edit.model_dump())
+        operations.append(edit.model_dump(exclude_unset=True))
         if inline_requirements is not None:
             requirements=meal_intent.Edit.model_validate({'expected_revision':revision,'operation':'set_requirements',
                 'slot_id':edit.slot_id,'requirements':inline_requirements})
-            operations.append(requirements.model_dump())
+            operations.append(requirements.model_dump(exclude_unset=True))
         if len(operations)>12: raise MealInputError('invalid_operation_count','operations')
     return operations
 
@@ -1278,8 +1278,8 @@ class ProposalRequest(BaseModel):
             if self.meal_revision is None or self.meal_assignment is None or self.expected_cart_version is None:
                 raise ValueError('Meal revision, allocation and cart version are required.')
         elif self.kind == 'meal_repair':
-            if self.meal_revision is None or self.meal_candidates is None or self.expected_cart_version is None or self.meal_assignment is not None:
-                raise ValueError('Meal revision, candidates and cart version are required.')
+            if self.meal_revision is None or self.expected_cart_version is None or self.meal_assignment is not None:
+                raise ValueError('Meal revision and cart version are required.')
         elif self.meal_revision is not None or self.meal_assignment is not None or self.meal_candidates is not None:
             raise ValueError('Meal fields require a meal allocation review.')
         if self.kind != 'meal_repair' and self.meal_candidates is not None:
@@ -1410,6 +1410,10 @@ async def call(session, name, args):
     metrics = CHAT_METRICS.get()
     if metrics is not None:
         metrics['mcp_calls'] += 1
+    from backend.http_observability import EVALUATION_MCP_COUNT
+    evaluation=EVALUATION_MCP_COUNT.get()
+    if evaluation is not None:
+        evaluation[0]+=1
     # For mutations retain the existing timeout and unknown-outcome semantics;
     # shortening a dispatched write to the interactive deadline cannot undo it.
     timeout=min(20,remaining) if remaining is not None and name in workflow_context.READ_ONLY else 20
@@ -1493,6 +1497,8 @@ def set_session(response, request, uid, token, profile, *, expiry=None):
                 session['_restored_conversation'] = restored['restored']
                 saved = restored['intent']
                 wall, monotonic = time.time(), time.monotonic()
+                if saved.discovery and saved.discovery.deadline > wall:
+                    session['pending_discovery'] = saved.discovery
                 if saved.compound_review and saved.compound_review.deadline > wall:
                     session['compound_review_draft'] = saved.compound_review
                 if saved.replacement and saved.replacement.deadline > wall:
@@ -2533,10 +2539,11 @@ async def review_meal_batch(body: meal_intent.BatchEdit, request: Request,
             after=meal_intent.batch(DB,s['uid'],body,apply=False)
         except (commerce.Rejected,ValidationError) as error:
             raise HTTPException(409,str(error)) from None
-        review_id=secrets.token_urlsafe(18); reviewed=body.model_dump()
+        review_id=secrets.token_urlsafe(18); reviewed=body.model_dump(exclude_unset=True)
         if after.get('impact_hash'): reviewed['expected_impact_hash']=after['impact_hash']
         s['meal_operation_review']={'review_id':review_id,'batch':reviewed,'expires_at':time.monotonic()+300}
         ids={x['dish_id'] for x in after.get('impact',{}).get('assignments',[])}
+        ids.update(x['dish_id'] for x in after.get('draft_selection_impact',[]))
         ids.update(slot['dish_id'] for state in (before,after) for slot in state['slots'] if slot.get('dish_id'))
         with closing(connect(DB)) as db:
             names={dish['id']:dish['name'] for restaurant in commerce.catalog(db)
@@ -2552,9 +2559,10 @@ async def apply_meal_operation(body: MealOperationReview, request: Request,
     s=session_for(twiggy_session)
     async with s['lock']:
         ensure_active(s); require_resolved(s)
-        pending=s.pop('meal_operation_review',None)
+        pending=s.get('meal_operation_review')
         if not pending or pending['review_id'] != body.review_id or time.monotonic() >= pending['expires_at']:
             return {'status':'REJECTED','message':'This meal change is no longer current. Ask again.'}
+        s.pop('meal_operation_review',None)
         try:
             result=(meal_intent.batch(DB,s['uid'],pending['batch'],apply=True,counterfactual=pending.get('counterfactual'))
                     if 'batch' in pending else meal_intent.edit(DB,s['uid'],pending['edit']))
@@ -3250,7 +3258,7 @@ async def approve_proposal(body: ProposalApproval, request: Request,
                                 'scope':stored['scope'], 'revision':stored['revision'],
                                 'request_requirements_review':stored.get('request_requirements_review', False)}
                             output['continuation'] = {'status':'SPICE_UNKNOWN', 'review_id':review_id,
-                                'message':'Budget updated. Spice data is unavailable. Choose whether to search without the spice requirement.'}
+                                'message':'Budget updated. Choose a listed spice level or explicitly search without the spice requirement.'}
                             return output
                         if cart.get('checkout_ready') is False:
                             output['continuation']={'status':'NEEDS_REPAIR',
@@ -3494,7 +3502,8 @@ async def order_events(order_id: str, request: Request, twiggy_session: str | No
                 return
             if state != last_state:
                 yield event('status', {'order_id': data['order_id'], 'state': state,
-                                       'timeline': data['timeline'], 'simulated': True})
+                                       'timeline': data['timeline'], 'simulated': True,
+                                       'decision_evidence': data.get('decision_evidence')})
                 last_state = state
             if state in {'CANCELLED', 'DELIVERED'}:
                 return
@@ -4625,7 +4634,10 @@ DISCOVERY_TOOL = {'type':'function', 'function':{
 SYSTEM += (' Use find_matching_listings for read-only discovery with multiple criteria, including Hindi '
            'and Hinglish. Use the same criteria for every language. Preserve negation and do not guess '
            'a quantity, numerical spice level, budget scope or delivery constraint. For a cart change '
-           'that refers to a displayed recommendation or includes a condition, use review_compound_cart.')
+           'that refers to a displayed recommendation or includes a condition, use review_compound_cart. '
+           'Offer another choice when a saved dietary or allergen restriction conflicts. Do not suggest '
+           'removing that restriction to qualify a dish. Do not ask for optional preferences before checking '
+           'an otherwise clear request. A saved whole-order limit already has a known scope.')
 
 
 async def typed_discovery(s, mcp, message, arguments):
@@ -4647,36 +4659,55 @@ async def typed_discovery(s, mcp, message, arguments):
             if checked.get('status')!='OK':
                 raise ValueError('The earlier search is stale')
             intent=food_continuation.refine(food_continuation.FoodContinuation.model_validate(prior),intent)
-        if parsed.unresolved or intent.spice_required or intent.budget_scope == 'unknown':
-            questions = {
-                'budget_scope':'Is that budget for the whole order or for each dish?',
-                'qualitative_spice':'What listed spice level or range from 1 to 5 should I use?',
-                'reference':'Which earlier dish or restaurant do you mean?',
-                'quantity':'How many portions should I search for?',
-                'allergens':'Which ingredients or allergens should I exclude?',
-                'diet':'What dietary restriction should I use?',
-                'delivery_time':'What is the maximum delivery time in minutes?',
-            }
-            reason = ('budget_scope' if intent.budget_scope == 'unknown' else
-                      'qualitative_spice' if intent.spice_required else parsed.unresolved[0])
-            text = questions.get(reason, 'Which requirements should I keep for this search?')
+    except (commerce.Rejected, ValueError, TypeError, KeyError):
+        yield ('tool_completed', {'label':'Interpreting discovery', 'tool':name, 'source':'model', 'status':'REJECTED'})
+        remember_chat_turn(s,message,text)
+        yield ('text', {'text':text})
+        return
+    async with aclosing(run_typed_discovery(s, mcp, message, intent, parsed.unresolved,
+                                          discovery_clarification.language_for(message))) as turn:
+        async for update in turn:
+            yield update
+
+
+async def run_typed_discovery(s, mcp, message, intent, unresolved, language, *, pending=None):
+    label = LABELS['search_restaurants']
+    text = 'I could not verify that search. Which dish, restaurant or requirements should I use?'
+    try:
+        fingerprint = proposals.clarification_fingerprint(DB, s['uid'])
+        if pending and (pending.fingerprint != fingerprint or pending.deadline <= time.time()):
+            s.pop('pending_discovery', None)
+            raise ValueError('Search details changed')
+        cart = await view(mcp)
+        with closing(connect(DB)) as db:
+            profile = commerce.profile(db, s['uid'])
+            if not food_continuation.unambiguous(intent, profile, commerce.catalog(db)):
+                unresolved = [*unresolved, 'reference']
+        if proposals.clarification_fingerprint(DB, s['uid']) != fingerprint:
+            raise ValueError('Search details changed')
+        intent, unresolved = discovery_clarification.assess(intent, unresolved, cart)
+        quantity_confirmed = bool(pending and (pending.quantity_confirmed or pending.unresolved[0] == 'quantity'))
+        if unresolved:
+            saved = discovery_clarification.PendingDiscovery(
+                criteria=intent, unresolved=unresolved, fingerprint=fingerprint,
+                deadline=pending.deadline if pending else time.time() + 300, language=language,
+                quantity_confirmed=quantity_confirmed,
+            )
+            s.pop('recommendation_context', None)
+            s['pending_discovery'] = saved
+            text = discovery_clarification.question(saved)
         else:
-            fingerprint = proposals.clarification_fingerprint(DB, s['uid'])
-            with closing(connect(DB)) as db:
-                profile=commerce.profile(db,s['uid'])
-                if not food_continuation.unambiguous(intent,profile,commerce.catalog(db)):
-                    raise ValueError('Search target is ambiguous')
             if intent.max_eta_minutes is not None and any(profile.get(key) is None for key in ('latitude','longitude')):
+                s.pop('pending_discovery', None)
                 text='What delivery location should I use? A saved delivery point is needed to check the requested time limit.'
                 remember_chat_turn(s,message,text)
                 yield ('text',{'text':text})
                 return
-            cart = await view(mcp)
             yield ('tool_started', {'label':label, 'tool':'search_restaurants', 'source':'application'})
             try:
                 found = await search_continuation(mcp, intent, cart, s['uid'], fingerprint)
                 ref = recommendation_assurance.issue(DB, s, found['data'], requirements=intent,
-                    expected_fingerprint=fingerprint)
+                    expected_fingerprint=fingerprint, quantity_confirmed=quantity_confirmed)
                 s['recommendation_context']['provider_interpreted'] = True
                 if ref['candidate_ids']:
                     evidence = recommendation_assurance.verify(DB, s, {
@@ -4694,13 +4725,14 @@ async def typed_discovery(s, mcp, message, arguments):
                 yield ('tool_completed', {'label':label, 'tool':'search_restaurants',
                     'source':'application', 'status':'REJECTED'})
             else:
+                s.pop('pending_discovery', None)
                 yield ('tool_completed', {'label':label, 'tool':'search_restaurants',
                     'source':'application', 'status':'OK'})
                 yield ('recommendations', cards)
                 text = ('Here are listings checked against the interpreted search criteria.' if cards['restaurants']
                         else 'I could not verify any matching listings in the available results.')
     except (commerce.Rejected, ValueError, TypeError, KeyError):
-        yield ('tool_completed', {'label':'Interpreting discovery', 'tool':name, 'source':'model', 'status':'REJECTED'})
+        yield ('tool_completed', {'label':label, 'tool':'search_restaurants', 'source':'application', 'status':'REJECTED'})
     remember_chat_turn(s,message,text)
     yield ('text', {'text':text})
 
@@ -4932,26 +4964,38 @@ async def eligible_workflow(message,s,mcp):
             if state.get('status')!='NONE': return None
             cart=await view(mcp)
             return (request,frozenset(),intent['revision'],cart['cart_version']) if cart.get('items')==[] and type(cart.get('cart_version')) is int else None
-        if state.get('status')!='REQUIRES_REVALIDATION': return None
+        if state.get('status') not in {'REQUIRES_REVALIDATION','SUPERSEDED','REQUIRES_RECONCILIATION'} or not (
+                'verification' in state or 'slot_changes' in state):
+            return None
         assignment=state.get('assignment')
-        if not isinstance(assignment,dict) or set(assignment)!={slot['id'] for slot in intent['slots']}: return None
+        if not isinstance(assignment,dict): return None
+        active={slot['id'] for slot in intent['slots']}
+        prior={slot_id:dish for slot_id,dish in assignment.items() if slot_id in active}
         with closing(connect(DB)) as db:
-            indexed={dish['id']:(restaurant,dish) for restaurant in commerce.catalog(db) for dish in restaurant['dishes']}
-        # Missing/unknown catalog facts do not establish unavailability.
-        if any(dish not in indexed for dish in assignment.values()): return None
-        affected={dish for dish in assignment.values() if indexed[dish][0].get('open') is False or indexed[dish][1].get('available') is False}
-        if not affected:
-            # A revision change can invalidate an otherwise still feasible
-            # allocation. Offer an explicit review of the same assignment;
-            # never infer an unavailable item or silently change selections.
-            if request.asserted_unavailable_items is not None or state.get('verification',{}).get('status') != 'VERIFIED':
+            catalog=commerce.catalog(db)
+        counts=Counter(dish['id'] for venue in catalog for dish in venue['dishes'])
+        indexed={dish['id']:(venue,dish) for venue in catalog for dish in venue['dishes'] if counts[dish['id']]==1}
+        unavailable={dish for dish in prior.values() if dish in indexed and
+                     (indexed[dish][0].get('open') is False or indexed[dish][1].get('available') is False)}
+        if request.asserted_unavailable_items is not None:
+            # An explicit count needs evidence for all of the existing lines.
+            if len(unavailable)!=request.asserted_unavailable_items or any(
+                dish not in indexed or
+                (dish not in unavailable and (indexed[dish][0].get('open') is not True or indexed[dish][1].get('available') is not True))
+                for dish in prior.values()
+            ):
                 return None
+        conflicts={item['slot_id'] for item in state.get('slot_verification',[])
+                   if item['verification']['status']!='VERIFIED'}
+        if (not unavailable and not conflicts and not state.get('slot_changes') and not state.get('quantity_changes')
+                and state.get('verification',{}).get('status')=='VERIFIED'):
+            # A stale but feasible allocation can be reviewed without replacing any dish.
             from dataclasses import replace
             request=replace(request,preserve_unaffected=True)
-        if request.asserted_unavailable_items is not None and len(affected)!=request.asserted_unavailable_items: return None
         cart=await view(mcp)
         if type(cart.get('cart_version')) is not int: return None
-        unchanged=frozenset(slot for slot,dish in assignment.items() if dish not in affected)
+        unchanged=frozenset(slot for slot,dish in prior.items()
+                            if slot not in conflicts and dish in indexed and dish not in unavailable)
         return request,unchanged,intent['revision'],cart['cart_version']
     except (ValueError,TypeError,KeyError,commerce.Rejected):
         return None
@@ -5004,6 +5048,9 @@ async def resilient_groq_complete(http, key, model, messages, tools):
     except provider_resilience.CircuitOpen:
         raise groq.GroqError('The provider is temporarily unavailable. Review the cart before trying again.',classification='circuit_open') from None
     try:
+        metrics=CHAT_METRICS.get()
+        if metrics is not None:
+            metrics['groq_attempts']=metrics.get('groq_attempts',0)+1
         result=await groq.complete(http,key,model,messages,tools)
     except groq.GroqError as error:
         circuit.failure(lease,error.classification,error.retry_after_seconds)
@@ -5023,6 +5070,9 @@ async def resilient_groq_stream(http, key, model, messages, tools, on_text, expo
     except provider_resilience.CircuitOpen:
         raise groq.GroqError('The provider is temporarily unavailable. Review the cart before trying again.',classification='circuit_open') from None
     try:
+        metrics=CHAT_METRICS.get()
+        if metrics is not None:
+            metrics['groq_attempts']=metrics.get('groq_attempts',0)+1
         result=await groq.complete_stream(http,key,model,messages,tools,on_text)
     except groq.GroqError as error:
         circuit.failure(lease,error.classification,error.retry_after_seconds)
@@ -5041,6 +5091,13 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
     if workflow_action is None and (not key or not model):
         yield ('error', {'message': 'Configure GROQ_API_KEY and GROQ_MODEL to use Groq.'})
         return
+    if workflow_action is None and food_continuation.ordinary_meal_discovery(message):
+        typed_discovery_only=True
+    from backend.demo_intent import unspecified_meal
+    from backend.search import literal_contains, normalized
+    if workflow_action is None and not typed_discovery_only and unspecified_meal(message) and not s.get('history'):
+        async for item in demo_turn(message, mcp): yield item
+        return
     if workflow_action is None and explicit_cuisine_allergy(message):
         # The existing deterministic path verifies the active allergy and uses
         # the same filtered MCP search; it does not infer cuisine ingredients.
@@ -5050,19 +5107,28 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
         async for item in demo_turn(message, mcp): yield item
         return
     profile = settings = None
+    absent_literal = False
     if type(s.get('uid')) is int:
         try:
             if not Path(DB).is_file(): raise ValueError('Database unavailable')
             with closing(connect(DB)) as db:
                 profile = commerce.profile(db, s['uid']); settings = commerce.settings(db, s['uid'])
                 issue = None
-                if (workflow_action is None and literal_food_query(message)
-                        and (profile['allergens'] or settings['request_allergens'])):
+                literal=literal_food_query(message) if workflow_action is None and not typed_discovery_only else None
+                if literal and (profile['allergens'] or settings['request_allergens']):
                     catalog=commerce.catalog(db)
                     issue=explicit_allergen_issue(message,profile,settings,catalog)
                     catalog_source=commerce.catalog_label(catalog)
+                    absent_literal=not any(
+                        literal_contains(dish['name'],literal)
+                        for restaurant in catalog if normalized(restaurant['city'])==normalized(profile['city'])
+                        for dish in restaurant['dishes']
+                    )
         except Exception:
-            profile = settings = None; issue = None
+            profile = settings = None; issue = None; absent_literal=False
+        if absent_literal and issue is None:
+            async for item in demo_turn(message,mcp): yield item
+            return
         if issue:
             kind, query, allergens = issue
             diagnostics.emit({'event':'allergen_request_guard','reason':{'conflict':'ALLERGEN_MATCH','unknown':'ALLERGEN_DATA_UNKNOWN','ambiguous':'AMBIGUOUS_LISTING'}[kind]})
@@ -5213,8 +5279,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                     # Streaming is opt-in until account-specific Groq streaming
                     # support has been verified. Structured calls remain whole.
                     streaming=(os.environ.get('TWIGGY_GROQ_STREAMING')=='1' and active_provider=='groq'
-                               and not tool_failed and not cart_updated and quantity_request is None
-                               and not (execution is not None and execution.observed_token_limit is not None))
+                               and not tool_failed and not cart_updated and quantity_request is None)
                     queue=asyncio.Queue(maxsize=4);draft=[''];suppress=[False]
                     async def on_stream_text(part):
                         if not streaming or suppress[0]:return
@@ -5322,6 +5387,10 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 if error.http_status==429 or error.classification in ('rate_limit','rate_limit_or_quota','provider_cooldown'):
                     yield ('provider_limitation',{'provider':'groq','reason':'rate_limit_or_quota',
                         'retry_after_seconds':error.retry_after_seconds})
+                elif error.classification in ('invalid_request','tool_call_generation_failure','malformed_response',
+                                              'timeout','connection_failure','provider_server_failure'):
+                    yield ('provider_failure',{'provider':'groq','classification':error.classification,
+                                               'http_status':error.http_status})
                 message_text = str(error)
                 if cart_updated:
                     message_text += ' An earlier cart update succeeded. Review the live cart before retrying.'
@@ -5502,7 +5571,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                         yield ('text',{'text':'Please clarify the meals, restrictions and budget. Nothing was changed.'}); return
                     diagnostics.emit({'event':'meal_review_validation','tool':name,'status':'accepted'})
                     review_id=secrets.token_urlsafe(18)
-                    reviewed_batch=batch.model_dump()
+                    reviewed_batch=batch.model_dump(exclude_unset=True)
                     if proposed.get('impact_hash'):
                         reviewed_batch['expected_impact_hash']=proposed['impact_hash']
                     s['meal_operation_review']={'review_id':review_id,'batch':reviewed_batch,'expires_at':time.monotonic()+300}
@@ -5542,17 +5611,18 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                             status=meal_intent.reconciliation(DB,s['uid'])
                             diagnostics.emit({'event':'meal_reconciliation_result','status':status['status'] if status.get('status') in {'NONE','CONSISTENT','SUPERSEDED','REQUIRES_RECONCILIATION','REQUIRES_REVALIDATION'} else 'unavailable'})
                             yield ('text',{'text':'Meal allocation status: '+status['status'].replace('_',' ').lower()+'. Review your meals before checkout.'}); return
-                        with closing(connect(DB)) as db:
-                            user=commerce.profile(db,s['uid']); catalog=commerce.catalog(db)
-                        entries=sorted(d['id'] for r in catalog if r.get('open') is True and r.get('city','').casefold()==user['city'].casefold()
-                                       for d in r['dishes'] if d.get('available') is True)
-                        if not meal_state['slots'] or not entries:
-                            diagnostics.emit({'event':'meal_planner_result','status':'no_candidates','verification':'unavailable'})
-                            yield ('text',{'text':'No eligible meal choices are available to check. Your cart is unchanged.'}); return
-                        candidates={slot['id']:list(dict.fromkeys(([slot['dish_id']] if slot.get('locked') and slot.get('dish_id') else [])+entries))[:20]
-                                    for slot in meal_state['slots']}
                         cart=await view(mcp)
                         if args['action']=='allocation':
+                            with closing(connect(DB)) as db:
+                                user=commerce.profile(db,s['uid']); catalog=commerce.catalog(db)
+                            entries=sorted(d['id'] for r in catalog if r.get('open') is True and r.get('city','').casefold()==user['city'].casefold()
+                                           for d in r['dishes'] if d.get('available') is True)
+                            if not meal_state['slots'] or not entries:
+                                diagnostics.emit({'event':'meal_planner_result','status':'no_candidates','verification':'unavailable'})
+                                yield ('text',{'text':'No eligible meal choices are available to check. Your cart is unchanged.'}); return
+                            candidates={slot['id']:list(dict.fromkeys(([slot['dish_id']] if slot.get('locked') and slot.get('dish_id') else [])+entries))[:20]
+                                        for slot in meal_state['slots']}
+                            truncated=any(bool(set(entries)-set(candidates[slot['id']])) for slot in meal_state['slots'])
                             draft=meal_intent.plan(DB,s['uid'],{'expected_revision':meal_state['revision'],'candidates':candidates})
                             evidence=draft.get('verification'); verification=evidence.get('status') if isinstance(evidence,dict) else None
                             diagnostics.emit({'event':'meal_planner_result','status':draft['status'] if draft.get('status') in {'FEASIBLE','INFEASIBLE','UNKNOWN','NEEDS_USER_DECISION'} else 'unavailable',
@@ -5567,21 +5637,25 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                         else:
                             basket_stage='proposal'
                             review=proposals.create(DB,s['uid'],'meal_repair',scope=s.get('_meal_scope'),
-                                meal_revision=meal_state['revision'],meal_candidates=candidates,expected_cart_version=cart['cart_version'])
-                        if workflow_action=='repair' and preserve_slots and review.get('proposals'):
-                            impact=review['proposals'][0].get('review',{}).get('slot_impact',[])
-                            preserved={item['slot_id'] for item in impact if item.get('before')==item.get('after')}
-                            if not preserve_slots.issubset(preserved):
-                                diagnostics.emit({'event':'meal_basket_rejection','stage':'proposal','reason':'preservation_not_established'})
-                                yield ('text',{'text':'A repair preserving the other selections could not be verified. Your cart is unchanged; review the requirements or ask about alternatives.'}); return
+                                meal_revision=meal_state['revision'],preserve_meal_slots=preserve_slots,
+                                expected_cart_version=cart['cart_version'])
+                            truncated=bool((review.get('discovery') or {}).get('truncated'))
+                            for offer in review.get('proposals',[]):
+                                detail=offer['review']
+                                preserved={item['slot_id'] for item in detail['slot_impact']
+                                           if item['before']==item['after']==detail['meal_assignment'].get(item['slot_id'])}
+                                if not preserve_slots.issubset(preserved):
+                                    diagnostics.emit({'event':'meal_basket_rejection','stage':'proposal','reason':'preservation_not_established'})
+                                    yield ('text',{'text':'A repair preserving the other selections could not be verified. Review the requirements or ask about alternatives.'})
+                                    return
                         verification=(review['proposals'][0].get('review',{}).get('verification',{}).get('status') if review.get('proposals') else None)
                         diagnostics.emit({'event':'meal_basket_proposal','action':args['action'],
                                           'status':review['status'] if review.get('status') in {'FEASIBLE','INFEASIBLE','UNKNOWN','NEEDS_USER_DECISION'} else 'unavailable',
                                           'verification':verification if verification in {'VERIFIED','INVALID','UNKNOWN'} else 'unavailable',
                                           'search_complete':review.get('search_complete') if type(review.get('search_complete')) is bool else None})
                         s['proposal_ids']={p['proposal_id'] for p in review['proposals']}
-                        truncated=any(bool(set(entries)-set(candidates[slot['id']])) for slot in meal_state['slots'])
                         yield ('meal_basket_review',{'kind':'meal_'+args['action'],'choices_truncated':truncated,
+                            'meal_revision':meal_state['revision'],
                             'orchestration_source':'deterministic_workflow' if workflow_action else 'model_tool',**public_data(review)})
                         yield ('text',{'text':'Review the proposed basket. No cart change or order has been made.'}); return
                     except (ValueError,TypeError,KeyError,commerce.Rejected) as error:
@@ -5608,27 +5682,30 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                         return
                     diagnostics.emit({'event':'meal_review_validation','tool':name,'status':'accepted'})
                     review_id=secrets.token_urlsafe(18)
-                    if edit.operation in {'set_requirements','set_quantity','lock','unlock'} and meal_intent.reconciliation(DB,s['uid'])['status']!='NONE':
+                    if edit.operation in {'set_requirements','set_quantity','lock','unlock'} and (
+                            any(slot.get('dish_id') for slot in matching) or
+                            meal_intent.reconciliation(DB,s['uid'])['status']!='NONE'):
                         try:
                             cart=await view(mcp)
                             batch=meal_intent.BatchEdit.model_validate({'expected_revision':meal_state['revision'],
-                                'expected_cart_version':cart['cart_version'],'operations':[edit.model_dump()]})
+                                'expected_cart_version':cart['cart_version'],'operations':[edit.model_dump(exclude_unset=True)]})
                             proposed=meal_intent.batch(DB,s['uid'],batch,apply=False)
                         except (ValueError,ValidationError,commerce.Rejected):
                             yield ('text',{'text':'This meal change cannot be reviewed with the current cart. Your meals are unchanged.'}); return
-                        reviewed=batch.model_dump()
+                        reviewed=batch.model_dump(exclude_unset=True)
                         if proposed.get('impact_hash'): reviewed['expected_impact_hash']=proposed['impact_hash']
                         s['meal_operation_review']={'review_id':review_id,'batch':reviewed,'expires_at':time.monotonic()+300}
                         ids={item['dish_id'] for item in proposed.get('impact',{}).get('assignments',[])}
+                        ids.update(item['dish_id'] for item in proposed.get('draft_selection_impact',[]))
                         with closing(connect(DB)) as db:
                             names={dish['id']:dish['name'] for restaurant in commerce.catalog(db)
                                    for dish in restaurant['dishes'] if dish['id'] in ids}
                         yield ('meal_batch_review',{'review_id':review_id,'before':meal_state,'after':proposed,'selected_names':names})
                         yield ('text',{'text':'Review this meal change. Your cart will remain unchanged until a separate repair is approved.'}); return
-                    s['meal_operation_review']={'review_id':review_id,'edit':edit.model_dump(),
+                    s['meal_operation_review']={'review_id':review_id,'edit':edit.model_dump(exclude_unset=True),
                                                 'expires_at':time.monotonic()+300}
                     diagnostics.emit({'event':'meal_review_constructed','tool':name,'status':'ok'})
-                    yield ('meal_operation_review',{'review_id':review_id,'edit':edit.model_dump(),
+                    yield ('meal_operation_review',{'review_id':review_id,'edit':edit.model_dump(exclude_unset=True),
                         'before':matching[0] if matching else None})
                     yield ('text',{'text':'Please review this meal change. Nothing has been applied yet.'})
                     return
@@ -5767,6 +5844,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 s.pop('meal_operation_review', None)
                 s.pop('multilingual_review', None)
                 s.pop('pending_budget', None)
+                s.pop('pending_discovery', None)
                 s.pop('pending_quantity', None)
                 s.pop('compound_review_draft',None)
                 s.pop('pending_replacement',None)
@@ -5782,7 +5860,11 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 budget = s.get('pending_budget')
                 text = 'There is no current search or budget question to resume.'
                 pending_review = s.get('compound_review_draft')
-                if s.get('pending_replacement'):
+                discovery = s.get('pending_discovery')
+                if (discovery and discovery.deadline > time.time()
+                        and discovery.fingerprint == proposals.clarification_fingerprint(DB, s['uid'])):
+                    text = discovery_clarification.question(discovery)
+                elif s.get('pending_replacement'):
                     text='Which current cart item should I replace? Give the dish name.'
                 elif pending_review and pending_review.correction_pending:
                     text='Which edit should change? Reply with the edit number and the corrected instruction.'
@@ -5810,6 +5892,51 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             text = 'Here are the earlier choices checked against current catalog and order details.'
                     except (commerce.Rejected, ValueError):
                         pass
+                yield event('text', {'text':text})
+                yield event('done', {'provider':'application','mcp_calls':0})
+                return
+            discovery = s.get('pending_discovery')
+            if discovery:
+                if (discovery.deadline <= time.time()
+                        or discovery.fingerprint != proposals.clarification_fingerprint(DB, s['uid'])):
+                    s.pop('pending_discovery', None)
+                    text = 'The earlier search question expired or its evidence changed. Please repeat the search.'
+                elif discovery_clarification.cancelled(body.message):
+                    s.pop('pending_discovery', None)
+                    text = 'Search cancelled.'
+                else:
+                    known_allergens = set()
+                    if discovery.unresolved[0] == 'allergens':
+                        from backend.policy import allergen_aliases
+                        known_allergens.update(allergen_aliases().values())
+                        with closing(connect(DB)) as db:
+                            known_allergens.update(
+                                normalize_allergen(name) for restaurant in commerce.catalog(db)
+                                for dish in restaurant['dishes'] for name in dish.get('allergens') or []
+                                if isinstance(name, str) and name.strip())
+                    try:
+                        answer = discovery_clarification.answer(discovery, body.message,
+                                                                 known_allergens=known_allergens)
+                    except ValueError:
+                        answer = None
+                    if answer is not None:
+                        metrics = {'provider':'application', 'mcp_calls':0}
+                        marker = CHAT_METRICS.set(metrics)
+                        try:
+                            async with client(s['token']) as mcp:
+                                async with aclosing(run_typed_discovery(
+                                    s, mcp, body.message, *answer, discovery.language, pending=discovery,
+                                )) as turn:
+                                    async for kind, data in turn:
+                                        yield event(kind, data)
+                        except Exception:
+                            yield event('error', {'message':'Could not continue the search. Please try again.'})
+                        finally:
+                            CHAT_METRICS.reset(marker)
+                        yield event('done', metrics)
+                        return
+                    text = discovery_clarification.question(discovery)
+                remember_chat_turn(s,body.message,text)
                 yield event('text', {'text':text})
                 yield event('done', {'provider':'application','mcp_calls':0})
                 return
@@ -5841,8 +5968,15 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                     return
                 choice=re.fullmatch(r'(?i)\s*(?:please\s+)?add\s+([0-9]{1,2})\s+of\s+option\s+'
                                     r'([0-9]{1,2})\s*[.!]?\s*',body.message)
-                if choice:
-                    quantity,position=map(int,choice.groups())
+                ordinal=re.fullmatch(r'(?i)\s*(?:please\s+)?add\s+(?:the\s+)?'
+                    r'(first|second|third|fourth|fifth)\s+(?:option|choice|recommendation)'
+                    r'(?:\s+to\s+(?:the|my)\s+cart)?\s*[.!]?\s*',body.message)
+                if choice or ordinal:
+                    if choice:
+                        quantity,position=map(int,choice.groups())
+                    else:
+                        quantity=(context.get('requirements') or {}).get('quantity',1)
+                        position=('first','second','third','fourth','fifth').index(ordinal[1].casefold())+1
                     text='I could not verify that option and quantity in the current search. Your cart is unchanged.'
                     try:
                         displayed=context.get('displayed',[])
@@ -6221,16 +6355,18 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                         search_started = False
                         search_completed = False
                         try:
-                            current=await view(mcp)
                             expected=proposals.clarification_fingerprint(DB,s['uid'])
+                            current=await view(mcp)
                             with closing(connect(DB)) as db:
                                 if not food_continuation.unambiguous(constrained_browse,commerce.profile(db,s['uid']),commerce.catalog(db)):
                                     raise ValueError('Ambiguous food target')
                             yield event('tool_started',{'label':LABELS['search_restaurants'],
                                                         'tool':'search_restaurants','source':'application'})
                             search_started = True
+                            quantity_confirmed=(food_continuation.confirmed_search_quantity(body.message)
+                                                ==constrained_browse.quantity)
                             found=await search_continuation(mcp,constrained_browse,current,s['uid'],expected)
-                            if not found['data']['restaurants'] and constrained_browse.quantity>1:
+                            if not found['data']['restaurants'] and constrained_browse.quantity>1 and not quantity_confirmed:
                                 # Keep lower-quantity candidates in the draft,
                                 # but display them only after its quantity is checked.
                                 found=await search_continuation(mcp,constrained_browse.model_copy(
@@ -6238,7 +6374,9 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             yield event('tool_completed',{'label':LABELS['search_restaurants'],
                                                           'tool':'search_restaurants','source':'application','status':'OK'})
                             search_completed = True
-                            ref=recommendation_assurance.issue(DB,s,found['data'],requirements=constrained_browse)
+                            ref=recommendation_assurance.issue(DB,s,found['data'],requirements=constrained_browse,
+                                quantity_confirmed=quantity_confirmed,allow_selection=quantity_confirmed,
+                                expected_fingerprint=expected)
                             if ref['candidate_ids']:
                                 evidence=recommendation_assurance.verify(DB,s,{'context_id':ref['context_id'],
                                     'candidate_ids':ref['candidate_ids'],'quantity':constrained_browse.quantity})
@@ -6253,10 +6391,16 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                     'food_query':constrained_browse.food_query,
                                     'restaurant_query':constrained_browse.restaurant_query,
                                 })
-                                text=('Review the search and confirm the portion count. No cart change was made.'
+                                text=('These listings were checked for your stated portions. Choose an item to review it.'
+                                      if cards['restaurants'] and quantity_confirmed else
+                                      'Review the search and confirm the portion count. No cart change was made.'
                                       if cards['restaurants'] else
                                       'No verified choice fits the tentative portion count. How many portions should I check?')
                             else:
+                                if constrained_browse.food_query:
+                                    yield event('catalog_no_match',{
+                                        'field':'food_query','term':constrained_browse.food_query,
+                                        'source':found['data'].get('source')})
                                 yield event('recommendations',{'restaurants':[],'read_only':True,'allow_alternatives':False,
                                     'notice':'No verified candidates were established within the available search results.'})
                                 text='I found no verified options for this search. Would you like to look for a different dish?'
@@ -6313,6 +6457,24 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                     elif budget is not None:
                         if budget.status == 'clarify':
                             if budget.reason == 'scope_needed':
+                                # A read-only search can proceed under the current
+                                # cap if either interpretation of the amount
+                                # would leave every eligible basket unchanged.
+                                if (food and not food.spice_required and not food.catalog_context
+                                        and re.match(r'(?i)^\s*(?:find|show|search\s+for)\b', body.message)):
+                                    candidate = food.model_copy(update={
+                                        'budget_paise':budget.pending_amount_paise, 'budget_scope':'unknown',
+                                    })
+                                    current = await view(mcp)
+                                    if discovery_clarification.budget_scope_equivalent(candidate, current):
+                                        async with aclosing(run_typed_discovery(
+                                            s, mcp, body.message, candidate, [],
+                                            discovery_clarification.language_for(body.message),
+                                        )) as turn:
+                                            async for kind, data in turn:
+                                                yield event(kind, data)
+                                        yield event('done', metrics)
+                                        return
                                 s['pending_budget'] = {'uid':s['uid'], 'amount_paise':budget.pending_amount_paise,
                                     'state_hash':proposals.clarification_fingerprint(DB, s['uid']),
                                     'revision':proposals.scope_revision(DB, s['uid'], scope),
@@ -6320,11 +6482,8 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                     'continuation_required':budget.continuation_required,
                                     'food_intent':food}
                                 text = 'Is that amount for the whole order or for each dish?'
-                                if food and food.spice_required:
-                                    text += ' I’ll also need your minimum listed spice level on the 1–5 scale to verify a match.'
                                 if food and food.catalog_context:
-                                    text += (f' The catalog cannot verify the {food.catalog_context} category. '
-                                             'If you have a dish in mind, please name it.')
+                                    text += f' The catalog cannot verify the {food.catalog_context} category.'
                             elif budget.reason == 'whole_removal_unsupported':
                                 text = 'The whole-order default cannot be removed. Specify another order budget or use the budget controls.'
                             elif budget.reason == 'unsupported_change':

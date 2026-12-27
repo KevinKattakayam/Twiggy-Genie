@@ -5,7 +5,7 @@ are non-authorizing and hide individual restriction values from other members.
 """
 from collections import Counter
 from contextlib import closing
-from backend import allocation_verifier, catalog_revision, collaborative_groups as groups, commerce, request_intelligence
+from backend import allocation_verifier, catalog_revision, collaborative_groups as groups, commerce
 from backend.dev_api import connect
 
 
@@ -65,20 +65,12 @@ def verify_in_transaction(db,uid,group_id,expected_revision,slots,assignment,*,c
         selected=db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,member_uid)).fetchall()
         if any(locked and chosen.get(dish)!=qty for dish,qty,locked in selected):
             return {'status':'INVALID','reasons':['locked_selection']}
-        user=commerce.profile(db,member_uid);conf=commerce.settings(db,member_uid)
-        if budget is not None:conf['budget_paise']=min(budget,conf['budget_paise'] if conf['budget_paise'] is not None else user['budget']*100)
-        own=groups._requirements(db,member_uid,group_id)
-        if own['revision']:
-            state,_=groups._validated_requirements(own['values'],own['revision'])
-            effective=request_intelligence.compose(user,conf,state)
-            if effective['status']!='READY':return {'status':'UNKNOWN','reasons':['participant_requires_review']}
-            if effective['quantity'] is not None and effective['quantity']!=sum(chosen.values()):
-                return {'status':'INVALID','reasons':['participant_quantity']}
-            levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
-            if effective['diet_requirements']:conf['request_diet']=max(effective['diet_requirements'],key=lambda x:levels[x])
-            conf['request_allergens']=effective['allergens']
-            for field in ('budget_paise','per_item_budget_paise','min_spice_level','max_spice_level','max_eta_minutes'):
-                conf[field]=effective[field]
+        try:
+            user,conf,quantity,_=groups._effective_policy(db,member_uid,budget,group_id)
+        except commerce.Rejected:
+            return {'status':'UNKNOWN','reasons':['participant_requires_review']}
+        if quantity is not None and quantity!=sum(chosen.values()):
+            return {'status':'INVALID','reasons':['participant_quantity']}
         if len(member_slots)!=len(member_pairs):continue
         verified=allocation_verifier.verify(user,conf,restaurants,member_slots,member_assignment,
                                             allow_multiple_restaurants=groups.multiple_restaurants(db,group_id))

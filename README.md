@@ -24,14 +24,19 @@ confirmation IDs and private evaluation outputs out of logs and screenshots.
 | Accounts, profiles, cart and simulated orders | Implemented. Authenticated external MCP checkout, tracking, cancellation and restart persistence have been verified. |
 | MCP and confirmation | All eight required tools were verified with an official client. Checkout is validated by backend code; totals above ₹2,000 require additional acknowledgement. |
 | Chat and constraints | A live Groq chat journey completed with Jain, peanut-excluding and whole-order budget requirements, explicit review and approval, tracking and cancellation. This does not establish correctness for every input. |
-| Tracking and streaming | Simulated tracking events were verified. Progressive provider text under the production token budget remains unverified. |
+| Tracking and streaming | Simulated tracking events were verified. The candidate streamed progressive text under production-equivalent token limits in a controlled provider test; live Groq streaming remains unverified. |
 | Personalization, multilingual and collaboration | Implemented with focused evidence; full external collaborative checkout and broad multilingual acceptance remain open. |
 | Voice | Implemented and controlled checks passed. Physical microphone use and intelligible Hindi/Hinglish transcription remain unverified. |
-| Novel intent assurance, clarification, repair and evidence | Further improvements are being prepared on a separate development branch; they are not yet part of the deployed release. |
+| Novel intent assurance, clarification, repair and evidence | Integrated in the release candidate; final deployed acceptance remains pending. |
 
-The actual final interface screenshots and final integrated acceptance results are
-pending. See the evaluation section for the measured results; no official score
-or complete bonus acceptance is claimed.
+Desktop and mobile screenshots below were captured from the integrated candidate
+using an isolated synthetic catalog and demo provider. Food images are generated
+illustrations, not restaurant photography. External acceptance and complete
+bonus acceptance remain pending.
+
+![Desktop home page with synthetic catalog](docs/screenshots/desktop-home.png)
+
+[View mobile home screenshot](docs/screenshots/mobile-home.png)
 
 ## Stack and architecture
 
@@ -79,7 +84,7 @@ the example file. See [.env.example](.env.example) for safe example values.
 | `TWIGGY_MCP_URL`, `TWIGGY_WEB_HOSTS`, `TWIGGY_MCP_HOSTS`, `TWIGGY_MCP_ORIGINS` | Internal MCP URL and explicit web/MCP host and origin allowlists. |
 | `TWIGGY_PROVIDER`, `GROQ_API_KEY`, `GROQ_MODEL` | Select the chat provider and, for Groq, its private key and enabled model. |
 | `OPENAI_API_KEY`, `OPENAI_MODEL`, `TWIGGY_GROQ_FALLBACK_PROVIDER` | Optional OpenAI provider or explicitly enabled fallback; no fallback is enabled by default. |
-| `TWIGGY_GROQ_STREAMING` | Opt in to supported provider streaming. Progressive text under the current production token budget remains unverified. |
+| `TWIGGY_GROQ_STREAMING` | Opt in to supported provider streaming. Controlled tests cover production-equivalent token limits; live Groq streaming remains unverified. |
 | `TWIGGY_SPEECH_PROVIDER`, `TWIGGY_GROQ_SPEECH_MODEL` | Optional Groq transcription provider and supported Whisper model; Groq speech also uses `GROQ_API_KEY`. |
 | `TWIGGY_WEATHER_OPEN_METEO_ENABLED` | Enable optional Open-Meteo weather context subject to user consent. |
 | `TWIGGY_WORKFLOW_OBSERVED_TOKEN_LIMIT`, `TWIGGY_WORKFLOW_ESTIMATED_TOKEN_LIMIT`, `TWIGGY_WORKFLOW_ESTIMATE_BYTES_PER_TOKEN`, `TWIGGY_WORKFLOW_RESERVED_OUTPUT_TOKENS` | Per-workflow observed and estimated provider-token limits and reservation parameters. Estimates are not billing caps. |
@@ -89,6 +94,7 @@ the example file. See [.env.example](.env.example) for safe example values.
 | `TWIGGY_GROUP_REPAIR_CANDIDATES`, `TWIGGY_GROUP_REPAIR_ALLOCATION_CANDIDATES`, `TWIGGY_GROUP_REPAIR_COMBINATIONS`, `TWIGGY_GROUP_REPAIR_ALTERNATIVES` | Bounded collaborative repair and allocation search. |
 | `TWIGGY_MIXED_REPAIR_CANDIDATES`, `TWIGGY_MIXED_REPAIR_COMBINATIONS`, `TWIGGY_MIXED_REPAIR_TRADEOFF_COMBINATIONS`, `TWIGGY_MIXED_REPAIR_CHOICES_PER_SELECTION`, `TWIGGY_MIXED_REPAIR_ALTERNATIVES`, `TWIGGY_MIXED_DEPARTURE_CANDIDATES` | Bounds for mixed-basket repair, trade-offs, selection and departure. |
 | `TWIGGY_OTEL_ENABLED`, `TWIGGY_OTEL_EXPORT_DIRECTORY`, `TWIGGY_OTEL_METRIC_INTERVAL_SECONDS`, `TWIGGY_HTTP_TELEMETRY_LOG`, `TWIGGY_RUNTIME_TELEMETRY_LOG` | Optional telemetry and local export. Enable only under a reviewed private logging policy. |
+| `TWIGGY_EVALUATION_MCP_COUNT` | Optional MCP action counts for a local evaluator; leave disabled in production. |
 | `TWIGGY_RECOVERY_REFERENCE`, `TWIGGY_EVIDENCE_KEY_DIRECTORY`, `TWIGGY_PLANNED_RECOVERY_PILOT` | Optional recovery references, private evidence-signing keys and synthetic-only recovery pilot. Not ordinary startup settings. |
 | `TWIGGY_POSTGRES_DSN`, `TWIGGY_POSTGRES_RECOVERY_EPOCH`, `TWIGGY_POSTGRES_REVIEW_CHECKPOINT_TTL_SECONDS`, `TWIGGY_POSTGRES_REVIEW_CHECKPOINT_LIMIT` | Settings for the bounded PostgreSQL foundations; full feature parity is not established. |
 
@@ -176,7 +182,32 @@ exclude real delivery fees and taxes.
 
 ## Evaluation and testing
 
-The V55 connected evaluation attempted **40 original intents**: 22 verified
+The V66 provisional evaluation attempted **40 original intents** across two
+immutable snapshots: **26 verified** and **14 indeterminate**. The verified
+outcomes comprise four simulated orders, eleven grounded refusals or
+alternatives, six clarifications and five discovery results. Two attempts made
+a live Groq request, and one reached a verified terminal outcome; the remaining
+attempts used deterministic application handling. Three completed orders used
+independently authored evaluator selection and portion confirmation; the
+fourth used an independently authored selection and portion after the Groq
+turn. These results are not 26 live-model successes or an organizer score.
+
+The 40 attempts recorded 122 chat MCP calls and 150 including planned workflow
+actions (3.75 per case), excluding setup and observation reads. Mean latency
+was 1.169 s, p50 0.892 s and p95 2.759 s, excluding inter-case pacing. Groq
+reported 5,313 input and 921 output tokens across two of 49 observed chat turns;
+authoritative cost was unavailable. No constraint violations, unauthorized
+mutations or duplicate orders were observed, while compliance for the 14
+unresolved cases remains unknown. The ₹1,000 evaluation default was used only
+for profiles without a budget; availability was simulated.
+
+One earlier meal request stalled on portion and optional-preference questions.
+V66 routed it to read-only discovery; in the observed journey a Groq response
+and independently authored selection led to separate cart and checkout approval,
+one simulated order, tracking and cancellation. Missing catalog data and other
+unresolved cases remain indeterminate.
+
+The earlier V55 connected evaluation attempted **40 original intents**: 22 verified
 successes and 18 indeterminate, with zero observed constraint violations,
 unauthorized effects or duplicates. The 41 attempts included one repeat and
 recorded 118 MCP calls. Across the 40 unique cases, mean latency was 1.067 s,

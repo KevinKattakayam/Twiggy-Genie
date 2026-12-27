@@ -11,7 +11,7 @@ import heapq
 import os
 import secrets
 import time
-from backend import collaborative_groups as groups, commerce, group_shared_dishes as shared, request_intelligence
+from backend import collaborative_groups as groups, commerce, group_shared_dishes as shared, intent_graph, request_intelligence
 from backend.dev_api import connect
 
 SCHEMA='SHARED_BASKET_V22'
@@ -39,7 +39,7 @@ def _compute(db,uid,group_id,revision,items,*,allow_empty=False):
     group=groups._group(db,uid,group_id,revision,host=True)
     if not isinstance(items,list) or len(items)>20 or (not items and not allow_empty):raise groups.GroupConflict('Choose one to twenty shared selections.')
     normalized=[];ids=set();members=db.execute('SELECT user_id,member_id,budget_paise FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall()
-    totals=Counter();restaurants=set();bindings=None;personal_total=0;personal_counts=Counter()
+    totals=Counter();share_members=set();restaurants=set();bindings=None;personal_total=0;personal_counts=Counter()
     for item in items:
         if not isinstance(item,dict) or set(item)!={'selection_id','dish_id','quantity','shares'}:raise groups.GroupConflict('Invalid shared selection.')
         selection_id=groups._id(item['selection_id'])
@@ -51,7 +51,9 @@ def _compute(db,uid,group_id,revision,items,*,allow_empty=False):
         bindings=quote['bindings'];personal_total=quote['existing_subtotal_paise']
         normalized.append({'selection_id':selection_id,'dish_id':quote['dish_id'],'quantity':quote['quantity'],
             'unit_price_paise':quote['unit_price_paise'],'subtotal_paise':quote['subtotal_paise'],'shares':quote['shares']})
-        for cost in quote['shares']:totals[cost['member_id']]+=cost['cost_paise']
+        for cost in quote['shares']:
+            share_members.add(cost['member_id'])
+            totals[cost['member_id']]+=cost['cost_paise']
     catalog=commerce.catalog(db);counts=Counter(d['id'] for r in catalog for d in r['dishes']);index={d['id']:(r,d) for r in catalog for d in r['dishes']}
     physical=sum(i['quantity'] for i in normalized)
     for user_id,member_id,member_budget in members:
@@ -64,7 +66,9 @@ def _compute(db,uid,group_id,revision,items,*,allow_empty=False):
         user=commerce.profile(db,user_id);conf=commerce.settings(db,user_id);own=groups._requirements(db,user_id,group_id)
         if own['revision']:
             state,_=groups._validated_requirements(own['values'],own['revision']);effective=request_intelligence.compose(user,conf,state)
-            if effective['status']!='READY' or effective['quantity'] is not None:raise groups.GroupConflict('Participant requirements need review.')
+            if effective['status']!='READY' or not shared.verified_quantity(
+                    effective['quantity'],sum(q for _,q in selected),member_id in share_members):
+                raise groups.GroupConflict('Participant requirements need review.')
             levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
             if effective['diet_requirements']:conf['request_diet']=max(effective['diet_requirements'],key=lambda x:levels[x])
             conf['request_allergens']=effective['allergens']
@@ -147,6 +151,7 @@ def _create_review(db,uid,group_id,revision,previous,computed,stamp,*,departure=
         obligations=repair_obligations(db,group_id,computed)
     if obligations:
         payload['repair_obligations']=obligations
+        payload['repair_obligation_version']=2
     if departure:
         payload['departure_consent']=departure
     if db.execute("SELECT count(*) FROM group_shared_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:raise groups.GroupConflict('Too many pending reviews.')
@@ -276,7 +281,7 @@ def participant_shares(items,member_id):
     ) for item in items for own in item['shares'] if own['member_id']==member_id}
 
 
-def repair_obligations(db,group_id,quote,*,catalog=None,listings=None,before_members=None):
+def repair_obligations(db,group_id,quote,*,catalog=None,listings=None,before_members=None,version=2):
     """Bind each participant's obligation to authenticated review evidence."""
     from backend.group_mixed_basket import _consent_catalog
     if catalog is None:
@@ -295,6 +300,9 @@ def repair_obligations(db,group_id,quote,*,catalog=None,listings=None,before_mem
               if key not in ('group_revision','catalog_revision')}
     if before_members is not None:
         bindings['members']=before_members
+    membership={entry['member_id']:entry for entry in bindings['members']}
+    facts=(intent_graph.catalog_facts(catalog,{item['dish_id'] for item in quote['items']+quote['personal_items']})
+           if version==2 else {})
     result={}
     for uid,member,revision in db.execute('SELECT user_id,member_id,selection_revision FROM collaborative_members_v1 WHERE group_id=?',
                                           (group_id,)).fetchall():
@@ -306,12 +314,28 @@ def repair_obligations(db,group_id,quote,*,catalog=None,listings=None,before_mem
             continue
         locks=[lock for lock in quote.get('locks',[])
                if lock['member_id']==member or lock['selection_id'] in shares]
-        result[member]=digest({
+        user=commerce.profile(db,uid)
+        evidence={
             'identity':[uid,revision],'bindings':bindings,'personal':personal,'shares':shares,
             'locks':locks,'listings':{dish:listings[dish] for dish in selections},
             'restaurant_subtotals':partitions,'restaurants':restaurants,
-            'delivery_address':commerce.profile(db,uid).get('address'),
-        })
+            'delivery_address':user.get('address'),
+        }
+        if version==2:
+            if not selections.issubset(facts) or any(facts[dish] is None for dish in selections):
+                continue
+            own_budget=db.execute('SELECT budget_paise FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',
+                                  (group_id,uid)).fetchone()[0]
+            evidence['bindings']={
+                'participants':sorted(membership),'own':membership[member],
+                'recovery_epoch':bindings.get('recovery_epoch'),
+            }
+            evidence['own_policy']={
+                'account':user,'requirements':groups._requirements(db,uid,group_id),
+                'order':commerce.settings(db,uid),'personal_budget_paise':own_budget,
+            }
+            evidence['listings']={dish:facts[dish] for dish in selections}
+        result[member]=digest(evidence)
     return result
 
 
@@ -339,7 +363,10 @@ def repair_consent_source(db,host,group_id,revision,previous,stamp,*,active=True
           AND m.user_id=a.user_id AND m.selection_revision=a.selection_revision
         WHERE a.review_id=? AND s.shared_budget_paise IS ? AND s.allow_multiple_restaurants=?""",
         (group_id,review_id,group[2],groups.multiple_restaurants(db,group_id))).fetchall()
-    return review_id,checksum,expiry,payload['repair_obligations'],approvals
+    version=payload.get('repair_obligation_version',1)
+    if type(version) is not int or version not in (1,2):
+        return None
+    return review_id,checksum,expiry,payload['repair_obligations'],approvals,version
 
 
 def review_allocation_change(db,host,group_id,revision,previous,current,stamp,evidence):
@@ -492,9 +519,11 @@ def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
                 obligations=repair_obligations(db,group_id,computed,catalog=catalog,listings=listings)
                 eligible=[]
                 if consent:
-                    source,checksum,expiry,saved,approvals=consent
-                    eligible=[entry for entry in approvals if entry[0] in obligations
-                              and obligations[entry[0]]==saved.get(entry[0])]
+                    source,checksum,expiry,saved,approvals,version=consent
+                    comparable=obligations if version==2 else repair_obligations(
+                        db,group_id,computed,catalog=catalog,listings=listings,version=version)
+                    eligible=[entry for entry in approvals if entry[0] in comparable
+                              and comparable[entry[0]]==saved.get(entry[0])]
                 evidence={'source_review_id':source,'source_payload_sha256':checksum,
                           'members':sorted(entry[0] for entry in eligible)} if eligible else None
                 review=_create_review(db,uid,group_id,revision,previous,computed,stamp,
@@ -531,8 +560,11 @@ def _review(db,uid,group_id,review_id,now,host=False):
         if payload['previous']!=expected:raise ValueError()
         calculated=_compute(db,row[0],group_id,row[1],_request_items(payload['basket']['items']),allow_empty=payload['basket'].get('individual_only') is True)
         if calculated!=payload['basket']:raise ValueError()
-        if 'repair_obligations' in payload and repair_obligations(db,group_id,calculated)!=payload['repair_obligations']:
-            raise ValueError()
+        if 'repair_obligations' in payload:
+            version=payload.get('repair_obligation_version',1)
+            if (type(version) is not int or version not in (1,2) or
+                    repair_obligations(db,group_id,calculated,version=version)!=payload['repair_obligations']):
+                raise ValueError()
         return member,row,payload
     except (TypeError,ValueError,KeyError,groups.GroupConflict):raise groups.GroupConflict('Basket review is stale.') from None
 
@@ -631,9 +663,14 @@ def capture(db,uid,group_id,revision,row,quote,now):
     for user_id,member_id,budget in db.execute('SELECT user_id,member_id,budget_paise FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall():
         personal=[{'dish_id':d,'quantity':q,'locked':bool(l)} for d,q,l in db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? ORDER BY dish_id',(group_id,user_id)).fetchall()]
         selected.update(i['dish_id'] for i in personal);user=commerce.profile(db,user_id);conf=commerce.settings(db,user_id);own=groups._requirements(db,user_id,group_id)
+        required_quantity=None
         if own['revision']:
             state,_=groups._validated_requirements(own['values'],own['revision']);effective=request_intelligence.compose(user,conf,state)
-            if effective['status']!='READY' or effective['quantity'] is not None:raise groups.GroupConflict('Participant requirements need review.')
+            required_quantity=effective['quantity']
+            has_share=any(s['member_id']==member_id for item in quote['items'] for s in item['shares'])
+            if effective['status']!='READY' or not shared.verified_quantity(
+                    required_quantity,sum(item['quantity'] for item in personal),has_share):
+                raise groups.GroupConflict('Participant requirements need review.')
             levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
             if effective['diet_requirements']:conf['request_diet']=max(effective['diet_requirements'],key=lambda x:levels[x])
             conf['request_allergens']=effective['allergens']
@@ -641,7 +678,8 @@ def capture(db,uid,group_id,revision,row,quote,now):
         if budget is not None:conf['budget_paise']=min(budget,conf['budget_paise'] if conf['budget_paise'] is not None else user['budget']*100)
         safe={k:user.get(k) for k in ('diet','allergens','budget','city')}
         safe.update({k:user.get(k) if conf.get('max_eta_minutes') is not None else None for k in ('latitude','longitude')})
-        members.append({'member_id':member_id,'user_id':user_id,'policy':safe,'constraints':conf,'items':personal})
+        members.append({'member_id':member_id,'user_id':user_id,'policy':safe,'constraints':conf,'items':personal,
+                        **({'required_quantity':required_quantity} if required_quantity is not None else {})})
     full=commerce.catalog(db);counts=Counter(d['id'] for r in full for d in r['dishes'])
     if any(counts[d]!=1 for d in selected):raise groups.GroupConflict('Catalog facts unavailable.')
     catalog=[]
@@ -701,6 +739,8 @@ def verify(e):
                 if any(s['member_id']==member['member_id'] for s in selection['shares']):slots.append({'quantity':selection['quantity'],'requirements':{}});assigned.append(selection['dish_id'])
             restaurants.update(index[d][0]['id'] for d in assigned)
             conf=member['constraints'];user=member['policy'];budget=conf['budget_paise'] if conf['budget_paise'] is not None else user['budget']*100
+            if not shared.verified_quantity(member.get('required_quantity'),sum(i['quantity'] for i in personal),
+                                            member['member_id'] in costs):return False
             if type(budget) is not int or personal_cost+costs[member['member_id']]>budget:return False
             if slots and allocation_verifier.verify(user,{**conf,'budget_paise':10**15},catalog,slots,assigned,allow_multiple_restaurants=e['allow_multiple_restaurants'])['status']!='VERIFIED':return False
         if physical>20 or (len(restaurants)>1 and not e['allow_multiple_restaurants']):return False

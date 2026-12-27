@@ -34,7 +34,7 @@ class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
         session={'history':[],'token':'fixture'}
         with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}), \
              patch.object(genie.httpx,'AsyncClient',return_value=client):
-            turn=genie.groq_turn('Suggest something',session,mcp)
+            turn=genie.groq_turn('Compare two styles of savory snacks',session,mcp)
             first=await asyncio.wait_for(anext(turn),3)
             self.assertEqual(first[0],'provider_draft');self.assertFalse(release.is_set())
             release.set();events=[item async for item in turn]
@@ -84,7 +84,7 @@ class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
         client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=stream)))
         mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
         with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}),patch.object(genie.httpx,'AsyncClient',return_value=client):
-            turn=genie.groq_turn('Suggest something',{'history':[],'token':'fixture'},mcp)
+            turn=genie.groq_turn('Compare two styles of savory snacks',{'history':[],'token':'fixture'},mcp)
             self.assertEqual((await asyncio.wait_for(anext(turn),3))[0],'provider_draft')
             await turn.aclose()
         self.assertTrue(stream.closed)
@@ -96,7 +96,7 @@ class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
         mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[SimpleNamespace(name='add_to_cart',description='',inputSchema={'type':'object'})])))
         calls=AsyncMock()
         with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}),patch.object(genie.httpx,'AsyncClient',return_value=client),patch.object(genie,'call',calls):
-            events=[event async for event in genie.groq_turn('Suggest something',{'history':[],'token':'fixture'},mcp)]
+            events=[event async for event in genie.groq_turn('Compare two styles of savory snacks',{'history':[],'token':'fixture'},mcp)]
         self.assertIn('provider_draft',[kind for kind,_ in events]);self.assertIn('error',[kind for kind,_ in events])
         calls.assert_not_awaited()
 
@@ -105,10 +105,35 @@ class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
         client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=stream)))
         mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
         with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}),patch.object(genie.httpx,'AsyncClient',return_value=client):
-            events=[event async for event in genie.groq_turn('Suggest something',{'history':[],'token':'fixture'},mcp)]
+            events=[event async for event in genie.groq_turn('Compare two styles of savory snacks',{'history':[],'token':'fixture'},mcp)]
         kinds=[kind for kind,_ in events]
         self.assertLess(kinds.index('provider_draft'),kinds.index('provider_draft_clear'))
         self.assertIn('error',kinds)
+
+    async def test_budgeted_interrupted_stream_records_unknown_and_starts_no_tool(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from backend import workflow_context
+        with tempfile.TemporaryDirectory() as folder:
+            database=str(Path(folder)/'attempts.sqlite3')
+            migration=Path(__file__).resolve().parents[1]/'migrations'/'015_workflow_leases.sql'
+            with sqlite3.connect(database) as db:db.executescript(migration.read_text())
+            execution=workflow_context.Workflow.start(1,observed_token_limit=10000,estimated_token_limit=20000)
+            execution.journal_path=database;execution.journal_session='fixture-session'
+            stream=Pieces([frame({'content':'These are tentative considerations for your request. '*6})])
+            client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=stream)))
+            mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
+            calls=AsyncMock(); marker=workflow_context.CURRENT.set(execution)
+            try:
+                with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}),patch.object(genie.httpx,'AsyncClient',return_value=client),patch.object(genie,'call',calls):
+                    events=[event async for event in genie.groq_turn('Compare two styles of savory snacks',{'history':[],'token':'fixture'},mcp)]
+            finally:workflow_context.CURRENT.reset(marker)
+            kinds=[kind for kind,_ in events]
+            self.assertIn('provider_draft',kinds);self.assertIn('provider_draft_clear',kinds);self.assertIn('error',kinds)
+            calls.assert_not_awaited()
+            with sqlite3.connect(database) as db:
+                self.assertEqual(db.execute('SELECT state FROM provider_attempts_v1').fetchall(),[('USAGE_UNKNOWN',)])
 
 if __name__=='__main__':unittest.main()
 
@@ -126,10 +151,12 @@ class ProviderStreamHTTPTest(unittest.TestCase):
             tmp=Path(folder); release=tmp/'release'; database=tmp/'app.sqlite3'
             with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
             base=f'http://127.0.0.1:{port}'; bootstrap=tmp/'server.py'
-            bootstrap.write_text('''import asyncio,json,os,uvicorn\nfrom pathlib import Path\nfrom fastapi.responses import StreamingResponse\nfrom backend.app import app\nfrom backend import chat_sse,groq\nchat_sse.HEARTBEAT_SECONDS=.05\ngroq.COMPLETIONS_URL=os.environ['TEST_BASE']+'/test/provider'\n@app.post('/test/provider')\nasync def provider():\n async def chunks():\n  obj={'choices':[{'index':0,'delta':{'content':'Here is a tentative idea for your consideration. '*6},'finish_reason':None}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\n'\n  for _ in range(200):\n   if Path(os.environ['TEST_RELEASE']).exists():break\n   await asyncio.sleep(.05)\n  obj={'choices':[{'index':0,'delta':{'content':'Please tell me more.'},'finish_reason':'stop'}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\ndata: [DONE]\\n\\n'\n return StreamingResponse(chunks(),media_type='text/event-stream')\napp.router.routes.insert(0,app.router.routes.pop())\nuvicorn.run(app,host='127.0.0.1',port=%d,ws='none',access_log=False)\n'''%port)
+            bootstrap.write_text('''import asyncio,json,os,uvicorn\nfrom pathlib import Path\nfrom fastapi.responses import StreamingResponse\nfrom backend.app import app\nfrom backend import chat_sse,groq\nchat_sse.HEARTBEAT_SECONDS=.05\ngroq.COMPLETIONS_URL=os.environ['TEST_BASE']+'/test/provider'\n@app.post('/test/provider')\nasync def provider():\n async def chunks():\n  obj={'choices':[{'index':0,'delta':{'content':'Here is a tentative idea for your consideration. '*6},'finish_reason':None}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\n'\n  for _ in range(200):\n   if Path(os.environ['TEST_RELEASE']).exists():break\n   await asyncio.sleep(.05)\n  obj={'choices':[{'index':0,'delta':{'content':'Please tell me more.'},'finish_reason':'stop'}]}\n  usage={'choices':[],'usage':{'prompt_tokens':12,'completion_tokens':8}}\n  yield 'data: '+json.dumps(obj)+'\\n\\ndata: '+json.dumps(usage)+'\\n\\ndata: [DONE]\\n\\n'\n return StreamingResponse(chunks(),media_type='text/event-stream')\napp.router.routes.insert(0,app.router.routes.pop())\nuvicorn.run(app,host='127.0.0.1',port=%d,ws='none',access_log=False)\n'''%port)
             env={**os.environ,'TWIGGY_DEV_DB':str(database),'TWIGGY_MCP_URL':base+'/mcp',
                  'TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture-only','GROQ_MODEL':'fixture-only',
-                 'TWIGGY_GROQ_STREAMING':'1','NO_PROXY':'127.0.0.1,localhost','TEST_BASE':base,'TEST_RELEASE':str(release)}
+                 'TWIGGY_GROQ_STREAMING':'1','TWIGGY_WORKFLOW_OBSERVED_TOKEN_LIMIT':'10000',
+                 'TWIGGY_WORKFLOW_ESTIMATED_TOKEN_LIMIT':'20000',
+                 'NO_PROXY':'127.0.0.1,localhost','TEST_BASE':base,'TEST_RELEASE':str(release)}
             env['PYTHONPATH']=str(root)+os.pathsep+env.get('PYTHONPATH','')
             process=subprocess.Popen([sys.executable,str(bootstrap)],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             try:
@@ -155,6 +182,10 @@ class ProviderStreamHTTPTest(unittest.TestCase):
                     self.assertIn('provider_draft_clear',events,frames);self.assertIn('done',events)
                     self.assertLess(events.index('provider_draft'),events.index('provider_draft_clear'))
                     self.assertGreaterEqual(heartbeats,2)
+                    import sqlite3
+                    with sqlite3.connect(database) as db:
+                        self.assertEqual(db.execute('SELECT state,reported_input,reported_output FROM provider_attempts_v1').fetchall(),
+                                         [('REPORTED',12,8)])
             finally:
                 process.terminate()
                 try:process.wait(timeout=10)

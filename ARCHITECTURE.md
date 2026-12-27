@@ -37,9 +37,11 @@ sequenceDiagram
 
 The backend verifies identity, cart state, expiry, dietary requirements and
 budget rather than trusting model text. Unknown placement outcomes require
-reconciliation instead of a blind retry. The production token budget currently
-precludes verified progressive provider text; tool activity and tracking have
-separate streaming paths. Full current-release integration remains pending.
+reconciliation instead of a blind retry. The integrated candidate permits
+provisional provider text with token limits enabled; controlled tests verify
+durable reported and unknown usage, while live Groq streaming remains unverified.
+Tool activity and tracking have separate streaming paths. Full external
+integrated-release acceptance remains pending.
 
 ### Data and trust boundaries
 
@@ -80,9 +82,9 @@ The server must not blindly retry a potentially committed placement. The
 simulator derives tracking progress from persisted order state and time, not
 from a real delivery feed. Production uses one application worker: SQLite
 keeps deployment and recovery manageable but serializes writes, and admission
-limits are per process rather than a distributed quota. Further V64 intent
-assurance and decision-evidence changes are pending final integration and are
-not represented here as deployed.
+limits are per process rather than a distributed quota. V64 intent assurance
+and decision-evidence changes are present in the integrated candidate; final
+deployment acceptance is still pending.
 
 ## Historical implementation notes
 

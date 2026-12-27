@@ -5,7 +5,7 @@ from contextlib import closing
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from backend import compound_cart, food_continuation, proposals, request_intelligence
+from backend import compound_cart, discovery_clarification, food_continuation, proposals, request_intelligence
 from backend.dev_api import connect
 
 TTL = 1800
@@ -78,6 +78,7 @@ class PendingIntent(BaseModel):
     quantity: QuantityQuestion | None = None
     compound_review: CompoundReview | None = None
     replacement: ReplacementQuestion | None = None
+    discovery: discovery_clarification.PendingDiscovery | None = None
 
 
 def capture(session, fingerprint):
@@ -108,8 +109,11 @@ def capture(session, fingerprint):
     replacement = session.get('pending_replacement')
     if replacement and (replacement.deadline<=wall or replacement.fingerprint!=fingerprint):
         replacement=None
+    discovery = session.get('pending_discovery')
+    if discovery and (discovery.deadline <= wall or discovery.fingerprint != fingerprint):
+        discovery = None
     return PendingIntent(budget=budget,recommendations=recommendations,quantity=quantity,
-                         compound_review=review,replacement=replacement)
+                         compound_review=review,replacement=replacement,discovery=discovery)
 
 
 def _setup(db):
@@ -155,7 +159,7 @@ def save(path, uid, expected_revision, history, *, intent=None, expected_fingerp
     stamp = time.time() if now is None else now
     history = _history(history)
     payload = history
-    if intent is not None and (intent.budget or intent.recommendations or intent.quantity or intent.compound_review or intent.replacement):
+    if intent is not None and any(getattr(intent, field) is not None for field in PendingIntent.model_fields):
         payload = {'history': history, 'intent': intent.model_dump(mode='json')}
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError('Invalid revision')

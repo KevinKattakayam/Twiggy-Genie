@@ -77,11 +77,13 @@ def build(owner, revision, cart_version, slots, assignment, *, decisions=()):
         raise ValueError('Invalid graph revision or owner.')
     nodes=[{'id':'account','type':'account_policy'},
            {'id':'order','type':'order_requirements'},
+           {'id':'basket_budget','type':'shared_budget'},
            {'id':'basket','type':'basket_decision'},
            {'id':'checkout','type':'checkout_guard'}]
     edges=[{'source':'checkout','target':'basket','type':'depends_on'},
            {'source':'basket','target':'account','type':'depends_on'},
-           {'source':'basket','target':'order','type':'depends_on'}]
+           {'source':'basket','target':'order','type':'depends_on'},
+           {'source':'basket','target':'basket_budget','type':'depends_on'}]
     slot_ids=[s['id'] for s in slots]
     if len(set(slot_ids))!=len(slot_ids) or set(slot_ids)!=set(assignment):
         raise ValueError('Incomplete allocation graph.')
@@ -113,7 +115,7 @@ def build(owner, revision, cart_version, slots, assignment, *, decisions=()):
             edges.extend([{'source':node['id'],'target':evidence,'type':'depends_on'},
                           {'source':evidence,'target':'basket','type':'depends_on'}])
     for node in nodes: node['owner']=owner
-    graph={'version':1,'owner':owner,'meal_revision':revision,'cart_version':cart_version,
+    graph={'version':2,'owner':owner,'meal_revision':revision,'cart_version':cart_version,
            'nodes':sorted(nodes,key=lambda n:n['id']),
            'edges':sorted(edges,key=lambda e:(e['source'],e['type'],e['target']))}
     validate(graph)
@@ -121,6 +123,8 @@ def build(owner, revision, cart_version, slots, assignment, *, decisions=()):
 
 
 def validate(graph):
+    if type(graph.get('version')) is not int or graph['version'] not in (1,2):
+        raise ValueError('Unsupported intent graph version.')
     nodes=graph['nodes']; ids=[n['id'] for n in nodes]; known=set(ids)
     if len(ids)!=len(known): raise ValueError('Duplicate graph node.')
     if any(n.get('owner')!=graph['owner'] for n in nodes): raise ValueError('Cross-owner graph node.')
@@ -158,6 +162,10 @@ def validate(graph):
             if node.get('has_verification') and (node['id'],'depends_on','evidence:'+node['id']) not in seen:
                 raise ValueError('Missing decision evidence.')
     required={('checkout','depends_on','basket'),('basket','depends_on','account'),('basket','depends_on','order')}
+    if graph['version']==2 or 'basket_budget' in kinds:
+        if kinds.get('basket_budget')!='shared_budget':
+            raise ValueError('Invalid shared budget dependency.')
+        required.add(('basket','depends_on','basket_budget'))
     for node in nodes:
         if node['type']!='assignment': continue
         if not node['id'].startswith('assignment:') or not isinstance(node.get('dish_id'),str):
@@ -207,6 +215,100 @@ def affected(graph, changed, *, owner=None, meal_revision=None, cart_version=Non
 def serialize(graph):
     validate(graph)
     return json.dumps(graph,sort_keys=True,separators=(',',':'))
+
+
+def fact_digest(value):
+    return sha256(json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+
+
+def catalog_facts(catalog, ids):
+    """Project actual listings and their restaurant evidence by dish identity."""
+    ids=set(ids)
+    facts={}
+    ambiguous=set()
+    for restaurant in catalog:
+        for dish in restaurant['dishes']:
+            key=dish['id']
+            if key not in ids:
+                continue
+            if key in facts:
+                ambiguous.add(key)
+            facts[key]={
+                'restaurant_id':restaurant['id'],
+                'digest':fact_digest([{k:v for k,v in restaurant.items() if k!='dishes'},dish]),
+            }
+    return {key: None if key in ambiguous else facts.get(key) for key in sorted(ids)}
+
+
+def allocation_facts(user, conf, slots, assignment, catalog):
+    """Keep field-level constraint evidence without retaining private values."""
+    scoped={
+        'account':{key:value for key,value in user.items() if key!='budget'},
+        'order':{key:value for key,value in conf.items() if key not in {'version','budget_paise'}},
+        'basket_budget':{'profile_budget':user.get('budget'),'request_budget':conf.get('budget_paise')},
+    }
+    for slot in slots:
+        sid=slot['id']
+        scoped['requirement:'+sid]=slot.get('requirements') or {}
+        scoped['slot:'+sid]={'quantity':slot['quantity'],'dish_id':slot.get('dish_id')}
+        scoped['lock:'+sid]={'locked':slot['locked']}
+    return {
+        'constraints':{node:{key:fact_digest(value) for key,value in fields.items()}
+                       for node,fields in scoped.items()},
+        'listings':catalog_facts(catalog,assignment.values()),
+    }
+
+
+def changed_fields(previous, current):
+    return sorted(key for key in previous.keys() | current.keys()
+                  if key not in previous or key not in current or previous[key]!=current[key])
+
+
+def listing_changes(db, previous, current, before_catalog, after_catalog):
+    """Return changed listing identities, including changes later reverted."""
+    from backend import catalog_revision
+    changes={key:['listing'] for key in changed_fields(previous,current)}
+    for key,value in current.items():
+        if value is None:
+            changes[key]=['listing_unavailable_or_ambiguous']
+    if before_catalog==after_catalog and after_catalog is not None:
+        return changes
+    # Bound synchronous history reads and never infer unchanged evidence from
+    # matching current values outside the retained slice.
+    distance=(after_catalog['revision']-before_catalog['revision']
+              if after_catalog and before_catalog else -1)
+    history=(catalog_revision.changes_between(db,before_catalog,after_catalog)
+             if 0<distance<=256 else None)
+    if history is None:
+        for key in current:
+            changes.setdefault(key,[]).append('history_unavailable')
+    else:
+        for entry in history:
+            for kind, identity, field in entry['details']:
+                if kind=='catalog' and field!='candidate_order' or kind not in {'catalog','dish','restaurant'}:
+                    for key in current:
+                        changes.setdefault(key,[]).append('unclassified_catalog_change')
+                    continue
+                for key,fact in current.items():
+                    if (kind=='dish' and identity==key or
+                            kind=='restaurant' and fact and identity==fact['restaurant_id']):
+                        changes.setdefault(key,[]).append(field)
+    return changes
+
+
+def allocation_changes(db, graph, previous, current, before_catalog, after_catalog):
+    """Propagate actual facts plus intervening ledger changes through assignments."""
+    changes={}
+    for node, fields in current['constraints'].items():
+        changed=changed_fields(previous['constraints'].get(node,{}),fields)
+        if changed:
+            changes[node]=changed
+    changes.update({'catalog:'+key:fields for key,fields in listing_changes(
+        db,previous['listings'],current['listings'],before_catalog,after_catalog).items()})
+    return {
+        'changed':{node:sorted(set(fields)) for node,fields in changes.items()},
+        'affected':affected(graph,changes),
+    }
 
 
 def recommendation_evidence_graph(owner, context, candidates, catalog):

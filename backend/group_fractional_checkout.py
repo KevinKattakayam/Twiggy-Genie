@@ -69,9 +69,14 @@ def _capture(db,uid,group_id,revision,*,now=None):
         selected.update(i['dish_id'] for i in personal)
         user=commerce.profile(db,member_uid);conf=commerce.settings(db,member_uid)
         own=groups._requirements(db,member_uid,group_id)
+        required_quantity=None
         if own['revision']:
             state,_=groups._validated_requirements(own['values'],own['revision']);effective=request_intelligence.compose(user,conf,state)
-            if effective['status']!='READY' or effective['quantity'] is not None:raise groups.GroupConflict('Participant requirements need review.')
+            required_quantity=effective['quantity']
+            has_share=any(s['member_id']==member_id for s in quote['shares'])
+            if effective['status']!='READY' or not shared.verified_quantity(
+                    required_quantity,sum(item['quantity'] for item in personal),has_share):
+                raise groups.GroupConflict('Participant requirements need review.')
             levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
             if effective['diet_requirements']:conf['request_diet']=max(effective['diet_requirements'],key=lambda x:levels[x])
             conf['request_allergens']=effective['allergens']
@@ -79,7 +84,8 @@ def _capture(db,uid,group_id,revision,*,now=None):
         if budget is not None:conf['budget_paise']=min(budget,conf['budget_paise'] if conf['budget_paise'] is not None else user['budget']*100)
         safe_user={k:user.get(k) for k in ('diet','allergens','budget','city')}
         safe_user.update({k:user.get(k) if conf.get('max_eta_minutes') is not None else None for k in ('latitude','longitude')})
-        members.append({'member_id':member_id,'user_id':member_uid,'policy':safe_user,'constraints':conf,'items':personal})
+        members.append({'member_id':member_id,'user_id':member_uid,'policy':safe_user,'constraints':conf,'items':personal,
+                        **({'required_quantity':required_quantity} if required_quantity is not None else {})})
     occurrences=Counter(d['id'] for r in full for d in r['dishes'])
     if any(occurrences[d]!=1 for d in selected):raise groups.GroupConflict('Catalog facts unavailable.')
     catalog=[]
@@ -144,6 +150,8 @@ def verify(e):
             if member['member_id'] in allocations:slots.append({'quantity':qty,'requirements':{}});assignment.append(identifier)
             restaurants.update(index[d][0]['id'] for d in assignment)
             conf=member['constraints'];user=member['policy']
+            if not shared.verified_quantity(member.get('required_quantity'),sum(i['quantity'] for i in personal),
+                                            member['member_id'] in allocations):return False
             budget=conf.get('budget_paise') if conf.get('budget_paise') is not None else user['budget']*100
             if type(budget) is not int or personal_cost+allocations.get(member['member_id'],0)>budget:return False
             if slots:

@@ -17,10 +17,11 @@ EXCLUDED_DOCS={'docs/ORGANIZER_DATA.md','docs/RELEASE_CANDIDATE_2026-12-22.md'}
 FIXTURES=('data/fixtures/restaurants.json','data/fixtures/independent_catalog/README.md',
           'data/fixtures/independent_catalog/restaurants.json','data/fixtures/independent_catalog/dishes.json',
           'data/fixtures/independent_catalog/mapping.json')
+SCREENSHOTS=('docs/screenshots/desktop-home.png','docs/screenshots/mobile-home.png')
 
 
 def paths():
-    selected={Path(name) for name in ROOT_FILES+FIXTURES}
+    selected={Path(name) for name in ROOT_FILES+FIXTURES+SCREENSHOTS}
     for root,suffixes in SCOPES.items():
         for path in (ROOT/root).rglob('*'):
             rel=path.relative_to(ROOT)

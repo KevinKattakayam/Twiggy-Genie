@@ -12,7 +12,9 @@ _ALIASES = {
     'groundnuts': 'peanut', 'moongphali': 'peanut', 'mungfali': 'peanut',
     'moong phali': 'peanut', 'mung phali': 'peanut', 'moongfali': 'peanut',
     'dairy': 'milk', 'milk': 'milk', 'cashew': 'cashew', 'cashews': 'cashew',
-    'kaju': 'cashew', 'eggs': 'egg', 'egg': 'egg',
+    'kaju': 'cashew', 'काजू': 'cashew', 'eggs': 'egg', 'egg': 'egg', 'अंडा': 'egg',
+    'मूंगफली': 'peanut', 'मूँगफली': 'peanut', 'दूध': 'milk', 'doodh': 'milk',
+    'sesame': 'sesame', 'sesame seeds': 'sesame', 'तिल': 'sesame', 'til': 'sesame',
 }
 
 @dataclass(frozen=True)

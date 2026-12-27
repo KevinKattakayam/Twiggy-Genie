@@ -20,6 +20,11 @@ function providerLabel(provider) {
   const money = n => n == null ? 'Unavailable' : `₹${(n / 100).toFixed(n % 100 ? 2 : 0)}`;
   const node = (tag, text, cls) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; };
   const announce = text => { $('status').textContent = text; };
+  const decisionExecutionText = verification => {
+    if (verification.execution === 'CART_CHANGE_COMMITTED') return 'The reviewed allocation was applied to the cart.';
+    if (verification.execution === 'OUTCOME_EVIDENCE_UNAVAILABLE') return 'The recorded cart change could not be verified.';
+    return 'This receipt does not establish a committed cart change.';
+  };
   const post = async (path, body = {}) => {
     let response;
     try { response = await fetch('/api/genie/' + path, {method:'POST',headers:{'Content-Type':'application/json','X-Twiggy-Request':'1'},body:JSON.stringify(body)}); }
@@ -309,7 +314,7 @@ function providerLabel(provider) {
         const allergenLabel=node('label','Additional exclusions, comma separated');
         const allergens=node('input'); allergens.value=(req.allergens || []).join(', '); allergens.maxLength=200; allergenLabel.append(allergens);
         const budgetLabel=node('label','Meal subtotal limit ₹');
-        const budget=node('input'); budget.type='number'; budget.min='0'; budget.step='1'; budget.value=req.budget_paise == null ? '' : String(req.budget_paise/100); budgetLabel.append(budget);
+        const budget=node('input'); budget.type='number'; budget.min='0'; budget.max='10000000'; budget.step='0.01'; budget.value=req.budget_paise == null ? '' : String(req.budget_paise/100); budgetLabel.append(budget);
         const save=node('button','Apply meal requirements','secondary'); save.type='submit';
         reqForm.append(dietLabel,kindLabel,allergenLabel,budgetLabel,save);
         reqForm.onsubmit=async event => {
@@ -318,7 +323,7 @@ function providerLabel(provider) {
             const review=await post('meal-intent/review/batch',{expected_revision:intent.revision,expected_cart_version:version,
               operations:[{expected_revision:intent.revision,operation:'set_requirements',slot_id:slot.id,
               requirements:{diet:diet.value || null,required_kind:kind.value || null,allergens:allergens.value.split(',').map(x=>x.trim()).filter(Boolean),
-                budget_paise:budget.value === '' ? null : Number(budget.value)*100,
+                budget_paise:budget.value === '' ? null : Math.round(Number(budget.value)*100),
                 min_spice_level:req.min_spice_level ?? null,max_spice_level:req.max_spice_level ?? null}}]});
             showMealBatchReview(review); announce('Review the meal requirement change before applying it.');
           } catch(error) { announce(error.message); save.disabled=false; }
@@ -361,25 +366,29 @@ function providerLabel(provider) {
         SUPERSEDED:'Meal requirements changed; review the allocation before checkout.',
         UNAVAILABLE:'Meal allocation cannot currently be verified.'};
       section.append(node('p', labels[allocation.status] || 'Meal allocation status is unavailable.', 'fine'));
+      const retained=allocation.dependencies?.preserved_slots;
+      if (allocation.status!=='CONSISTENT' && retained?.length) {
+        section.append(node('p','Selections with unchanged evidence: '+retained.join(', ')+'.','fine'));
+      }
       const plan = node('button', 'Review a complete meal basket', 'secondary');
       plan.type = 'button';
       plan.onclick = async () => {
         plan.disabled = true;
         try {
+          if (allocation.status !== 'NONE') {
+            await requestProposal('meal_repair', null, version, false, {meal_revision:intent.revision});
+            return;
+          }
           const ids = [...new Set(mealChoices.map(d => d.id))].slice(0,20);
           if (!ids.length) { announce('Search for dishes first, then review your meals.'); return; }
           const candidates = Object.fromEntries(intent.slots.map(slot => [slot.id,
             [...new Set([...(slot.locked && slot.dish_id ? [slot.dish_id] : []), ...ids])].slice(0,20)]));
-          if (allocation.status === 'NONE') {
-            const draft = await post('meal-intent/plan', {expected_revision:intent.revision, candidates});
-            if (draft.status !== 'FEASIBLE' || draft.verification?.status !== 'VERIFIED') {
-              await requestProposal('meal_allocation',null,version,true,{meal_revision:intent.revision,meal_candidates:candidates},{...draft,proposals:[]}); return;
-            }
-            const meal_assignment = Object.fromEntries(intent.slots.map((slot,index) => [slot.id,draft.slot_assignments[index]]));
-            await requestProposal('meal_allocation', null, draft.cart_version, false, {meal_revision:intent.revision, meal_assignment,meal_candidates:candidates});
-          } else {
-            await requestProposal('meal_repair', null, version, false, {meal_revision:intent.revision, meal_candidates:candidates});
+          const draft = await post('meal-intent/plan', {expected_revision:intent.revision, candidates});
+          if (draft.status !== 'FEASIBLE' || draft.verification?.status !== 'VERIFIED') {
+            await requestProposal('meal_allocation',null,version,true,{meal_revision:intent.revision,meal_candidates:candidates},{...draft,proposals:[]}); return;
           }
+          const meal_assignment = Object.fromEntries(intent.slots.map((slot,index) => [slot.id,draft.slot_assignments[index]]));
+          await requestProposal('meal_allocation', null, draft.cart_version, false, {meal_revision:intent.revision, meal_assignment,meal_candidates:candidates});
         } catch (error) { announce(error.message); }
         finally { plan.disabled = false; }
       };
@@ -760,7 +769,7 @@ function providerLabel(provider) {
     if(edit.quantity != null) card.append(node('p','New portions: '+edit.quantity));
     if(edit.dish_id) card.append(node('p','Selected catalog item: '+edit.dish_id));
     if(edit.requirements) {
-      const r=edit.requirements;
+      const r={...(before?.requirements || {}), ...edit.requirements};
       card.append(node('p','Requested diet: '+(r.diet || 'none')+' · required class: '+(r.required_kind || 'none')+' · exclusions: '+((r.allergens || []).join(', ') || 'none')+
         ' · meal subtotal limit: '+(r.budget_paise == null ? 'none' : money(r.budget_paise))+
         ' · listed spice: '+(r.min_spice_level == null && r.max_spice_level == null ? 'none' : (r.min_spice_level ?? 1)+'–'+(r.max_spice_level ?? 5)+'/5'),'fine'));
@@ -802,6 +811,14 @@ function providerLabel(provider) {
     for (const slot of review.before.slots) card.append(node('p',describe(slot),'fine'));
     card.append(node('p','Proposed meals:'));
     for (const slot of review.after.slots) card.append(node('p',describe(slot),'fine'));
+    for (const item of review.after.draft_selection_impact || []) {
+      const name=(review.selected_names || {})[item.dish_id] || item.dish_id;
+      const outcome=item.status==='LOCKED_CONFLICT' ? 'stays locked and needs review' : 'will be cleared from this draft';
+      card.append(node('p',item.slot_id+': '+name+' '+outcome+'. '+item.verification.reasons.join(', '),'fine'));
+    }
+    const draftBasket=review.after.draft_basket_verification;
+    if (draftBasket && draftBasket.status!=='VERIFIED')
+      card.append(node('p','The draft choices need review as a basket. '+draftBasket.reasons.join(', '),'fine'));
     card.append(node('p','Proposed order budget: '+(review.after.budget_paise == null ? 'profile default' : money(review.after.budget_paise))+
       ' · current-order exclusions: '+((review.after.request_allergens || []).join(', ') || 'none'),'fine'));
     if (review.after.impact) {
@@ -985,6 +1002,11 @@ function providerLabel(provider) {
   async function requestProposal(kind, slots, expectedCartVersion = null, boundedChoices = false, extra = {}, existingResult = null) {
     try {
       const result = existingResult || await post('proposals', {kind, slots, expected_cart_version:expectedCartVersion, ...extra});
+      if (Number.isInteger(result.meal_revision)) extra = {...extra,meal_revision:result.meal_revision};
+      if (kind === 'meal_repair' && result.discovery) {
+        extra = {...extra, meal_candidates:result.discovery.slot_candidates};
+        boundedChoices ||= result.discovery.truncated || !result.search_complete;
+      }
       const root = $('proposal');
       root.replaceChildren(node('h2', kind === 'alternatives' ? 'Possible limit changes' : 'Review basket'));
       root.hidden = false;
@@ -1207,7 +1229,8 @@ function providerLabel(provider) {
           evidence.onclick=async()=>{evidence.disabled=true;try {
             const receipt=await post('meal-intent/receipt',{expected_revision:extra.meal_revision,assignment:review.meal_assignment});
             const details=node('details');details.open=true;details.append(node('summary','Decision evidence'));
-            details.append(node('p',`Captured requirements and listed catalog facts: ${receipt.verification.status.replaceAll('_',' ').toLowerCase()}. State: ${receipt.verification.freshness.toLowerCase()}.`,'fine'));
+            details.append(node('p',`Captured requirements and listed catalog facts: ${receipt.verification.status.replaceAll('_',' ').toLowerCase()}. State: ${(receipt.verification.freshness || 'unavailable').toLowerCase()}.`,'fine'));
+            details.append(node('p',decisionExecutionText(receipt.verification),'fine'));
             details.append(node('p','Save this decision reference to retrieve the evidence later:','fine'),node('code',receipt.receipt_id,'receipt-reference'));
             details.append(node('p','This unsigned evidence does not establish authenticity or approve a basket or order.','fine'));
             const open=node('button','Open saved-evidence search','secondary'); open.type='button';
@@ -1244,11 +1267,19 @@ function providerLabel(provider) {
 
           }
           const names = new Map([...review.before.items, ...review.snapshot.items].map(item => [item.dish_id,item.name]));
+          const repairReason={availability:'listing unavailable',dish_missing:'listing missing',
+            dish_identity_ambiguous:'listing identity unclear',slot_budget:'meal budget exceeded',
+            per_item_budget:'per-item budget exceeded',spice:'spice limit not met',
+            DIET_MISMATCH:'diet requirement not met',JAIN_NOT_CONFIRMED:'Jain suitability unconfirmed',
+            ALLERGEN_MATCH:'listed allergen conflicts with restrictions',ALLERGEN_DATA_UNKNOWN:'allergen information missing',
+            eta_limit:'delivery estimate exceeds the limit',eta_unknown:'delivery estimate unavailable'};
           for (const slot of review.slot_impact) {
             const old = names.get(slot.before) || (slot.before ? 'Previous selection' : 'None');
-            const next = names.get(slot.after) || 'Selected dish';
+            const next = names.get(slot.after) || (slot.after ? 'Selected dish' : 'Removed');
             const portions=slot.quantity_delta ? `${slot.before_quantity} → ${slot.quantity}` : String(slot.quantity);
-            card.append(node('p', `${slot.slot_id}: ${old} → ${next} · ${portions} portion(s)${slot.locked ? ' · locked' : ''}`, 'fine'));
+            const issues=(slot.before_check?.reasons || []).map(reason=>repairReason[reason]).filter(Boolean);
+            const why=issues.length ? ` · Previous selection: ${issues.join(', ')}` : '';
+            card.append(node('p', `${slot.slot_id}: ${old} → ${next} · ${portions} portion(s)${slot.locked ? ' · locked' : ''}${why}`, 'fine'));
           }
           card.append(node('p', 'Food subtotal only; fees and taxes are not modelled. Applying this basket requires your approval.', 'fine'));
         }
@@ -1353,6 +1384,7 @@ function providerLabel(provider) {
         card.append(node('p', 'Development catalog. Fees and taxes are not modelled. Kitchen cross-contact cannot be ruled out.', 'fine'));
         const approve = node('button', kind === 'alternatives' ? 'Accept this limit change' : 'Replace cart with this basket', 'primary');
         approve.onclick = async () => {
+          const decisionScope=currentCartScope;
           approve.disabled = true;
           try {
             const applied = await post('proposals/apply', {proposal_id: proposal.proposal_id});
@@ -1360,6 +1392,25 @@ function providerLabel(provider) {
             root.hidden = true;
             $('preview').hidden = true;
             announce(applied.status === 'OK' ? (kind === 'alternatives' ? 'Limit changed. No item was added. Review a fresh preview before ordering.' : 'Cart updated. Review a fresh preview before ordering.') : applied.message);
+            if (applied.status==='OK' && decisionScope===currentCartScope && (kind==='meal_allocation' || kind==='meal_repair')
+                && review.meal_assignment && Number.isInteger(extra.meal_revision)) {
+              const saved=$('receipt-result'), save=node('button','Save applied meal evidence','secondary');
+              save.type='button';
+              save.onclick=async()=>{
+                if (decisionScope!==currentCartScope) return;
+                save.disabled=true;
+                try {
+                  const receipt=await post('meal-intent/receipt',{expected_revision:extra.meal_revision,assignment:review.meal_assignment});
+                  if (decisionScope!==currentCartScope || !save.isConnected) return;
+                  $('receipt-id').value=receipt.receipt_id;
+                  saved.replaceChildren(node('p',decisionExecutionText(receipt.verification),'fine'),
+                    node('code',receipt.receipt_id,'receipt-reference'));
+                } catch (error) { announce(error.message); }
+                finally { save.disabled=false; }
+              };
+              saved.replaceChildren(save);
+              $('receipt-recovery').open=true;
+            }
           } catch (error) {
             root.hidden = true;
             announce(error.message);
@@ -1768,6 +1819,7 @@ function providerLabel(provider) {
       const check=value.verification, payload=value.receipt.payload;
       root.append(node('p','Captured evidence: '+String(check.status || 'unavailable').replaceAll('_',' ').toLowerCase()+'.','fine'));
       root.append(node('p','Current-state comparison: '+String(check.freshness || 'not checked').replaceAll('_',' ').toLowerCase()+'.','fine'));
+      root.append(node('p',decisionExecutionText(check),'fine'));
       if (Number.isInteger(payload.food_subtotal_paise)) root.append(node('p','Captured food subtotal: '+money(payload.food_subtotal_paise)+'.','fine'));
       root.append(node('p','This unsigned historical evidence is not a signature, current approval, or permission to place an order.','fine'));
       const captured=node('details'); captured.append(node('summary','Inspect captured evidence'));
@@ -2129,6 +2181,23 @@ function providerLabel(provider) {
     const trackingStatus = node('p', 'Status updates automatically while this page is open.', 'fine');
     trackingStatus.setAttribute('role', 'status');
     const timeline = node('ol');
+    const evidenceStatus = node('p', undefined, 'fine');
+    function renderDecisionEvidence(evidence) {
+      if (!evidence || evidence.status==='NOT_CAPTURED') {
+        evidenceStatus.hidden=true;
+        return;
+      }
+      evidenceStatus.hidden=false;
+      if (evidence.status==='VERIFIED_AGAINST_REVIEWED_CHECKOUT') {
+        const placement=evidence.approval==='EXACT_TOTAL_ACKNOWLEDGED'
+          ? 'The recorded order matches the checkout with the confirmed total.'
+          : 'The recorded order matches the reviewed checkout.';
+        evidenceStatus.textContent=evidence.execution==='CANCELLED' ? placement+' Cancellation is recorded.' : placement;
+      } else {
+        evidenceStatus.textContent='The checkout evidence could not be verified.';
+      }
+    }
+    renderDecisionEvidence(order.decision_evidence);
     timeline.setAttribute('aria-label', 'Simulated order timeline');
     function renderTimeline(entries) {
       timeline.replaceChildren();
@@ -2156,6 +2225,7 @@ function providerLabel(provider) {
           return;
         }
         if (automatic && result.data.state === order.state) {
+          renderDecisionEvidence(result.data.decision_evidence);
           trackingStatus.textContent = 'Status updates automatically while this page is open.';
           return;
         }
@@ -2189,7 +2259,7 @@ function providerLabel(provider) {
       await updateStatus('track');
     }catch(_){announce('Cancellation outcome is unavailable. Check again before retrying.');}finally{recoverCancel.disabled=false;}};
     actions.append(refresh,cancel,recoverCancel);
-    root.append(description, trackingStatus, timeline, actions);
+    root.append(description, trackingStatus, timeline, evidenceStatus, actions);
     if (!terminal) {
       // Start polling even when the browser cannot construct an SSE client.
       trackingTimer = setTimeout(() => updateStatus('track', true), 10000);
@@ -2211,6 +2281,7 @@ function providerLabel(provider) {
           if (update.order_id !== order.order_id || !update.simulated) return;
           if (update.state === order.state) {
             renderTimeline(update.timeline);
+            renderDecisionEvidence(update.decision_evidence);
             trackingStatus.textContent = 'Live order updates are connected.';
           }
           else {
@@ -2792,10 +2863,11 @@ function providerLabel(provider) {
         const result=await post(`groups/${encodeURIComponent(state.group_id)}/mixed-basket/repair`,{expected_revision:state.revision});
         mixedArea.replaceChildren();
         if(!Array.isArray(result.alternatives)||!result.alternatives.length){mixedArea.append(node('p','No verified repair was found within the search limit. Review unavailable items, locks and participant requirements.','fine'));return;}
-        mixedArea.append(node('p','Choose a verified alternative to see each participant’s reviewed cost. Quantities, weights and locks stay fixed; everyone must approve.','fine'));
-        if(result.ranking==='CONTINUITY_WITH_BOUNDED_TRADEOFF')mixedArea.append(node('p','Options consider continuity and a cost versus changed selections trade-off among checked baskets. Taste is not ranked.','fine'));
+        mixedArea.append(node('p','Review the new costs and which approvals are still needed. Purchased quantities, weights and locks stay fixed.','fine'));
         for(const [index,option] of result.alternatives.entries()){
-          const button=node('button',`Inspect repair ${index+1} · ${money(option.total_paise)} · ${option.changed_personal} personal and ${option.changed_shared} shared changes`,'secondary');button.type='button';
+          const changes=option.review_reason==='updated_price_or_evidence' ? 'same selections, updated evidence' :
+            `${option.changed_personal} personal and ${option.changed_shared} shared changes`;
+          const button=node('button',`Inspect repair ${index+1} · ${money(option.total_paise)} · ${changes}`,'secondary');button.type='button';
           button.onclick=async()=>{await showMixed.onclick();const open=[...mixedArea.querySelectorAll('button')].find(item=>item.dataset.reviewId===option.review_id);if(open)await open.onclick();else announce('This review is no longer available.');};mixedArea.append(button);
         }
         if(!result.search_complete)mixedArea.append(node('p','This bounded search did not examine every possible basket.','fine'));
@@ -3183,13 +3255,22 @@ function providerLabel(provider) {
     if(!scope || !groupId){announce('Sign in and enter a group reference.');return;}
     try{const response=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/receipts`,{cache:'no-store'});
       if(!response.ok)throw Error('Group evidence is unavailable.');const data=await response.json();if(scope!==currentCartScope)return;
-      root.append(node('p','Historical evidence is unsigned. Current menu and requirements are not checked; this does not approve an order.','fine'));
+      root.append(node('p','Historical evidence is unsigned and does not approve an order.','fine'));
       if(!data.receipts.length)root.append(node('p','No group evidence is available.','fine'));
-      for(const receipt of data.receipts){const button=node('button',receipt.event==='ORDER_PLACED'?'Inspect order evidence':'Inspect selection evidence','secondary');button.type='button';
+      for(const receipt of data.receipts){const label=receipt.event==='ORDER_PLACED'?'Inspect order evidence':
+        receipt.event==='CHECKOUT_PREPARED'?'Inspect checkout review evidence':'Inspect selection evidence';
+        const button=node('button',label,'secondary');button.type='button';
         button.onclick=async()=>{button.disabled=true;try{const result=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/receipts/${encodeURIComponent(receipt.receipt_id)}`,{cache:'no-store'});
           if(!result.ok)throw Error('Group evidence is unavailable.');const evidence=await result.json();if(scope!==currentCartScope)return;
           const message=evidence.status==='VERIFIED_AGAINST_CAPTURED_EVIDENCE'?`Captured facts checked for ${evidence.participant_count} participants; food subtotal ${money(evidence.subtotal_paise)}.`:'The captured evidence or operation could not be verified.';
-          root.append(node('p',message+' Current state and authenticity have not been established.','fine'));
+          root.append(node('p',message,'fine'));
+          if (evidence.status==='VERIFIED_AGAINST_CAPTURED_EVIDENCE') {
+            const operation=evidence.event==='ORDER_PLACED'?'The simulated order was recorded.':
+              evidence.event==='CHECKOUT_PREPARED'?'The checkout review was recorded.':'The approved selections were applied.';
+            const catalog=evidence.menu_revision_freshness==='CURRENT'?'The catalog revision matches today’s.' :
+              'The captured catalog revision is no longer current or could not be checked.';
+            root.append(node('p',operation+' '+catalog,'fine'));
+          }
           if(evidence.status==='VERIFIED_AGAINST_CAPTURED_EVIDENCE' && Array.isArray(evidence.my_items)){
             root.append(node('p','Your captured order items','fine'));
             for(const item of evidence.my_items){

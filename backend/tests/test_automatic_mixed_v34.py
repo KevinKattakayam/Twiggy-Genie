@@ -47,6 +47,46 @@ class AutomaticMixedRepairTest(unittest.TestCase):
         self.assertEqual(result['status'],'NEEDS_CUSTOMER_DECISION')
         self.assertFalse(result.get('alternatives'))
 
+    def test_price_only_change_gets_fresh_review_before_checkout(self):
+        revision,_,_=self.start(share_users=(2,3))
+        with connect(self.db) as db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            for venue in catalog:
+                for dish in venue['dishes']:
+                    if dish['id'] in {'d1','d4'}:dish['available']=True
+                    if dish['id']=='d1':dish['price_paise']+=7
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+        review=mixed.automatic_repair(self.db,1,self.gid,revision,bearer_digest=self.digests[1])['alternatives'][0]
+        self.assertEqual(review['review_reason'],'updated_price_or_evidence')
+        self.assertEqual(review['changed_purchased_units'],0)
+        self.assertEqual(review['total_paise']-review['previous_review_total_paise'],7)
+        for uid in (2,3):
+            detail=mixed.inspect(self.db,uid,self.gid,review['review_id'],bearer_digest=self.digests[uid])
+            self.assertTrue(detail['approval_required'])
+        with self.assertRaises(groups.GroupConflict):
+            mixed.apply(self.db,1,self.gid,review['review_id'],bearer_digest=self.digests[1])
+
+    def test_repair_combines_unlocked_quantities_without_changing_other_participants_shares(self):
+        revision,_,_=self.start(share_users=(2,3),personal_items=[
+            {'dish_id':'d1','quantity':1,'locked':False},{'dish_id':'d4','quantity':1,'locked':False}])
+        revision=groups.set_requirements(self.db,1,self.gid,revision,0,{'quantity':2},
+                                         bearer_digest=self.digests[1])['revision']
+        with connect(self.db) as db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            for venue in catalog:
+                for dish in venue['dishes']:dish['available']=dish['id']=='d1'
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+        result=mixed.automatic_repair(self.db,1,self.gid,revision,bearer_digest=self.digests[1])
+        self.assertEqual(result['status'],'PREPARED',result)
+        review_id=result['alternatives'][0]['review_id']
+        details=mixed.inspect(self.db,1,self.gid,review_id,bearer_digest=self.digests[1])
+        self.assertEqual(details['after_personal'],[{'dish_id':'d1','quantity':2,'locked':False}])
+        self.assertEqual(details['before_shared'],details['after_shared'])
+        for uid in (1,2,3):
+            mixed.approve(self.db,uid,self.gid,review_id,bearer_digest=self.digests[uid])
+        applied=mixed.apply(self.db,1,self.gid,review_id,bearer_digest=self.digests[1])
+        checkout.preview(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,applied['group_revision'])
+
     def test_locked_shared_cost_change_cannot_be_reallocated(self):
         revision,_,_=self.start(shared_locked=True)
         with connect(self.db) as db:

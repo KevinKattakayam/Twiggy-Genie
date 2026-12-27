@@ -11,8 +11,9 @@ class MixedBasketTests(unittest.TestCase):
         fixture.GroupCheckoutTest.setUp(self)
         self.digests={u:sha256(fixture.TOKENS[u].encode()).hexdigest() for u in (1,2,3)}
     def tearDown(self):fixture.GroupCheckoutTest.tearDown(self)
-    def start(self,locked=False,shared_locked=False,*,equivalent=(),share_users=None):
-        state=groups.inspect(self.db,1,self.gid);groups.select(self.db,1,self.gid,state['revision'],state['selection_revision'],[{'dish_id':'d4','quantity':1,'locked':locked}])
+    def start(self,locked=False,shared_locked=False,*,equivalent=(),share_users=None,personal_items=None):
+        choices=personal_items if personal_items is not None else [{'dish_id':'d4','quantity':1,'locked':locked}]
+        state=groups.inspect(self.db,1,self.gid);groups.select(self.db,1,self.gid,state['revision'],state['selection_revision'],choices)
         state=groups.inspect(self.db,1,self.gid);members=state['members']; ids=[m['member_id'] for m in members]
         owners=ids[:2] if share_users is None else [groups.inspect(self.db,uid,self.gid)['member_id'] for uid in share_users]
         item={'selection_id':None,'dish_id':'d1','quantity':1,'shares':[{'member_id':member,'weight':1} for member in owners]}
@@ -55,6 +56,9 @@ class MixedBasketTests(unittest.TestCase):
         self.assertEqual(order['status'],'COMMITTED')
     def test_applied_consent_survives_mixed_repair_only_for_equivalent_participant(self):
         revision,_,_=self.start(equivalent=(1,2,3),share_users=(1,2))
+        changed=groups.set_requirements(self.db,2,self.gid,revision,0,{'cuisine':'requested cuisine'},
+                                        bearer_digest=self.digests[2])
+        revision=changed['revision']
         repairs=mixed.automatic_repair(self.db,1,self.gid,revision,bearer_digest=self.digests[1])
         self.assertEqual(repairs['status'],'PREPARED')
         review=next((choice['review_id'] for choice in repairs['alternatives']

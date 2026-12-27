@@ -194,16 +194,25 @@ class IntegratedProviderAttemptTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db.execute('SELECT tool,state,result_status FROM provider_tool_admissions_v1').fetchall(),[('view_cart','OBSERVED','OK')])
 
     async def test_cancel_endpoint_does_not_wait_on_active_chat_lock(self):
+        import hashlib
         from backend import genie
         from fastapi import HTTPException
         from starlette.requests import Request
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp:
             path=str(Path(tmp)/'db');sqlite3.connect(path).close()
+            with sqlite3.connect(path) as db:
+                db.executescript('CREATE TABLE users(id INTEGER PRIMARY KEY);'
+                    'CREATE TABLE tokens(token_hash TEXT PRIMARY KEY,user_id INTEGER);'
+                    'CREATE TABLE accounts(user_id INTEGER PRIMARY KEY);'
+                    'CREATE TABLE account_sessions(token_hash TEXT PRIMARY KEY,expires_at REAL);')
+                for uid,token in ((1,'owner-token'),(2,'other-token')):
+                    db.execute('INSERT INTO users VALUES(?)',(uid,))
+                    db.execute('INSERT INTO tokens VALUES(?,?)',(hashlib.sha256(token.encode()).hexdigest(),uid))
             workflow='workflow_1234567890'
             journal.create(path,workflow,1,'session',None,time.time()+60,2,100)
             lock=asyncio.Lock();await lock.acquire()
-            owner={'uid':1,'lock':lock};other={'uid':2,'lock':asyncio.Lock()}
+            owner={'uid':1,'token':'owner-token','lock':lock};other={'uid':2,'token':'other-token','lock':asyncio.Lock()}
             request=Request({'type':'http','method':'POST','scheme':'http','path':'/',
                              'query_string':b'','headers':[]})
             try:

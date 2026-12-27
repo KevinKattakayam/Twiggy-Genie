@@ -187,7 +187,9 @@ def _payload(db,host,group_id,revision,personal,items,*,departure_member_id=None
     candidate=_candidate(db,host,group_id,revision,before,after,items,previous)
     try: old=json.loads(previous[1]);old_items=old['items'] if old.get('schema')==basket.SCHEMA else [{**old,'selection_id':previous[0]}]
     except (ValueError,KeyError,TypeError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
-    if before==after and basket._request_items(old_items)==basket._request_items(candidate['items']):raise groups.GroupConflict('No changes to review.')
+    same_choices = before == after and basket._request_items(old_items) == basket._request_items(candidate['items'])
+    if same_choices and old == candidate:
+        raise groups.GroupConflict('No changes to review.')
     result={'schema':SCHEMA,'host_user_id':host,'group_id':group_id,'group_revision':revision,
             'bindings':group_allocation_verifier.current_bindings(db,host,group_id,revision),
             'account_fingerprint':group_proposals._fingerprint(db,group_id),
@@ -289,19 +291,24 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
         for dish,city in city_by_dish.items():by_city.setdefault(city,[]).append(dish)
         locks={lock['selection_id'] for lock in basket._locks(db,group_id)}
         member_by_id={m[1]:m[0] for m in members};contexts={}
+        personal_units={person['member_id']:sum(item['quantity'] for item in person['items']) for person in before}
+        fractional_members={s['member_id'] for item in shared_requests for s in item['shares']}
         for member_uid,member_id,_ in members:
             user=commerce.profile(db,member_uid);conf=commerce.settings(db,member_uid)
             own=groups._requirements(db,member_uid,group_id)
+            cuisine=None
             if own['revision']:
                 state,_=groups._validated_requirements(own['values'],own['revision'])
                 effective=request_intelligence.compose(user,conf,state)
-                if effective['status']!='READY' or effective['quantity'] is not None:
+                if effective['status']!='READY' or not shared.verified_quantity(
+                        effective['quantity'],personal_units[member_id],member_id in fractional_members):
                     return {'status':'NEEDS_CUSTOMER_DECISION','reason':'participant_requirements_need_review','checkout_authorization':'NOT_GRANTED'}
+                cuisine=normalized(own['values']['cuisine']) if 'cuisine' in own['values'] else None
                 levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
                 if effective['diet_requirements']:conf['request_diet']=max(effective['diet_requirements'],key=lambda x:levels[x])
                 conf['request_allergens']=effective['allergens']
                 for field in ('per_item_budget_paise','min_spice_level','max_spice_level','max_eta_minutes'):conf[field]=effective[field]
-            contexts[member_id]=(user,{**conf,'budget_paise':10**15})
+            contexts[member_id]=(user,{**conf,'budget_paise':10**15},cuisine)
         slots=[]
         for person in before:
             for position,item in enumerate(person['items']):
@@ -335,20 +342,32 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
                 ordered=[slot['dish_id']]
             else:
                 local=by_city.get(city,[]);original=listings.get(slot['dish_id'])
+                preferred=[contexts[member][2] for member in slot['affected'] if contexts[member][2]]
+                def continuity(dish):
+                    venue,_=listings[dish]
+                    cuisine=venue.get('cuisine')
+                    matches=preferred.count(normalized(cuisine)) if isinstance(cuisine,str) else 0
+                    return (-matches,_repair_candidate_order(original,listings[dish]))
                 # Bound the candidate working set to the verification budget;
                 # skipped listings make completeness explicitly unknown.
                 choices=heapq.nsmallest(max(0,scan_per_slot-1),
                     (dish for dish in local if dish!=slot['dish_id']),
-                    key=lambda dish:_repair_candidate_order(original,listings[dish]))
+                    key=continuity)
                 if len(local)-(1 if city_by_dish.get(slot['dish_id'])==city else 0)>len(choices):incomplete=True
                 ordered=[slot['dish_id']]+choices
             valid=[]
             for position,dish in enumerate(ordered):
                 if position>=scan_per_slot:incomplete=True;break
                 checks+=1; eligible=True
+                listing=listings.get(dish)
+                if listing is None:
+                    unknown=True
+                    continue
+                venue,facts=listing
+                candidate_catalog=[{**venue,'dishes':[facts]}]
                 for member in slot['affected']:
-                    user,conf=contexts[member]
-                    verdict=allocation_verifier.verify(user,conf,catalog,[{'quantity':slot['quantity'],'requirements':{}}],[dish],allow_multiple_restaurants=True)
+                    user,conf,_=contexts[member]
+                    verdict=allocation_verifier.verify(user,conf,candidate_catalog,[{'quantity':slot['quantity'],'requirements':{}}],[dish],allow_multiple_restaurants=True)
                     if verdict['status']=='UNKNOWN':unknown=True
                     if verdict['status']!='VERIFIED':eligible=False;break
                 if eligible:
@@ -357,15 +376,21 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
                         if position+1<len(ordered):incomplete=True
                         break
             if not valid:
-                return {'status':'NEEDS_CUSTOMER_DECISION','reason':'no_verified_candidate','candidate_checks':checks,
+                return {'status':'NEEDS_CUSTOMER_DECISION',
+                        'reason':'locked_selection_requires_review' if slot['locked'] else 'no_verified_candidate',
+                        'candidate_checks':checks,
                         'search_complete':False,'checkout_authorization':'NOT_GRANTED'}
             options.append(valid)
         def priority(indexes):
-            return (sum(options[i][value]!=slots[i]['dish_id'] for i,value in enumerate(indexes)),indexes)
+            changed=[slots[i] for i,value in enumerate(indexes) if options[i][value]!=slots[i]['dish_id']]
+            return (len(changed),sum(slot['quantity'] for slot in changed),sum(indexes),indexes)
         start=tuple(0 for _ in slots);heap=[priority(start)];seen={start};tested=0;verified=[]
+        reviewed_choices=set()
         while heap and tested<combination_limit and (len(verified)<alternative_limit or tested<tradeoff_limit):
-            changes,indexes=heapq.heappop(heap);tested+=1
-            if changes:
+            changes,changed_quantity,_,indexes=heapq.heappop(heap);tested+=1
+            # An unchanged assignment can need review for a new price,
+            # constraint binding or catalog revision.
+            if changes or old.get('schema') == basket.SCHEMA:
                 personal=[{'member_id':p['member_id'],'items':[{'dish_id':i['dish_id'],'quantity':i['quantity']} for i in p['items']]} for p in before]
                 person_map={p['member_id']:p for p in personal}; shared_by_id={s['selection_id']:dict(s) for s in shared_requests}
                 for index,slot in enumerate(slots):
@@ -373,12 +398,24 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
                     if slot['kind']=='personal':
                         person_map[slot['member_id']]['items'][slot['position']]['dish_id']=chosen
                     else:shared_by_id[slot['selection_id']]['dish_id']=chosen
+                # A replacement may be another unlocked selection already
+                # held by this participant. Aggregate its exact quantities.
+                # _desired still rejects any increase to a locked line.
+                for person in personal:
+                    totals=Counter()
+                    for item in person['items']:
+                        totals[item['dish_id']]+=item['quantity']
+                    person['items']=[{'dish_id':dish,'quantity':quantity} for dish,quantity in sorted(totals.items())]
                 try:
                     payload=_payload(db,uid,group_id,revision,personal,list(shared_by_id.values()))
+                    identity=basket.digest(payload)
                     personal_changes=sum(options[i][indexes[i]]!=s['dish_id'] for i,s in enumerate(slots) if s['kind']=='personal')
                     shared_changes=sum(options[i][indexes[i]]!=s['dish_id'] for i,s in enumerate(slots) if s['kind']=='shared')
-                    verified.append({'payload':payload,'changed_personal':personal_changes,'changed_shared':shared_changes,
-                                     'objectives':(personal_changes+shared_changes,payload['candidate']['total_paise'])})
+                    if identity not in reviewed_choices:
+                        reviewed_choices.add(identity)
+                        verified.append({'payload':payload,'changed_personal':personal_changes,'changed_shared':shared_changes,
+                                         'changed_quantity':changed_quantity,
+                                         'objectives':(changes,changed_quantity,payload['candidate']['total_paise'])})
                 except groups.GroupConflict:pass
             for i,index in enumerate(indexes):
                 if index+1<len(options[i]):
@@ -403,13 +440,15 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             review=_store_review(db,uid,group_id,revision,entry['payload'],stamp)
             alternatives.append({**review,'changed_personal':entry['changed_personal'],
                                  'changed_shared':entry['changed_shared'],
+                                 'changed_purchased_units':entry['changed_quantity'],
+                                 'review_reason':('selection_changes' if entry['changed_quantity'] else 'updated_price_or_evidence'),
                                  'nondominated_among_checked':entry in frontier,
                                  'previous_review_total_paise':old.get('total_paise')})
         return {'status':'PREPARED' if alternatives else 'NEEDS_CUSTOMER_DECISION','alternatives':alternatives,
                 'candidate_checks':checks,'combinations_checked':tested,'verified_combinations':len(verified),
                 'search_complete':not heap and not incomplete and not unknown and len(verified)<=len(alternatives),
                 'ranking':'CONTINUITY_WITH_BOUNDED_TRADEOFF',
-                'objectives':['changed_selections','total_paise'],
+                'objectives':['changed_selections','changed_purchased_units','total_paise'],
                 'scope':'BOUNDED_CURRENT_CATALOG','checkout_authorization':'NOT_GRANTED'}
 
 
@@ -590,12 +629,12 @@ def _applied_consent(db,payload,stamp,listings,*,active=True):
     source=basket.repair_consent_source(db,host,group_id,revision,previous,stamp,active=active)
     if not source:
         return None
-    source_id,checksum,expiry,approved,owners=source
+    source_id,checksum,expiry,approved,owners,version=source
     # During review, changed personal selections have not been written. Only
     # compare unchanged participants, using the pre-change membership vector
     # to exclude the other participants' prospective selection revisions.
     current=basket.repair_obligations(db,group_id,payload['candidate'],listings=listings,
-                                     before_members=payload['bindings']['members'])
+                                     before_members=payload['bindings']['members'],version=version)
     unchanged={before['member_id'] for before,after in zip(payload['before_personal'],payload['after_personal'])
                if before==after}
     members={m for m,_,_ in owners if m in unchanged and m in current and current[m]==approved.get(m)}
@@ -743,6 +782,7 @@ def apply(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         standard={'schema':basket.SCHEMA,'basket':candidate,'previous':payload['previous'],
                   'mixed_source':{'review_id':review_id,'payload_sha256':row[3]}}
         standard['repair_obligations']=basket.repair_obligations(db,group_id,candidate)
+        standard['repair_obligation_version']=2
         expiry=row[7]
         if applied:
             standard['departure_consent']=applied

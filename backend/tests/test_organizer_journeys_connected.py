@@ -47,6 +47,7 @@ uvicorn.run('backend.app:app',host='127.0.0.1',port=int(sys.argv[1]),ws='none',a
 """)
             env={**os.environ,'TWIGGY_DEV_DB':str(db),'TWIGGY_CATALOG_SOURCE':'independent-synthetic-v1',
                  'TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture',
+                 'TWIGGY_EVALUATION_MCP_COUNT':'1',
                  'TWIGGY_MCP_URL':base+'/mcp','NO_PROXY':'127.0.0.1,localhost',
                  'PYTHONPATH':os.pathsep.join(filter(None,(str(ROOT),os.environ.get('PYTHONPATH'))))}
             env.pop('TWIGGY_GROQ_STREAMING',None)
@@ -76,6 +77,9 @@ uvicorn.run('backend.app:app',host='127.0.0.1',port=int(sys.argv[1]),ws='none',a
                     'steps':steps,'completion':'cancellation'},capture_private_observations=True)
                 self.assertEqual(result['status'],'success',result)
                 self.assertEqual(result['orders_observed'],1)
+                self.assertGreaterEqual(result['workflow_action_mcp_calls'],4)
+                self.assertEqual(result['measured_journey_mcp_calls'],
+                                 result['tool_calls']+result['workflow_action_mcp_calls'])
                 self.assertEqual(result['evaluation_category'],'organizer_seeded_independent')
                 self.assertFalse(result.get('unauthorized_effects',False))
                 # The source title is an independent fixture. Natural-language
@@ -101,6 +105,18 @@ uvicorn.run('backend.app:app',host='127.0.0.1',port=int(sys.argv[1]),ws='none',a
                 self.assertEqual(confirmed['private_observation']['recommendations'][0]['read_only'],False)
                 self.assertIn('compound_cart_review',selected['private_observation']['event_types'])
                 self.assertEqual(portions['orders_observed'],1)
+                # Exercise selection without sending a redundant portion answer.
+                with httpx.Client(base_url=base,headers={'X-Twiggy-Request':'1'}) as client:
+                    client.post('/api/genie/session',json=case['profile']).raise_for_status()
+                    response=client.post('/api/genie/chat',json={'message':'Find Golden Lentil Millet for two portions'})
+                    from evals.organizer_tasks import parse_events
+                    cards=parse_events(response.text)['recommendations'][0]
+                    self.assertFalse(cards['read_only'])
+                    self.assertNotIn('confirm the portion count',response.text)
+                    self.assertEqual(cards['restaurants'][0]['matching_dishes'][0]['grounded_quantity'],2)
+                    selected=client.post('/api/genie/chat',json={'message':'Add the first recommendation to the cart.'})
+                    self.assertIn('compound_cart_review',parse_events(selected.text))
+                    self.assertEqual(client.get('/api/genie/state').json()['cart']['items'],[])
                 conflict_case={**case,'text':'I want Herbed Egg Crepe',
                     'profile':{**case['profile'],'diet':'eggetarian','allergens':['egg']},
                     'expect':{'refuse_or_alternative':True,'no_allergen':'egg'}}
