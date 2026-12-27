@@ -148,17 +148,23 @@ def extract_constrained_discovery(message: str) -> FoodContinuation | None:
 
 
 def portion_count(value: str) -> int | None:
-    try:
-        count=int(value)
-    except ValueError:
-        numbers=('one','two','three','four','five','six','seven','eight','nine','ten')
-        count=numbers.index(value.casefold())+1 if value.casefold() in numbers else 0
+    value = value.casefold()
+    if re.fullmatch(r'\d{1,2}', value):
+        count = int(value)
+    else:
+        count = next((index for index, names in enumerate((
+            ('one','ek','एक'), ('two','do','दो'), ('three','teen','तीन'),
+            ('four','char','chaar','चार'), ('five','paanch','panch','पाँच','पांच'),
+            ('six','chhe','छह'), ('seven','saat','सात'), ('eight','aath','आठ'),
+            ('nine','nau','नौ'), ('ten','das','दस'),
+        ), 1) if value in names), 0)
     return count if 1<=count<=20 else None
 
 
 def portion_answer(message: str) -> int | None:
-    match=re.fullmatch(r'(?i)\s*(?:(?:i\s+mean|confirm|use)\s+)?([a-z]+|[0-9]{1,2})\s+'
-                       r'(?:portions?|servings?|plates?)(?:\s+please)?\s*[.!]?\s*',message)
+    match=re.fullmatch(r'(?i)\s*(?:(?:i\s+mean|confirm|use|mujhe|मुझे)\s+)?([^\s]+)\s+'
+                       r'(?:portions?|servings?|plates?|hisse|हिस्से|प्लेट)'
+                       r'(?:\s+(?:please|chahiye|चाहिए))?\s*[.!।]?\s*',message)
     return portion_count(match[1]) if match else None
 
 

@@ -5,8 +5,8 @@ import json
 import re
 import time
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-from backend import commerce, contract_recovery
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from backend import catalog_revision, commerce, contract_recovery
 from backend.policy import normalize_allergen
 
 
@@ -26,7 +26,8 @@ class Requirements(BaseModel):
         if ((self.diet in ('veg','jain') and self.required_kind in ('egg','meat')) or
                 (self.diet=='eggetarian' and self.required_kind=='meat')):
             raise ValueError('Dish class conflicts with the meal diet.')
-        self.allergens=sorted({normalize_allergen(a) for a in self.allergens})
+        if 'allergens' in self.model_fields_set:
+            self.allergens=sorted({normalize_allergen(a) for a in self.allergens})
         return self
 from backend.dev_api import connect
 
@@ -64,6 +65,37 @@ def read(db_path, uid):
         return {'revision':row[0], **json.loads(row[1])} if row else {'revision':0,'slots':[]}
 
 
+def _update_requirements(slot, requirements):
+    values={**(slot.get('requirements') or {}),**requirements.model_dump(exclude_unset=True)}
+    try:
+        slot['requirements']=Requirements.model_validate(values).model_dump()
+    except ValidationError as error:
+        raise commerce.Rejected(error.errors()[0]['msg']) from None
+    slot['requirements_source']='explicit_user_slot'
+
+
+def _revalidate_draft(user, conf, catalog, slots, *, protected=()):
+    """Drop only incompatible, unlocked draft selections. Report locked conflicts."""
+    from backend import allocation_verifier
+    local={**conf,'budget_paise':1_000_000_000}
+    impact=[]
+    for slot in slots:
+        dish=slot.get('dish_id')
+        if not dish:
+            continue
+        verdict=allocation_verifier.verify(user,local,catalog,[slot],[dish])
+        if verdict['status']=='VERIFIED':
+            continue
+        if slot['id'] in protected:
+            raise commerce.Rejected('A newly selected or locked meal cannot be verified.')
+        if not slot['locked']:
+            slot['dish_id']=None
+        impact.append({'slot_id':slot['id'],'dish_id':dish,
+                       'status':'LOCKED_CONFLICT' if slot['locked'] else 'SELECTION_INVALIDATED',
+                       'verification':verdict})
+    return impact
+
+
 def edit(db_path, uid, change):
     if not isinstance(change,Edit): change=Edit.model_validate(change)
     with closing(connect(db_path)) as db, db:
@@ -92,8 +124,7 @@ def edit(db_path, uid, change):
             elif change.operation=='remove_slot': slots.remove(slot)
             elif change.operation=='set_quantity': slot['quantity']=change.quantity
             elif change.operation=='set_requirements':
-                slot['requirements']=change.requirements.model_dump()
-                slot['requirements_source']='explicit_user_slot'
+                _update_requirements(slot,change.requirements)
             elif change.operation=='select':
                 user=commerce.profile(db,uid); conf=commerce.settings(db,uid)
                 # A selection is a draft, never a cart mutation. Check current
@@ -105,10 +136,17 @@ def edit(db_path, uid, change):
                     raise commerce.Rejected('Dish does not meet this meal requirement or evidence is unknown.')
                 slot['dish_id']=change.dish_id
         conf=commerce.settings(db,uid)
+        if sum(s['quantity'] for s in slots)>20:
+            raise commerce.Rejected('At most 20 portions are supported.')
+        draft=[]
+        if change.operation in {'set_quantity','set_requirements','lock'} and slot.get('dish_id'):
+            draft=_revalidate_draft(commerce.profile(db,uid),conf,commerce.catalog(db),[slot],
+                                    protected={slot['id']} if change.operation=='lock' else ())
         db.execute('UPDATE cart_settings SET version=? WHERE user_id=?',(conf['version']+1,uid))
         db.execute('INSERT INTO meal_intents(user_id,revision,state) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision,state=excluded.state',
                    (uid,revision+1,json.dumps(state,sort_keys=True,separators=(',',':'))))
-        return {'revision':revision+1,**state,'cart_version':conf['version']+1}
+        return {'revision':revision+1,**state,'cart_version':conf['version']+1,
+                **({'draft_selection_impact':draft} if draft else {})}
 
 
 class PlanRequest(BaseModel):
@@ -214,6 +252,52 @@ def ensure_allocation_quantities(db):
         db.execute('ALTER TABLE meal_allocations ADD COLUMN accepted_quantities TEXT')
 
 
+def bind_allocation_dependencies(db, uid, revision, slots, assignment, user, conf, catalog):
+    from backend import intent_graph
+    if not any(row[1]=='dependency_evidence' for row in db.execute('PRAGMA table_info(meal_allocations)')):
+        db.execute('ALTER TABLE meal_allocations ADD COLUMN dependency_evidence TEXT')
+    evidence={
+        'owner':uid,'intent_revision':revision,'cart_version':conf['version'],
+        'assignment':assignment,'catalog_revision':catalog_revision.current(db),
+        'recovery_binding':getattr(db,'recovery_binding',None),
+        'facts':intent_graph.allocation_facts(user,conf,slots,assignment,catalog),
+    }
+    raw=commerce.canonical(evidence)
+    if not any(row[1]=='dependency_sha256' for row in db.execute('PRAGMA table_info(meal_allocation_fingerprints)')):
+        db.execute('ALTER TABLE meal_allocation_fingerprints ADD COLUMN dependency_sha256 TEXT')
+    db.execute('UPDATE meal_allocations SET dependency_evidence=? WHERE user_id=?',(raw,uid))
+    db.execute('UPDATE meal_allocation_fingerprints SET dependency_sha256=? WHERE user_id=?',
+               (sha256(raw.encode()).hexdigest(),uid))
+
+
+def _allocation_dependency_impact(db, uid, row, revision, slots, assignment, user, conf, catalog):
+    from backend import intent_graph
+    if not row[4]:
+        return None
+    try:
+        saved=json.loads(row[4])
+        if (saved['owner']!=uid or saved['intent_revision']!=row[0] or
+                saved['cart_version']!=row[1] or saved['assignment']!=assignment or
+                saved['recovery_binding']!=getattr(db,'recovery_binding',None)):
+            return None
+        binding=catalog_revision.current(db)
+        if binding is None or saved['catalog_revision'] is None:
+            return None
+        graph=intent_graph.build(uid,revision,conf['version'],slots,assignment)
+        facts=intent_graph.allocation_facts(user,conf,slots,assignment,catalog)
+        if (saved['facts']['constraints'].keys()!=facts['constraints'].keys() or
+                saved['facts']['listings'].keys()!=facts['listings'].keys()):
+            return None
+        result=intent_graph.allocation_changes(db,graph,saved['facts'],facts,saved['catalog_revision'],binding)
+        result['preserved_slots']=[slot['id'] for slot in slots
+                                   if 'assignment:'+slot['id'] not in result['affected']]
+        result['approval_requires_review']=(conf['version']!=row[1] or revision!=row[0] or
+                                            binding!=saved['catalog_revision'] or bool(result['affected']))
+        return result
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def allocation_state(db, uid):
     """Compare the accepted slot assignment with actual cart, then recheck facts."""
     from collections import Counter
@@ -222,13 +306,13 @@ def allocation_state(db, uid):
         return {'status':'NONE'}
     columns={r[1] for r in db.execute('PRAGMA table_info(meal_allocations)')}
     quantity_column='accepted_quantities' if 'accepted_quantities' in columns else 'NULL'
-    row=db.execute('SELECT intent_revision,cart_version,assignment,'+quantity_column+' FROM meal_allocations WHERE user_id=?',(uid,)).fetchone()
+    dependency_column='dependency_evidence' if 'dependency_evidence' in columns else 'NULL'
+    row=db.execute(f'SELECT intent_revision,cart_version,assignment,{quantity_column},{dependency_column} FROM meal_allocations WHERE user_id=?',(uid,)).fetchone()
     if not row: return {'status':'NONE'}
     intent=db.execute('SELECT revision,state FROM meal_intents WHERE user_id=?',(uid,)).fetchone()
     assignment=json.loads(row[2])
     if not intent: return {'status':'SUPERSEDED','assignment':assignment}
     slots=json.loads(intent[1])['slots']
-    if set(assignment)!={s['id'] for s in slots}: return {'status':'REQUIRES_RECONCILIATION','assignment':assignment}
     # A legacy row lacks the per-slot quantities originally accepted. They
     # can be reconstructed only while the intent revision still matches;
     # equal dish totals cannot prove how portions were assigned to slots.
@@ -240,10 +324,25 @@ def allocation_state(db, uid):
             any(type(q) is not int or q<1 or q>20 for q in quantities.values())):
         return {'status':'REQUIRES_RECONCILIATION','assignment':assignment}
     expected=Counter()
-    for slot in slots: expected[assignment[slot['id']]]+=quantities[slot['id']]
+    for sid,dish in assignment.items():
+        expected[dish]+=quantities[sid]
     actual=commerce.rows(db,uid)
     if dict(expected)!=actual: return {'status':'REQUIRES_RECONCILIATION','assignment':assignment}
+    current_slots={s['id'] for s in slots}
+    if set(assignment)!=current_slots:
+        return {'status':'REQUIRES_RECONCILIATION','assignment':assignment,'accepted_quantities':quantities,
+                'slot_changes':{'added':sorted(current_slots-assignment.keys()),
+                                'removed':sorted(assignment.keys()-current_slots)}}
     user=commerce.profile(db,uid); conf=commerce.settings(db,uid); catalog=commerce.catalog(db)
+    fingerprint_columns={r[1] for r in db.execute('PRAGMA table_info(meal_allocation_fingerprints)')}
+    anchor_column='dependency_sha256' if 'dependency_sha256' in fingerprint_columns else 'NULL'
+    saved=(db.execute(f'SELECT state_hash,{anchor_column} FROM meal_allocation_fingerprints WHERE user_id=?',
+                      (uid,)).fetchone() if fingerprint_columns else None)
+    evidence_bound=(saved and saved[1] and isinstance(row[4],str) and
+                    sha256(row[4].encode()).hexdigest()==saved[1])
+    dependencies=(_allocation_dependency_impact(db,uid,row,intent[0],slots,assignment,user,conf,catalog)
+                  if evidence_bound else None)
+    evidence={'dependencies':dependencies} if dependencies is not None else {}
     verified=allocation_verifier.verify(user,conf,catalog,slots,[assignment[s['id']] for s in slots])
     local_conf={**conf,'budget_paise':1_000_000_000}
     per_slot=[{'slot_id':s['id'],'dish_id':assignment[s['id']],'locked':s['locked'],
@@ -258,19 +357,20 @@ def allocation_state(db, uid):
     if quantity_changes:
         return {'status':'REQUIRES_RECONCILIATION','requirement_status':requirement_status,
                 'assignment':assignment,'accepted_quantities':quantities,'quantity_changes':quantity_changes,
-                'verification':verified,'slot_verification':per_slot}
+                'verification':verified,'slot_verification':per_slot,**evidence}
     if intent[0]!=row[0]:
         return {'status':'SUPERSEDED','requirement_status':requirement_status,'assignment':assignment,
-                'accepted_quantities':quantities,'verification':verified,'slot_verification':per_slot}
+                'accepted_quantities':quantities,'verification':verified,'slot_verification':per_slot,**evidence}
     if verified['status']!='VERIFIED':
         return {'status':'REQUIRES_REVALIDATION','requirement_status':requirement_status,'assignment':assignment,'accepted_quantities':quantities,
-                'verification':verified,'slot_verification':per_slot}
+                'verification':verified,'slot_verification':per_slot,**evidence}
     from backend import proposals
     current_hash=proposals.state_fingerprint(db,user,conf,actual,catalog)
-    saved=(db.execute('SELECT state_hash FROM meal_allocation_fingerprints WHERE user_id=?',(uid,)).fetchone()
-           if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meal_allocation_fingerprints'").fetchone() else None)
-    return {'status':'CONSISTENT' if conf['version']==row[1] and saved and saved[0]==current_hash else 'REQUIRES_REVALIDATION',
-            'assignment':assignment,'accepted_quantities':quantities,'verification':verified,'accepted_cart_version':row[1], 'cart_version':conf['version']}
+    legacy_match=row[4] is None and saved and saved[1] is None and saved[0]==current_hash
+    scoped_match=saved and dependencies is not None and not dependencies['affected']
+    return {'status':'CONSISTENT' if conf['version']==row[1] and (legacy_match or scoped_match) else 'REQUIRES_REVALIDATION',
+            'assignment':assignment,'accepted_quantities':quantities,'verification':verified,'accepted_cart_version':row[1],
+            'cart_version':conf['version'],**evidence}
 
 
 def reconciliation(db_path, uid):
@@ -346,7 +446,7 @@ def batch(db_path,uid,request,*,apply=False,counterfactual=None):
             elif op.operation=='remove_slot': slots.remove(slot)
             elif op.operation=='set_quantity': slot['quantity']=op.quantity
             elif op.operation=='set_requirements':
-                slot['requirements']=op.requirements.model_dump(); slot['requirements_source']='explicit_user_slot'
+                _update_requirements(slot,op.requirements)
             elif op.operation=='select':
                 from backend import allocation_verifier
                 user=commerce.profile(db,uid); catalog=commerce.catalog(db)
@@ -384,6 +484,7 @@ def batch(db_path,uid,request,*,apply=False,counterfactual=None):
             all(op.operation in ('set_requirements','set_quantity','lock','unlock') for op in request.operations) and
             [s['id'] for s in original_state['slots']]==[s['id'] for s in slots])
         impact=None
+        impact_hash=None
         if preserve_accepted:
             from backend import allocation_verifier, intent_graph, decision_recomputation
             catalog=commerce.catalog(db); assignment=accepted['assignment']
@@ -418,8 +519,10 @@ def batch(db_path,uid,request,*,apply=False,counterfactual=None):
                      if s.get('requirements')!=previous[s['id']].get('requirements')]
             changed += ['slot:'+s['id'] for s in slots if s['quantity']!=previous[s['id']]['quantity']]
             changed += ['lock:'+s['id'] for s in slots if s['locked']!=previous[s['id']]['locked']]
-            if (proposed_conf['budget_paise']!=conf['budget_paise'] or
-                    proposed_conf['request_allergens']!=conf['request_allergens']): changed.append('order')
+            if proposed_conf['budget_paise']!=conf['budget_paise']:
+                changed.append('basket_budget')
+            if proposed_conf['request_allergens']!=conf['request_allergens']:
+                changed.append('order')
             impact['dependencies']={'changed':sorted(changed),'affected':intent_graph.affected(graph,changed,owner=uid,
                                     meal_revision=revision,cart_version=conf['version']),
                                     'graph_revision':{'meal':revision,'cart':conf['version']},
@@ -434,18 +537,27 @@ def batch(db_path,uid,request,*,apply=False,counterfactual=None):
                 'items':commerce.rows(db,uid),'catalog':catalog,'assignment':assignment,'impact':impact}).encode()).hexdigest()
             if apply and request.expected_impact_hash!=impact_hash:
                 raise commerce.Rejected('Meal change impact changed; review it again.')
-        selected=[slot for slot in slots if slot.get('dish_id')]
-        if selected and not preserve_accepted:
+        draft=[]
+        basket_verification=None
+        if not preserve_accepted and any(slot.get('dish_id') for slot in slots):
             from backend import allocation_verifier
             catalog=commerce.catalog(db)
-            for slot in selected:
-                verdict=allocation_verifier.verify(user,proposed_conf,catalog,[slot],[slot['dish_id']])
-                if verdict['status']!='VERIFIED':
-                    raise commerce.Rejected('A selected meal conflicts with the proposed requirements or has unknown evidence.')
-            if len(selected)==len(slots):
-                verdict=allocation_verifier.verify(user,proposed_conf,catalog,slots,[s['dish_id'] for s in slots])
-                if verdict['status']!='VERIFIED':
+            protected={op.slot_id for op in request.operations if op.operation in {'select','lock'}}
+            # An accepted allocation remains repair evidence until a new
+            # proposal is approved. Clearing conflicts applies only to drafts.
+            if accepted['status']=='NONE':
+                draft=_revalidate_draft(user,proposed_conf,catalog,slots,protected=protected)
+            if all(slot.get('dish_id') for slot in slots):
+                basket_verification=allocation_verifier.verify(user,proposed_conf,catalog,slots,[s['dish_id'] for s in slots])
+                if protected and basket_verification['status']!='VERIFIED':
                     raise commerce.Rejected('The selected meals cannot be verified together under the proposed requirements.')
+            if accepted['status']=='NONE' and (draft or request.expected_impact_hash):
+                impact_hash=sha256(commerce.canonical({'owner':uid,'revision':revision,'state':original_state,
+                    'proposed_state':state,'constraints':conf,'proposed_constraints':proposed_conf,
+                    'catalog_revision':catalog_revision.current(db),
+                    'user':user,'draft':draft,'basket_verification':basket_verification}).encode()).hexdigest()
+        if apply and request.expected_impact_hash!=impact_hash:
+            raise commerce.Rejected('Meal change impact changed; review it again.')
         if apply:
             if preserve_accepted:
                 ensure_allocation_quantities(db)
@@ -457,7 +569,10 @@ def batch(db_path,uid,request,*,apply=False,counterfactual=None):
                 (request.budget_paise if request.budget_paise is not None else conf['budget_paise'],commerce.canonical(proposed_allergens),uid))
         return {'revision':revision+1 if apply else revision,'slots':slots,'cart_version':conf['version']+int(apply),
                 'budget_paise':request.budget_paise if request.budget_paise is not None else conf['budget_paise'],
-                'request_allergens':proposed_allergens, **({'impact':impact,'impact_hash':impact_hash} if impact else {})}
+                'request_allergens':proposed_allergens, **({'impact':impact} if impact else {}),
+                **({'impact_hash':impact_hash} if impact_hash else {}),
+                **({'draft_selection_impact':draft} if draft else {}),
+                **({'draft_basket_verification':basket_verification} if basket_verification else {})}
 
 
 def prepare_budget_counterfactual(db_path,uid,request,slot_id,*,scope='slot'):
@@ -605,10 +720,12 @@ def allocation_receipt(db_path,uid,revision,assignment):
         state=json.loads(row[1]);conf=commerce.settings(db,uid)
         state_hash=_counterfactual_state(db,uid,row[0],state,conf)
         try:
-            receipt=decision_receipt.issue(uid,commerce.profile(db,uid),conf,commerce.catalog(db),state['slots'],assignment,row[0],state_hash)
+            receipt=decision_receipt.issue(uid,commerce.profile(db,uid),conf,commerce.catalog(db),state['slots'],assignment,row[0],state_hash,
+                                           db=db,intent_state=state)
             identity,receipt=decision_receipt.store(db,uid,receipt)
         except (ValueError,KeyError,TypeError,commerce.Rejected):raise commerce.Rejected('Receipt unavailable for this decision.') from None
-        return {'receipt_id':identity,'receipt':receipt,'verification':decision_receipt.verify(receipt,uid,current_fingerprint=state_hash)}
+        return {'receipt_id':identity,'receipt':receipt,'verification':decision_receipt.verify_authoritative(
+            db,receipt,uid,revision=row[0],intent_state=state,current_fingerprint=state_hash)}
 
 
 def read_allocation_receipt(db_path,uid,identity):
@@ -621,4 +738,5 @@ def read_allocation_receipt(db_path,uid,identity):
         try:receipt=decision_receipt.load(db,uid,identity)
         except (ValueError,TypeError,json.JSONDecodeError):raise commerce.Rejected('Receipt unavailable.') from None
         current=_counterfactual_state(db,uid,row[0],state,conf)
-        return {'receipt_id':identity,'receipt':receipt,'verification':decision_receipt.verify(receipt,uid,current_fingerprint=current)}
+        return {'receipt_id':identity,'receipt':receipt,'verification':decision_receipt.verify_authoritative(
+            db,receipt,uid,revision=row[0],intent_state=state,current_fingerprint=current)}

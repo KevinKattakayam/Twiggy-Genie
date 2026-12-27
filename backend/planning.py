@@ -14,7 +14,9 @@ from backend.search import query_match, rating_matches
 
 
 def _catalog_index(restaurants):
-    return {dish['id']: (restaurant, dish) for restaurant in restaurants for dish in restaurant['dishes']}
+    counts=Counter(dish['id'] for restaurant in restaurants for dish in restaurant['dishes'])
+    return {dish['id']: (restaurant, dish) for restaurant in restaurants for dish in restaurant['dishes']
+            if counts[dish['id']] == 1}
 
 
 def _numeric_spice_bound(constraints):
@@ -101,7 +103,7 @@ class _HybridSearch:
     A branch is eliminated only when its proven nonnegative subtotal lower
     bound exceeds the authoritative food budget. No preference pruning occurs.
     """
-    def __init__(self, slots, quantities, indexed, occurrences, budget, limit):
+    def __init__(self, slots, quantities, indexed, occurrences, budget, limit, original=None):
         self.slots=slots; self.quantities=quantities; self.budget=budget; self.limit=limit
         self.space=prod(len(slot) for slot in slots)
         self.exact=self.space<=limit; self.visited=0; self.pruned=0; self.expanded=0
@@ -110,19 +112,23 @@ class _HybridSearch:
         for options,quantity in zip(slots,quantities):
             self.costs.append({key:(indexed[key]['price_paise']*quantity if occurrences.get(key)==1 and valid_price(indexed[key]) else 0) for key in options})
         self.suffix=[0]*(len(slots)+1)
+        self.changes=[{key:(quantity if original is not None and key != original[index] else 0)
+                       for key in options} for index,(options,quantity) in enumerate(zip(slots,quantities))]
+        self.change_suffix=[0]*(len(slots)+1)
         for index in range(len(slots)-1,-1,-1):
             self.suffix[index]=self.suffix[index+1]+min(self.costs[index].values())
+            self.change_suffix[index]=self.change_suffix[index+1]+min(self.changes[index].values())
 
     def choices(self):
-        # Heap in bounded mode prioritizes the cheapest proven lower bound;
-        # exact mode uses depth-first ordering and explores the complete space.
-        frontier=[(self.suffix[0],(),0,0)]
+        # In bounded repair, explore the fewest disturbed portions first,
+        # then the cheapest known lower bound among equally disruptive paths.
+        frontier=[(self.change_suffix[0],self.suffix[0],(),0,0,0)]
         while frontier:
             if not self.exact and self.expanded>=self.max_nodes:
                 self.stop_reason='NODE_BUDGET_REACHED'; return
             if not self.exact and self.visited>=self.limit:
                 self.stop_reason='SEARCH_BUDGET_REACHED'; return
-            bound,prefix,depth,known=(frontier.pop() if self.exact else heapq.heappop(frontier))
+            _,bound,prefix,depth,known,changed=(frontier.pop() if self.exact else heapq.heappop(frontier))
             self.expanded+=1
             if self.budget is not None and bound>self.budget:
                 self.pruned+=prod(len(slot) for slot in self.slots[depth:]);continue
@@ -134,7 +140,9 @@ class _HybridSearch:
             children=[]
             for key in options:
                 total=known+self.costs[depth][key]
-                children.append((total+self.suffix[depth+1],prefix+(key,),depth+1,total))
+                delta=changed+self.changes[depth][key]
+                children.append((delta+self.change_suffix[depth+1],total+self.suffix[depth+1],
+                                 prefix+(key,),depth+1,total,delta))
             if self.exact: frontier.extend(reversed(children))
             else:
                 for child in children: heapq.heappush(frontier,child)
@@ -153,9 +161,12 @@ def plan_basket(user, constraints, restaurants, slots, *, max_combinations=1000,
             or type(max_combinations) is not int or not 1 <= max_combinations <= 1000
             or type(max_frontier_options) is not int or not 1<=max_frontier_options<=1000
             or (return_pareto and (not return_alternatives or original is None or original_assignment is None or slot_validator is None))
-            or any(not isinstance(slot, list) or not 1 <= len(slot) <= 20
+            or (original_assignment is not None and (not isinstance(original_assignment,(list,tuple))
+                or len(original_assignment)!=len(slots)))
+            or any(not isinstance(slot, list) or not 1 <= len(slot) <= (
+                       21 if original_assignment is not None and original_assignment[index] in slot else 20)
                    or any(not isinstance(dish_id, str) or not dish_id for dish_id in slot)
-                   for slot in slots)):
+                   for index,slot in enumerate(slots))):
         raise ValueError('Supply nonempty slots within the authorized capacity, each with at most 20 dish IDs.')
     if type(hybrid) is not bool or type(multiple_restaurants) is not bool or (multiple_restaurants and slot_validator is None): raise ValueError('Invalid solver policy.')
     slots = [sorted(set(slot)) for slot in slots]
@@ -187,7 +198,7 @@ def plan_basket(user, constraints, restaurants, slots, *, max_combinations=1000,
         effective_budget=user['budget']*100
     if type(effective_budget) is not int or effective_budget<0: effective_budget=None
     declared_space=prod(len(slot) for slot in slots)
-    search=_HybridSearch(slots,quantities,indexed,occurrences,effective_budget,max_combinations) if hybrid else None
+    search=_HybridSearch(slots,quantities,indexed,occurrences,effective_budget,max_combinations,original_assignment) if hybrid else None
     choices=search.choices() if search else product(*slots)
     for choice in choices:
         if not hybrid and checked >= max_combinations:

@@ -15,6 +15,7 @@ class GraphTest(unittest.TestCase):
                          ['assignment:a','assignment:c','basket','checkout'])
         self.assertEqual(intent_graph.affected(self.graph,['order']),
                          ['assignment:a','assignment:b','assignment:c','basket','checkout'])
+        self.assertEqual(intent_graph.affected(self.graph,['basket_budget']),['basket','checkout'])
         self.assertEqual(intent_graph.affected(self.graph,['lock:a','requirement:b']),
                          ['assignment:a','assignment:b','basket','checkout'])
 

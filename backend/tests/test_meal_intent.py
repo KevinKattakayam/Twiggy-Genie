@@ -183,6 +183,40 @@ class MealIntentTest(unittest.TestCase):
         self.assertEqual((stale['status'],stale['freshness'],stale['authenticity']),
                          ('VERIFIED_AGAINST_CAPTURED_EVIDENCE','STALE','NOT_ESTABLISHED'))
 
+    def test_receipt_distinguishes_review_from_commit_and_survives_proposal_cleanup(self):
+        state = self.edit(0, 'add_slot', 'meal', quantity=1)
+        assignment = {'meal': 'd4'}
+        quote = proposals.create(self.db, 1, 'meal_allocation', meal_revision=1,
+                                 meal_assignment=assignment, expected_cart_version=state['cart_version'], now=100)
+        reviewed = meal_intent.allocation_receipt(self.db, 1, 1, assignment)
+        self.assertEqual(reviewed['verification']['execution'], 'NOT_ESTABLISHED')
+        proposals.apply(self.db, 1, quote['proposals'][0]['proposal_id'], now=101)
+        with connect(self.db) as db:
+            db.execute('DELETE FROM cart_proposals WHERE user_id=1')
+        committed = meal_intent.allocation_receipt(self.db, 1, 1, assignment)
+        self.assertEqual(committed['verification']['execution'], 'CART_CHANGE_COMMITTED')
+        self.assertEqual(committed['verification']['authorization'], 'NOT_GRANTED')
+        self.assertNotEqual(committed['receipt_id'], reviewed['receipt_id'])
+        with connect(self.db) as db:
+            db.execute("UPDATE proposal_operation_outcomes_v1 SET result_cart_version=result_cart_version+1 WHERE user_id=1")
+        changed = meal_intent.read_allocation_receipt(self.db, 1, committed['receipt_id'])
+        self.assertEqual(changed['verification']['status'], 'INCONSISTENT_EVIDENCE')
+        self.assertEqual(changed['verification']['execution'], 'OUTCOME_EVIDENCE_UNAVAILABLE')
+
+    def test_recomputed_digest_cannot_replace_selected_facts_under_existing_reference(self):
+        from backend import decision_receipt
+        self.edit(0, 'add_slot', 'meal', quantity=1)
+        issued = meal_intent.allocation_receipt(self.db, 1, 1, {'meal': 'd4'})
+        altered = issued['receipt']
+        altered['payload']['catalog_evidence'][0]['dishes'][0]['name'] = 'Changed listing'
+        altered['sha256'] = decision_receipt.digest(altered['payload'])
+        self.assertEqual(decision_receipt.verify(altered, 1)['status'], 'VERIFIED_AGAINST_CAPTURED_EVIDENCE')
+        with connect(self.db) as db:
+            db.execute('UPDATE allocation_receipts_v1 SET content=? WHERE receipt_id=?',
+                       (json.dumps(altered), issued['receipt_id']))
+        with self.assertRaises(commerce.Rejected):
+            meal_intent.read_allocation_receipt(self.db, 1, issued['receipt_id'])
+
     def test_conversational_spice_request_emits_verified_choices_without_mutation(self):
         from backend import genie
         from starlette.requests import Request
@@ -236,13 +270,60 @@ class MealIntentTest(unittest.TestCase):
             meal_candidates={'first':['d4'],'second':candidates,'third':candidates,'fourth':candidates})
         self.assertEqual(result['status'],'FEASIBLE')
         option=result['proposals'][0]; detail=option['review']; contract=detail['solver_contract']
-        self.assertEqual((contract['solver_mode'],contract['declared_search_space']),('BOUNDED_BEST_FIRST',1331))
+        self.assertEqual((contract['solver_mode'],contract['declared_search_space']),('BOUNDED_BEST_FIRST',1728))
         self.assertFalse(contract['search_complete']);self.assertEqual(detail['verification']['status'],'VERIFIED')
-        self.assertEqual(detail['meal_assignment']['first'],'d4')
+        self.assertEqual(detail['meal_assignment'],assignment)
         self.assertEqual({i['dish_id']:i['quantity'] for i in commerce.view(self.db,1,catalog)['items']},{'d4':4})
         proposals.apply(self.db,1,option['proposal_id'])
         self.assertEqual(sum(i['quantity'] for i in commerce.view(self.db,1,catalog)['items']),5)
         with self.assertRaises(commerce.Rejected): proposals.apply(self.db,1,option['proposal_id'])
+
+    def test_catalog_repair_keeps_explicitly_preserved_meal_in_every_offer(self):
+        token=self.reviewed_allocation()
+        proposals.apply(self.db,1,token)
+        with connect(self.db) as db:
+            catalog=commerce.catalog(db)
+            venue=next(r for r in catalog if any(d['id']=='d1' for d in r['dishes']))
+            original=next(d for d in venue['dishes'] if d['id']=='d1')
+            venue['dishes'].append({**original,'id':'new-catalog-item','price_paise':19987})
+            original['available']=False
+            venue['dishes'].append({**original,'available':True,'price_paise':1})
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+        repair=proposals.create(self.db,1,'meal_repair',meal_revision=2,expected_cart_version=3,
+                                preserve_meal_slots=frozenset({'first'}))
+        self.assertEqual(repair['status'],'FEASIBLE',repair)
+        self.assertIn('new-catalog-item',repair['discovery']['slot_candidates']['second'])
+        alternatives=[option['review'] for option in repair['proposals']]
+        self.assertTrue(all(review['meal_assignment']['first']=='d4' and review['meal_assignment']['second']!='d1'
+                            for review in alternatives))
+        selected=next(option for option in repair['proposals']
+                      if option['review']['meal_assignment']['second']=='new-catalog-item')
+        self.assertEqual(selected['review']['verification']['subtotal_paise'],59987)
+        self.assertIsNone(selected['review']['before']['listed_subtotal_paise'])
+        self.assertIn('dish_identity_ambiguous',selected['review']['slot_impact'][1]['before_check']['reasons'])
+        with connect(self.db) as db:self.assertEqual(commerce.rows(db,1),{'d4':2,'d1':1})
+        proposals.apply(self.db,1,selected['proposal_id'])
+        self.assertEqual({i['dish_id']:i['quantity'] for i in commerce.view(self.db,1,catalog)['items']},
+                         {'d4':2,'new-catalog-item':1})
+
+    def test_repair_reviews_added_and_removed_slots_without_releasing_other_choices(self):
+        proposals.apply(self.db,1,self.reviewed_allocation())
+        edit={'expected_revision':2,'expected_cart_version':3,'operations':[
+            {'expected_revision':2,'operation':'remove_slot','slot_id':'second'},
+            {'expected_revision':2,'operation':'add_slot','slot_id':'third','quantity':3}]}
+        review=meal_intent.batch(self.db,1,edit)
+        edit['expected_impact_hash']=review.get('impact_hash')
+        updated=meal_intent.batch(self.db,1,edit,apply=True)
+        repair=proposals.create(self.db,1,'meal_repair',meal_revision=updated['revision'],
+                                expected_cart_version=updated['cart_version'],preserve_meal_slots=frozenset({'first'}))
+        proposal=repair['proposals'][0]
+        impact={entry['slot_id']:entry for entry in proposal['review']['slot_impact']}
+        self.assertEqual((impact['first']['before'],impact['first']['after']),('d4','d4'))
+        self.assertEqual((impact['second']['after'],impact['second']['quantity_delta']),(None,-1))
+        self.assertEqual((impact['third']['before'],impact['third']['quantity_delta']),(None,3))
+        with connect(self.db) as db:self.assertEqual(commerce.rows(db,1),{'d4':2,'d1':1})
+        proposals.apply(self.db,1,proposal['proposal_id'])
+        self.assertEqual(meal_intent.reconciliation(self.db,1)['status'],'CONSISTENT')
     def test_revisions_owner_isolation_and_locks(self):
         self.edit(0,'add_slot','one',quantity=1)
         self.edit(1,'select','one',dish_id='d4'); self.edit(2,'lock','one')
@@ -484,6 +565,58 @@ class MealIntentTest(unittest.TestCase):
         review=proposals.create(self.db,1,'meal_allocation',meal_revision=2,
             meal_assignment={'first':'d4','second':'d1'},expected_cart_version=2)
         return review['proposals'][0]['proposal_id']
+
+    def test_scoped_allocation_preserves_unrelated_catalog_and_invalidates_approval(self):
+        from backend import catalog_revision
+        proposals.apply(self.db,1,self.reviewed_allocation())
+        old=commerce.preview(self.db,1,FIXTURE)['confirmation_id']
+        with connect(self.db) as db:
+            db.execute('BEGIN IMMEDIATE')
+            menu=json.loads(db.execute('SELECT restaurants FROM development_catalog').fetchone()[0])
+            unrelated=next(d for r in menu for d in r['dishes'] if d['id'] not in {'d1','d4'})
+            unrelated['price_paise']+=1
+            self.assertEqual(catalog_revision.replace_catalog(db,menu)['completeness'],'complete')
+        retained=meal_intent.reconciliation(self.db,1)
+        self.assertEqual(retained['status'],'CONSISTENT')
+        self.assertEqual(retained['dependencies']['preserved_slots'],['first','second'])
+        self.assertTrue(retained['dependencies']['approval_requires_review'])
+        with self.assertRaises(commerce.Rejected):
+            commerce.place(self.db,1,FIXTURE,old)
+        fresh=commerce.preview(self.db,1,FIXTURE)['confirmation_id']
+        with connect(self.db) as db:
+            db.execute('BEGIN IMMEDIATE')
+            changed=next(d for r in menu for d in r['dishes'] if d['id']=='d1')
+            changed['price_paise']+=1
+            catalog_revision.replace_catalog(db,menu)
+            changed['price_paise']-=1
+            catalog_revision.replace_catalog(db,menu)
+        stale=meal_intent.reconciliation(self.db,1)
+        self.assertEqual(stale['status'],'REQUIRES_REVALIDATION')
+        self.assertEqual(stale['dependencies']['preserved_slots'],['first'])
+        self.assertEqual(stale['dependencies']['affected'],['assignment:second','basket','checkout'])
+        with self.assertRaises(commerce.Rejected):
+            commerce.place(self.db,1,FIXTURE,fresh)
+
+    def test_requirement_patch_preserves_other_constraints_and_draft_selections(self):
+        self.edit(0,'add_slot','first',quantity=1)
+        self.edit(1,'set_requirements','first',requirements={'allergens':['peanut'],'budget_paise':50000})
+        self.edit(2,'select','first',dish_id='d4')
+        self.edit(3,'add_slot','second',quantity=1)
+        self.edit(4,'select','second',dish_id='d1')
+        result=self.edit(5,'set_requirements','first',requirements={'budget_paise':1})
+        first,second=result['slots']
+        self.assertIsNone(first['dish_id'])
+        self.assertEqual(first['requirements']['allergens'],['peanut'])
+        self.assertEqual(second['dish_id'],'d1')
+        self.assertEqual([entry['slot_id'] for entry in result['draft_selection_impact']],['first'])
+
+    def test_allocation_cannot_fall_back_to_legacy_when_scoped_evidence_disappears(self):
+        proposals.apply(self.db,1,self.reviewed_allocation())
+        with connect(self.db) as db:
+            db.execute('UPDATE meal_allocations SET dependency_evidence=NULL WHERE user_id=1')
+        self.assertEqual(meal_intent.reconciliation(self.db,1)['status'],'REQUIRES_REVALIDATION')
+        with self.assertRaises(commerce.Rejected):
+            commerce.preview(self.db,1,FIXTURE)
 
     def test_reviewed_incompatible_requirements_preserve_then_repair_allocation(self):
         self.edit(0,'add_slot','first',quantity=1)

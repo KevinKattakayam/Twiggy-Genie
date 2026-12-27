@@ -40,6 +40,12 @@ def allocate_cost(subtotal_paise, shares):
             for s in sorted(allocated,key=lambda s:s['member_id'])]
 
 
+def verified_quantity(required, selected_units, has_fractional_share):
+    """Cost weights do not establish how many purchased units a member receives."""
+    return required is None or (type(required) is int and 1 <= required <= 20
+                                and not has_fractional_share and selected_units == required)
+
+
 def quote(path,uid,group_id,expected_revision,dish_id,quantity,shares,*,expected_bindings=None,bearer_digest=None):
     """Return a non-authorizing quote against a locked authoritative state."""
     with closing(connect(path,mode='rw')) as db,db:
@@ -89,7 +95,8 @@ def _quote_in_transaction(db,uid,group_id,expected_revision,dish_id,quantity,sha
         if own['revision']:
             state,_=groups._validated_requirements(own['values'],own['revision'])
             effective=request_intelligence.compose(user,conf,state)
-            if effective['status']!='READY' or effective['quantity'] is not None:
+            if effective['status']!='READY' or not verified_quantity(
+                    effective['quantity'],sum(qty for _,qty in selected),member_id in by_member):
                 return {'status':'UNKNOWN','reason':'participant_requires_review','authorization':'NOT_GRANTED'}
             levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
             if effective['diet_requirements']:conf['request_diet']=max(effective['diet_requirements'],key=lambda x:levels[x])

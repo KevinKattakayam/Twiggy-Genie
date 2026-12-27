@@ -12,7 +12,7 @@ import json
 import math
 import secrets
 import time
-from backend import allocation_verifier, collaborative_groups as groups, commerce, group_allocation_verifier, request_intelligence
+from backend import allocation_verifier, catalog_revision, collaborative_groups as groups, commerce, group_allocation_verifier, request_intelligence
 from backend.dev_api import connect
 
 MAX_BYTES=4000000
@@ -22,6 +22,12 @@ _DISH=('id','available','kind','jain_friendly','allergens','price_paise','spice_
 
 def _canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False)
 def _digest(value):return sha256(_canonical(value).encode()).hexdigest()
+
+
+def _facts_digest(payload):
+    # The optional explanation is independently derived and verified. Omitting
+    # it from older receipts must not invalidate the underlying decision.
+    return _digest({key: value for key, value in payload.items() if key != 'change_summary'})
 
 
 def _change_summary(participants):
@@ -108,6 +114,7 @@ def capture(db,uid,group_id,revision,slots,assignment,*,event,operation_ref,appr
           'assignment':[d for _,d in pairs],'before':before,'locked':locks,'expected_quantity':expected_quantity})
     from backend import group_proposals
     payload={'version':1,'event':event,'group_id':group_id,'operation_ref':operation_ref,
+             'operation_binding_version':1,
              'group_revision':revision,'bindings':binding,'shared_budget_paise':group[2],
              'allow_multiple_restaurants':groups.multiple_restaurants(db,group_id),
              'account_fingerprint':group_proposals._fingerprint(db,group_id),
@@ -133,10 +140,18 @@ def _verify(payload):
         if not isinstance(members,list) or not 1<=len(members)<=20:return 'INVALID'
         if len({m['member_id'] for m in members})!=len(members):return 'INVALID'
         if any(type(m['user_id']) is not int for m in members) or len({m['user_id'] for m in members})!=len(members):return 'INVALID'
+        bindings = payload['bindings']
+        bindings_by_member = {row['member_id']: row for row in bindings['members']}
+        if (bindings['group_revision'] != payload['group_revision']
+                or len(bindings_by_member) != len(bindings['members'])
+                or set(bindings_by_member) != {member['member_id'] for member in members}
+                or payload['authorization'] != 'NOT_GRANTED' or payload['authenticity'] != 'NOT_ESTABLISHED'):
+            return 'INVALID'
         if sum(sum(s['quantity'] for s in m['slots']) for m in members)>20:return 'INVALID'
         prices=Counter(d['id'] for r in catalog for d in r['dishes']);total=0;restaurant_ids=set()
         restaurants={d['id']:r['id'] for r in catalog for d in r['dishes']}
         for m in members:
+            if m['constraints']['version'] != bindings_by_member[m['member_id']]['cart_revision']:return 'INVALID'
             choices=m['assignment'];slots=m['slots']
             if len(choices)!=len(slots) or not choices or len(set(choices))!=len(choices):return 'INVALID'
             if any(prices.get(d)!=1 for d in choices):return 'INVALID'
@@ -190,6 +205,8 @@ def store(db,payload):
                (rid,payload['group_id'],payload['event'],payload['operation_ref'],raw,_digest(payload),payload['created_at']))
     db.executemany(f'INSERT INTO {members_table} VALUES(?,?,?)',
                    [(rid,m['user_id'],m['member_id']) for m in payload['participants']])
+    db.execute('INSERT INTO group_receipt_operation_bindings_v1 VALUES(?,?,?,?,?)',
+               (payload['group_id'], payload['event'], payload['operation_ref'], rid, _facts_digest(payload)))
     return rid
 
 
@@ -236,22 +253,30 @@ def _operation_link(db,payload,receipt_id):
         membership={(r[0],r[1]) for r in db.execute(f'SELECT user_id,member_id FROM {member_table} WHERE receipt_id=?',(receipt_id,)).fetchall()}
         if membership!={(m['user_id'],m['member_id']) for m in payload['participants']}:return False
         if event=='PROPOSAL_APPLIED':
-            row=db.execute("SELECT slots,assignment,bindings,group_revision FROM group_proposals_v1 WHERE group_id=? AND proposal_id=? AND state='COMMITTED'",(group_id,ref)).fetchone()
+            row=db.execute("""SELECT slots,assignment,bindings,group_revision,account_fingerprint,request_hash,result_revision
+                              FROM group_proposals_v1 WHERE group_id=? AND proposal_id=? AND state='COMMITTED'""",(group_id,ref)).fetchone()
             if not row:return False
             slots=json.loads(row[0]);assignment=json.loads(row[1]);bindings=json.loads(row[2])
-            if len(slots)!=len(assignment) or row[3]!=payload['group_revision'] or bindings!=payload['bindings']:return False
+            from backend import group_proposals
+            request_hash = sha256(group_proposals._canonical({'slots': slots, 'assignment': assignment, 'bindings': bindings}).encode()).hexdigest()
+            if (len(slots)!=len(assignment) or row[3]!=payload['group_revision'] or bindings!=payload['bindings']
+                    or row[4]!=payload['account_fingerprint'] or row[5]!=request_hash or row[6]!=row[3]+1):return False
             if sorted((slot['member_id'],slot['quantity'],dish) for slot,dish in zip(slots,assignment))!=_captured_assignment(payload):return False
             for approval in payload['approval_references']:
                 found=db.execute('SELECT selection_revision FROM group_proposal_approvals_v1 WHERE proposal_id=? AND user_id=?',(ref,approval['user_id'])).fetchone()
                 if found!=(approval['selection_revision'],):return False
             return True
         from backend import group_checkout
-        row=db.execute("SELECT order_id,host_user_id,confirmation_hash,slots,assignment,bindings,group_revision,snapshot FROM group_checkouts_v1 WHERE group_id=? AND checkout_id=?",(group_id,ref)).fetchone()
+        row=db.execute("""SELECT order_id,host_user_id,confirmation_hash,slots,assignment,bindings,group_revision,snapshot,account_fingerprint,state
+                           FROM group_checkouts_v1 WHERE group_id=? AND checkout_id=?""",(group_id,ref)).fetchone()
         if not row:return False
         if event=='ORDER_PLACED' and not group_checkout._committed(db,group_id,ref,*row[:3]):return False
+        if db.execute('SELECT snapshot,consumed FROM confirmations WHERE token_hash=? AND user_id=?',
+                      (row[2], row[1])).fetchone() != (row[7], int(row[9] == 'COMMITTED')):return False
         slots=json.loads(row[3]);assignment=json.loads(row[4]);bindings=json.loads(row[5]);snapshot=json.loads(row[7])
         bindings.pop('_recovery_binding',None)
-        if len(slots)!=len(assignment) or row[6]!=payload['group_revision'] or bindings!=payload['bindings']:return False
+        if (len(slots)!=len(assignment) or row[6]!=payload['group_revision'] or bindings!=payload['bindings']
+                or row[8]!=payload['account_fingerprint']):return False
         if sorted((slot['member_id'],slot['quantity'],dish) for slot,dish in zip(slots,assignment))!=_captured_assignment(payload):return False
         quantities=Counter()
         for _,quantity,dish in _captured_assignment(payload):quantities[dish]+=quantity
@@ -261,8 +286,10 @@ def _operation_link(db,payload,receipt_id):
             if (snapshot.get('restaurant_policy')!='MULTIPLE_SIMULATED' or
                 snapshot.get('restaurant_partitions')!=group_checkout._partition_specs(items,slots,assignment)):return False
         elif snapshot.get('restaurant_partitions') is not None:return False
-        prices={d['id']:d['price_paise'] for r in payload['catalog'] for d in r['dishes']}
-        if any(item['unit_price_paise']!=prices.get(item['dish_id']) for item in items):return False
+        facts = {dish['id']: (restaurant['id'], dish['price_paise'], dish['kind'], dish.get('allergens'))
+                 for restaurant in payload['catalog'] for dish in restaurant['dishes']}
+        if any((item['restaurant_id'], item['unit_price_paise'], item['kind'], item.get('allergens'))
+               != facts.get(item['dish_id']) for item in items):return False
         return snapshot['total_paise']==snapshot['subtotal_paise']==payload['subtotal_paise']
     except (KeyError,TypeError,ValueError,OverflowError,json.JSONDecodeError):return False
 
@@ -282,6 +309,12 @@ def inspect(path,uid,bearer,group_id,receipt_id):
             valid=_verify(payload)
         except (ValueError,TypeError,KeyError,json.JSONDecodeError):return {'status':'INCONSISTENT_EVIDENCE','authorization':'NOT_GRANTED'}
         if valid!='VERIFIED':return {'status':'INCONSISTENT_EVIDENCE','authorization':'NOT_GRANTED'}
+        anchor = db.execute("""SELECT receipt_id,facts_sha256 FROM group_receipt_operation_bindings_v1
+                              WHERE group_id=? AND event_type=? AND operation_ref=?""",
+                            (group_id, row[0], row[1])).fetchone()
+        if ((anchor is not None or 'operation_binding_version' in payload)
+                and (payload.get('operation_binding_version') != 1 or anchor != (receipt_id, _facts_digest(payload)))):
+            return {'status':'INCONSISTENT_EVIDENCE','authorization':'NOT_GRANTED'}
         linked=_operation_link(db,payload,receipt_id)
         personal={}
         if linked and payload['event']=='ORDER_PLACED':
@@ -299,6 +332,9 @@ def inspect(path,uid,bearer,group_id,receipt_id):
                 'status':'VERIFIED_AGAINST_CAPTURED_EVIDENCE' if linked else 'OPERATION_EVIDENCE_MISSING',
                 'subtotal_paise':payload['subtotal_paise'],'participant_count':len(payload['participants']),
                 'catalog_revision':payload['bindings']['catalog_revision'],
+                'operation_binding': ('MATCHED' if anchor else 'LEGACY_OPERATION_LINK') if linked else 'UNAVAILABLE',
+                'menu_revision_freshness': ('CURRENT' if catalog_revision.current(db) == payload['bindings']['catalog_revision']
+                                      else 'HISTORICAL_OR_UNAVAILABLE') if linked else 'NOT_CHECKED',
                 'historical_scope':'SELECTED_FACTS_ONLY','current_state':'NOT_CHECKED',
                 'authenticity':'NOT_ESTABLISHED','authorization':'NOT_GRANTED',
                 **personal,
@@ -313,6 +349,7 @@ def _retire(db, row, reason, requested_by, now):
     members='group_checkout_review_receipt_members_v1' if event=='CHECKOUT_PREPARED' else 'group_receipt_members_v1'
     table='group_checkout_review_receipts_v1' if event=='CHECKOUT_PREPARED' else 'group_decision_receipts_v1'
     db.execute(f'DELETE FROM {members} WHERE receipt_id=?',(rid,))
+    db.execute('DELETE FROM group_receipt_operation_bindings_v1 WHERE receipt_id=?', (rid,))
     db.execute(f'DELETE FROM {table} WHERE receipt_id=?',(rid,))
 
 

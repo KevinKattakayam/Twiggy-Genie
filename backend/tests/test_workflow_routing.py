@@ -52,10 +52,11 @@ class WorkflowGrammarTest(unittest.TestCase):
             with self.subTest(text=text): self.assertIsNotNone(workflow_routing.basket_blocker(text))
 
 class WorkflowStateTest(unittest.IsolatedAsyncioTestCase):
-    async def check_route(self,message,status,restaurants,assignment=None,cart=None,slots=None):
+    async def check_route(self,message,status,restaurants,assignment=None,cart=None,slots=None,evidence=None):
         slots=slots or [{'id':'first','locked':False},{'id':'second','locked':True}]
         state={'status':status}
         if assignment is not None: state['assignment']=assignment
+        state.update(evidence or {})
         with patch.object(genie.meal_intent,'read',return_value={'revision':2,'slots':slots}), \
              patch.object(genie.meal_intent,'reconciliation',return_value=state), \
              patch.object(genie,'connect',return_value=MagicMock()), \
@@ -71,19 +72,34 @@ class WorkflowStateTest(unittest.IsolatedAsyncioTestCase):
     async def test_repair_uses_known_unavailable_assignments_including_locked(self):
         catalog=[{'open':True,'dishes':[{'id':'a','available':False},{'id':'b','available':True}]}]
         assignment={'first':'a','second':'b'}
-        self.assertEqual(await self.check_route('Repair my basket.','REQUIRES_REVALIDATION',catalog,assignment),'repair')
+        evidence={'verification':{'status':'INVALID'}}
+        self.assertEqual(await self.check_route('Repair my basket.','REQUIRES_REVALIDATION',catalog,assignment,evidence=evidence),'repair')
         locked=[{'id':'first','locked':True},{'id':'second','locked':False}]
-        self.assertEqual(await self.check_route('Repair my basket.','REQUIRES_REVALIDATION',catalog,assignment,slots=locked),'repair')
+        self.assertEqual(await self.check_route('Repair my basket.','REQUIRES_REVALIDATION',catalog,assignment,slots=locked,evidence=evidence),'repair')
         self.assertIsNone(await self.check_route('Repair my basket.','NONE',catalog,assignment))
         self.assertIsNone(await self.check_route('Repair my basket.','SUPERSEDED',catalog,assignment))
         self.assertIsNone(await self.check_route('Repair my basket.','REQUIRES_RECONCILIATION',catalog,assignment))
         unknown=[{'open':True,'dishes':[{'id':'a','available':None},{'id':'b','available':True}]}]
-        self.assertIsNone(await self.check_route('Repair my basket.','REQUIRES_REVALIDATION',unknown,assignment))
+        self.assertIsNone(await self.check_route('One selected dish is unavailable. Repair the meals.',
+                                                 'REQUIRES_REVALIDATION',unknown,assignment,evidence=evidence))
+    async def test_repair_routes_verified_structural_change_and_policy_conflict(self):
+        catalog=[{'open':True,'dishes':[{'id':'a','available':True},{'id':'b','available':True}]}]
+        assignment={'first':'a','second':'b'}
+        changed={'slot_changes':{'added':['third'],'removed':['second']}}
+        slots=[{'id':'first','locked':True},{'id':'third','locked':False}]
+        self.assertEqual(await self.check_route('Repair my basket.','REQUIRES_RECONCILIATION',
+                         catalog,assignment,slots=slots,evidence=changed),'repair')
+        evidence={'verification':{'status':'INVALID','reasons':['budget']}}
+        self.assertEqual(await self.check_route('Repair my basket.','SUPERSEDED',catalog,assignment,evidence=evidence),'repair')
+        self.assertIsNone(await self.check_route('One selected dish is unavailable. Repair the meals.',
+                                                'SUPERSEDED',catalog,assignment,evidence=evidence))
     async def test_multiple_affected_and_singular_assertion(self):
         catalog=[{'open':True,'dishes':[{'id':'a','available':False},{'id':'b','available':False}]}]
         assignment={'first':'a','second':'b'}
-        self.assertEqual(await self.check_route('Repair my basket.','REQUIRES_REVALIDATION',catalog,assignment),'repair')
-        self.assertIsNone(await self.check_route('One selected dish is unavailable. Repair the meals.','REQUIRES_REVALIDATION',catalog,assignment))
+        evidence={'verification':{'status':'INVALID'}}
+        self.assertEqual(await self.check_route('Repair my basket.','REQUIRES_REVALIDATION',catalog,assignment,evidence=evidence),'repair')
+        self.assertIsNone(await self.check_route('One selected dish is unavailable. Repair the meals.',
+                                                'REQUIRES_REVALIDATION',catalog,assignment,evidence=evidence))
 
     def test_spice_request_grammar_does_not_guess_negations_or_hypotheticals(self):
         from backend import workflow_routing

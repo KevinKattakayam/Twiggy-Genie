@@ -51,6 +51,19 @@ class GroupReceiptCheckoutTest(unittest.TestCase):
         with connect(self.db) as db:db.execute('DELETE FROM group_order_outbox_v1 WHERE order_id=?',(result['order_id'],))
         self.assertEqual(receipts.inspect(self.db,1,checkout_fixture.TOKENS[1],self.gid,rid)['status'],'OPERATION_EVIDENCE_MISSING')
 
+    def test_rehashed_feasible_policy_rewrite_cannot_replace_committed_facts(self):
+        _, result = self.place()
+        rid = result['receipt_id']
+        with connect(self.db) as db:
+            raw = db.execute('SELECT payload FROM group_decision_receipts_v1 WHERE receipt_id=?', (rid,)).fetchone()[0]
+            changed = json.loads(raw)
+            changed['participants'][0]['policy']['budget'] += 1
+            self.assertEqual(receipts._verify(changed), 'VERIFIED')
+            db.execute('UPDATE group_decision_receipts_v1 SET payload=?,payload_sha256=? WHERE receipt_id=?',
+                       (json.dumps(changed), receipts._digest(changed), rid))
+        checked = receipts.inspect(self.db, 1, checkout_fixture.TOKENS[1], self.gid, rid)
+        self.assertEqual(checked['status'], 'INCONSISTENT_EVIDENCE')
+
     def test_operation_assignment_must_match_captured_evidence(self):
         preview,result=self.place();rid=result['receipt_id']
         with connect(self.db) as db:

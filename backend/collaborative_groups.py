@@ -262,22 +262,29 @@ def set_requirements(path,uid,group_id,expected_revision,expected_requirements_r
                 'requirement_id':identity,'status':'REVIEW_REQUIRED','checkout_authorization':'NOT_GRANTED'}
 
 
-def _snapshot(db,uid,items,budget,restaurants,group_id):
+def _effective_policy(db,uid,budget,group_id):
     from backend import request_intelligence
     user=commerce.profile(db,uid);conf=commerce.settings(db,uid)
     if budget is not None:conf['budget_paise']=min(budget,conf['budget_paise'] if conf['budget_paise'] is not None else user['budget']*100)
     owned=_requirements(db,uid,group_id)
+    quantity=None
     if owned['revision']:
         state,_=_validated_requirements(owned['values'],owned['revision'])
         composed=request_intelligence.compose(user,conf,state)
         if composed['status']!='READY':raise commerce.Rejected('Personal requirements require review.')
-        if composed['quantity'] is not None and sum(items.values())!=composed['quantity']:
-            raise commerce.Rejected('Personal portion requirement is not met.')
+        quantity=composed['quantity']
         diets=composed['diet_requirements']; levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
         if diets:conf['request_diet']=max(diets,key=lambda diet:levels[diet])
         conf['request_allergens']=composed['allergens']
         for field in ('budget_paise','per_item_budget_paise','min_spice_level','max_spice_level','max_eta_minutes'):
             conf[field]=composed[field]
+    return user,conf,quantity,owned['values'].get('cuisine')
+
+
+def _snapshot(db,uid,items,budget,restaurants,group_id):
+    user,conf,quantity,_=_effective_policy(db,uid,budget,group_id)
+    if quantity is not None and sum(items.values())!=quantity:
+        raise commerce.Rejected('Personal portion requirement is not met.')
     if multiple_restaurants(db,group_id):
         from backend import group_multi_snapshot
         return group_multi_snapshot.snapshot(user,conf,items,restaurants)

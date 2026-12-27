@@ -55,8 +55,12 @@ async def synthetic_provider(http,key,model,messages,tools):
                   'budget_paise':20000,'budget_scope':'per_item','max_spice_level':2}
         if '60 मिनट' in text:
             criteria['max_eta_minutes']=60
+        unresolved=[]
+        if 'एलर्जी है' in text:
+            criteria.update(budget_scope='unknown',request_allergens=[])
+            unresolved=['budget_scope','quantity','allergens']
         return ({'role':'assistant','tool_calls':[{'id':'fixture-discovery','type':'function','function':{
-            'name':'find_matching_listings','arguments':json.dumps({'criteria':criteria,'unresolved':[]})}}]},
+            'name':'find_matching_listings','arguments':json.dumps({'criteria':criteria,'unresolved':unresolved})}}]},
             {'prompt_tokens':29,'completion_tokens':14})
     assert any(tool['function']['name']=='propose_customer_requirements' for tool in tools)
     if 'मुझे दो हिस्से चाहिए' in text:
@@ -275,6 +279,36 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
                     state = owner.get('/api/genie/state').json()
                     self.assertEqual(state['cart']['items'], [])
                     self.assertIsNone(state['order_id'])
+                    def chat(text):
+                        response = owner.post('/api/genie/chat', json={'message':text})
+                        response.raise_for_status()
+                        return response.text
+
+                    redundant = chat('Find millet under ₹1500')
+                    self.assertIn('event: recommendations\n', redundant, redundant)
+                    self.assertNotIn('whole order or for each dish', redundant)
+                    asked = chat('दो सौ रुपये में Jain millet दिखाइए, एलर्जी है, डिलीवरी 60 मिनट में')
+                    self.assertIn('किन एलर्जन', asked, asked)
+                    self.assertNotIn('event: recommendations\n', asked)
+                    self.assertIn('किन एलर्जन', chat('sesame or milk'))
+                    self.assertIn('कितने हिस्सों', chat('sesame'))
+                    restart()
+                    self.assertIn('कितने हिस्सों', chat('/resume'))
+                    self.assertIn('पूरे ऑर्डर', chat('मुझे दो हिस्से चाहिए'))
+                    answered = chat('हर डिश का')
+                    cards = next((json.loads(frame.split('\ndata: ',1)[1]) for frame in answered.split('\n\n')
+                                  if frame.startswith('event: recommendations\n')), None)
+                    self.assertIsNotNone(cards, answered)
+                    values = cards['grounded_evidence']['request_requirements']['values']
+                    self.assertEqual((values['quantity'], values['budget_scope'], values['request_allergens'],
+                                      values['max_eta_minutes'], values['requested_diet']),
+                                     (2, 'per_item', ['sesame'], 60, 'jain'))
+                    self.assertNotEqual(
+                        cards['grounded_evidence']['request_intelligence']['clarification']['reason'],
+                        'quantity_provenance',
+                    )
+                    self.assertTrue(cards['read_only'])
+                    self.assertEqual(owner.get('/api/genie/state').json()['cart']['items'], [])
                     evidence, dish_id = self.assert_typed_discovery(
                         owner, 'दो सौ रुपये प्रति डिश में Jain millet दिखाइए, बिना तिल, तीखापन दो तक, डिलीवरी 60 मिनट में')
                     refinement = owner.post('/api/genie/chat',json={'message':'थोड़ा कम तीखा दिखाइए'})

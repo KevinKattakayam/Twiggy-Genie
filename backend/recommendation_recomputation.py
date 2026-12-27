@@ -9,7 +9,7 @@ import json
 import os
 import secrets
 import time
-from backend import allocation_verifier,commerce,food_continuation,proposals,request_store,intent_graph,catalog_revision
+from backend import allocation_verifier,commerce,food_continuation,proposals,request_store,intent_graph,catalog_revision,request_intelligence
 from backend.dev_api import connect
 from backend.search import literal_contains, normalized
 
@@ -123,6 +123,49 @@ def _multi_reusable(db, baseline, evidence, cached, binding):
         return set()
 
 
+def _dependency_impact(db, session, baseline, user, conf, items, catalog, *, request_stale):
+    """Compare fresh dependency inputs and propagate them through candidate edges."""
+    from backend.recommendation_assurance import ranking_inputs
+    old=baseline.get('dependency_inputs')
+    if not old:
+        return None
+    graph=baseline['graph']
+    try:
+        uid=session['uid']
+        if graph['owner']!=uid:
+            return None
+        account={key:intent_graph.fact_digest(value) for key,value in user.items()}
+        order={key:intent_graph.fact_digest(value) for key,value in conf.items() if key!='version'}
+        candidates=baseline['candidate_ids']
+        listings=intent_graph.catalog_facts(catalog,set(candidates)|items.keys())
+        merchant=intent_graph.listing_changes(db,old['listings'],listings,old['catalog'],catalog_revision.current(db))
+        common={
+            'account':intent_graph.changed_fields(old['account'],account),
+            'order':intent_graph.changed_fields(old['order'],order),
+            'cart':old['cart']!=items or bool(items.keys() & merchant.keys()),
+            'catalog_source':old['catalog_source']!=commerce.catalog_label(catalog),
+            'request':request_stale,
+        }
+        nodes={node['id']:node for node in graph['nodes']}
+        seeds={key for key,node in nodes.items() if node['type']=='state_binding' and any(common.values())}
+        identities={dish:candidate_identity(uid,baseline['context_id'],dish) for dish in candidates}
+        if set(identities.values())!={key for key,node in nodes.items() if node['type']=='recommendation_candidate'}:
+            return None
+        for edge in graph['edges']:
+            if (nodes[edge['target']]['type']=='catalog_fact' and
+                    any(edge['source']==identities[dish] for dish in merchant.keys() & identities.keys())):
+                seeds.add(edge['target'])
+        affected=set(intent_graph.recommendation_affected(graph,seeds))
+        ranking_changed=intent_graph.fact_digest(ranking_inputs(db,session,old['ranking']))!=old['ranking_digest']
+        return {'changed':common,'changed_candidate_listings':sorted(merchant.keys() & identities.keys()),
+                'recheck_candidates':[dish for dish in candidates if identities[dish] in affected],
+                'preserved_feasibility_candidates':[dish for dish in candidates if identities[dish] not in affected],
+                'ranking_changed':ranking_changed,
+                'scope':'previously_verified_candidates'}
+    except (KeyError,TypeError,ValueError,AttributeError):
+        return None
+
+
 def recompute(db_path, session, baseline, *, now=None, force_full=False):
     owner=session.get('uid'); context=session.get('recommendation_context')
     if (type(owner) is not int or not isinstance(baseline,dict) or baseline.get('owner')!=owner
@@ -156,6 +199,13 @@ def recompute(db_path, session, baseline, *, now=None, force_full=False):
                     request_stale=True;changed=True;reason=reason or 'request_changed'
             except commerce.Rejected:
                 request_stale=True;changed=True;reason=reason or 'request_unavailable'
+        impact=_dependency_impact(db,session,baseline,user,conf,items,catalog,request_stale=request_stale)
+        if impact and impact['ranking_changed']:
+            changed=True
+            reason=reason or 'ranking_preferences_changed'
+        scoped_reusable=(set(impact['preserved_feasibility_candidates']) if impact and not force_full
+                         and changed and not expired and not request_stale
+                         and (items or baseline.get('request_state') is not None) else set())
         projection=_single_candidate_projection(owner,baseline,user,conf,items,catalog,meal[0] if meal else 0)
         cached=session.get('recommendation_recompute_cache')
         can_reuse=(not force_full and changed and not expired and not request_stale and projection is not None
@@ -170,6 +220,7 @@ def recompute(db_path, session, baseline, *, now=None, force_full=False):
                 result.update(requires_revalidation=True,evidence_stale=True,
                               actionable_reference_stale=True,read_only_reusable=False)
             return {'status':'STALE','reason':reason,'decisions':decisions,
+                    'dependency_impact':impact,
                     'authorization':'NOT_GRANTED','selective_preservation':'DISABLED',
                     'operational_recomputation':{'scope':'single_candidate_empty_cart_read_only',
                         'recomputed':0,'reused':1,'fallback':None,
@@ -196,6 +247,10 @@ def recompute(db_path, session, baseline, *, now=None, force_full=False):
                     'requires_revalidation':bool(changed or expired),'evidence_stale':bool(changed or expired),
                     'actionable_reference_stale':bool(changed or expired),'read_only_reusable':False,
                     'fresh_feasibility':'UNKNOWN','reasons':[]}
+            if candidate in scoped_reusable:
+                result['fresh_feasibility']='VERIFIED'
+                decisions.append(result)
+                continue
             found=lookup.get(candidate)
             if candidate in duplicates:result['reasons']=['ambiguous_catalog_identity']
             elif found is None:result['reasons']=['catalog_missing']
@@ -208,6 +263,17 @@ def recompute(db_path, session, baseline, *, now=None, force_full=False):
             else:
                 try:
                     req=food_continuation.FoodContinuation.model_validate(baseline['requirements']) if baseline['requirements'] is not None else None
+                    if req and (req.budget_scope=='unknown' or req.spice_required):
+                        result['reasons']=['unresolved_request_requirements']
+                        decisions.append(result)
+                        continue
+                    if baseline.get('request_state') is not None:
+                        state=request_intelligence.RequestState.model_validate(baseline['request_state'])
+                        composed=request_intelligence.compose(user,conf,state)
+                        if composed['status']=='REJECTED':
+                            result.update(fresh_feasibility='REJECTED',reasons=composed['conflicts'])
+                            decisions.append(result)
+                            continue
                     scoped=proposals.narrow_order_constraints(conf,req.model_dump(),user=user) if req else dict(conf)
                     slot={'required_kind':baseline['required_kind']}
                     if req:
@@ -241,10 +307,12 @@ def recompute(db_path, session, baseline, *, now=None, force_full=False):
         else:
             session.pop('recommendation_recompute_cache',None)
     return {'status':'STALE' if changed or expired else 'CURRENT','reason':reason,'decisions':decisions,
+            'dependency_impact':impact,
             'authorization':'NOT_GRANTED','selective_preservation':'DISABLED',
-            'operational_recomputation':{'scope':'fixed_candidate_empty_cart_read_only' if multi is not None else 'single_candidate_empty_cart_read_only',
-                'recomputed':len(decisions)-len(reusable),'reused':len(reusable),
-                'fallback':None if reusable else ('independent_full_recompute' if force_full else 'dependency_change_or_incomplete'),
+            'operational_recomputation':{'scope':'scoped_candidate_feasibility' if scoped_reusable else
+                'fixed_candidate_empty_cart_read_only' if multi is not None else 'single_candidate_empty_cart_read_only',
+                'recomputed':len(decisions)-len(reusable|scoped_reusable),'reused':len(reusable|scoped_reusable),
+                'fallback':None if reusable or scoped_reusable else ('independent_full_recompute' if force_full else 'dependency_change_or_incomplete'),
                 'reused_feasibility_is_not_authorization':True}}
 
 

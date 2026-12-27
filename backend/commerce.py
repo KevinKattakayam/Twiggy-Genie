@@ -153,7 +153,15 @@ def snapshot(user, conf, items, restaurants, require_items=True):
         raise Rejected('Cart is empty.')
     if items and conf.get('spice_required'):
         raise Rejected('A qualitative spice request has no confirmed numeric level. Review it before adding or ordering.')
-    indexed = {dish['id']: (r, dish) for r in restaurants for dish in r['dishes']}
+    indexed = {}
+    for restaurant in restaurants:
+        for dish in restaurant['dishes']:
+            dish_id=dish['id']
+            if dish_id not in items:
+                continue
+            if dish_id in indexed:
+                raise Rejected('A cart dish has ambiguous catalog evidence.')
+            indexed[dish_id]=(restaurant,dish)
     chosen = []
     estimates = []
     restaurant_id = None
@@ -240,7 +248,12 @@ def snapshot(user, conf, items, restaurants, require_items=True):
 
 def cart_for_review(user, conf, items, restaurants, reason):
     """Show current catalog listings separately from an invalid checkout quote."""
-    indexed = {d['id']:d for r in restaurants for d in r['dishes']}
+    indexed = {}
+    for restaurant in restaurants:
+        for dish in restaurant['dishes']:
+            dish_id=dish['id']
+            if dish_id in items:
+                indexed[dish_id]=None if dish_id in indexed else dish
     listed_items = []
     for dish_id, quantity in sorted(items.items()):
         dish = indexed.get(dish_id)
@@ -564,6 +577,8 @@ def place(db_path, uid, restaurants, confirmation_id, acknowledgement=None, now=
         order_id = secrets.token_urlsafe(18)
         db.execute('INSERT INTO orders(id,user_id,confirmation_hash,snapshot,placed_at) VALUES(?,?,?,?,?)', (order_id,uid,digest,saved,now))
         db.execute('UPDATE confirmations SET consumed=1 WHERE token_hash=? AND user_id=?', (digest,uid))
+        from backend import checkout_decision_evidence
+        checkout_decision_evidence.record(db,uid,order_id,digest,live,binding,acknowledgement)
         db.execute('DELETE FROM cart_items WHERE user_id=?', (uid,))
         db.execute('UPDATE cart_settings SET version=version+1,budget_paise=NULL,request_allergens=?,max_eta_minutes=NULL WHERE user_id=?', ('[]',uid))
         db.execute('DELETE FROM cart_item_limits WHERE user_id=?', (uid,))
@@ -574,7 +589,8 @@ def place(db_path, uid, restaurants, confirmation_id, acknowledgement=None, now=
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 db.execute(f'DELETE FROM {table} WHERE user_id=?', (uid,))
         placement_reconstruction_evidence.capture_committed(db,uid,digest,order_id,now,placement_capture)
-        return {'order_id':order_id, 'retry':False, 'state':'PLACED', 'snapshot':live, 'simulated':True}
+        return {'order_id':order_id, 'retry':False, 'state':'PLACED', 'snapshot':live, 'simulated':True,
+                'decision_evidence':checkout_decision_evidence.inspect(db,uid,order_id)}
 
 def order_status(row, now):
     order_id, stored, placed, cancelled = row
@@ -599,10 +615,7 @@ def order_status_in_transaction(db, row, now):
 
 def track(db_path, uid, order_id, now=None, cancel=False, *, bearer_digest=None):
     with closing(connect(db_path)) as db, db:
-        if cancel:
-            db.execute('BEGIN IMMEDIATE')
-        elif bearer_digest is not None:
-            db.execute('BEGIN')
+        db.execute('BEGIN IMMEDIATE' if cancel else 'BEGIN')
         if bearer_digest is not None:
             from backend import transaction_authority
             if not transaction_authority.valid(db,uid,bearer_digest):raise Rejected('Authorization expired or revoked.')
@@ -621,17 +634,23 @@ def track(db_path, uid, order_id, now=None, cancel=False, *, bearer_digest=None)
                 raise Rejected('Cancellation is available only while the simulated order is PLACED.')
             db.execute('UPDATE orders SET cancelled_at=? WHERE id=? AND user_id=? AND cancelled_at IS NULL', (now,order_id,uid))
             current = order_status_in_transaction(db, (row[0],row[1],row[2],now), now)
-        from backend import order_lifecycle_outbox
+        from backend import checkout_decision_evidence, order_lifecycle_outbox
         current['local_event_delivery']=order_lifecycle_outbox.status_in_transaction(db,uid,order_id)['status']
+        current['decision_evidence']=checkout_decision_evidence.inspect(db,uid,order_id)
         return current
 
 def find_order_by_confirmation(db_path, uid, confirmation_id, *, bearer_digest=None):
     """Read-only recovery: absence does not establish that placement cannot still commit."""
     digest = sha256(confirmation_id.encode()).hexdigest()
     with closing(connect(db_path)) as db:
+        db.execute('BEGIN')
         if bearer_digest is not None:
-            db.execute('BEGIN')
             from backend import transaction_authority
             if not transaction_authority.valid(db,uid,bearer_digest):raise Rejected('Authorization expired or revoked.')
         row = db.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE confirmation_hash=? AND user_id=?', (digest, uid)).fetchone()
-        return order_status_in_transaction(db, row, time.time()) if row else None
+        if not row:
+            return None
+        from backend import checkout_decision_evidence
+        current = order_status_in_transaction(db, row, time.time())
+        current['decision_evidence'] = checkout_decision_evidence.inspect(db,uid,row[0])
+        return current

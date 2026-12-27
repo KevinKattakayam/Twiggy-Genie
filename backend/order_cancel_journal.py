@@ -61,6 +61,7 @@ def dispatch(path,uid,operation_id):
 
 
 def apply(path,uid,operation_id,workflow,order_id,*,bearer_digest=None):
+    from backend import checkout_decision_evidence
     cart_lifecycle.identity(operation_id);digest=_fingerprint(workflow,order_id)
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE')
@@ -73,7 +74,9 @@ def apply(path,uid,operation_id,workflow,order_id,*,bearer_digest=None):
         if not order:raise Conflict('Order unavailable.')
         if row[5]=='COMMITTED':
             if row[6] is None or order[3]!=row[6]:raise Conflict('Cancellation outcome requires reconciliation.')
-            return {**commerce.order_status_in_transaction(db,order,time.time()),'operation':{'id':operation_id,'status':'COMMITTED','replayed':True}}
+            return {**commerce.order_status_in_transaction(db,order,time.time()),
+                    'decision_evidence':checkout_decision_evidence.inspect(db,uid,order_id),
+                    'operation':{'id':operation_id,'status':'COMMITTED','replayed':True}}
         if row[5]!='DISPATCH_PENDING':raise Conflict('Cancellation is not dispatchable.')
         _authority(db,uid,workflow,row[2],row[3],row[4]);now=time.time()
         if commerce.order_status_in_transaction(db,order,now)['state']!='PLACED':raise Conflict('Order cannot be cancelled.')
@@ -81,7 +84,9 @@ def apply(path,uid,operation_id,workflow,order_id,*,bearer_digest=None):
         db.execute("UPDATE order_cancellation_operations_v1 SET state='COMMITTED',cancelled_at=?,updated_at=? WHERE user_id=? AND operation_id=?",(now,now,uid,operation_id))
         from backend import cancellation_reconstruction_evidence
         cancellation_reconstruction_evidence.capture(db,uid,operation_id,workflow,order_id,order,now)
-        return {**commerce.order_status_in_transaction(db,(order[0],order[1],order[2],now),now),'operation':{'id':operation_id,'status':'COMMITTED','replayed':False}}
+        return {**commerce.order_status_in_transaction(db,(order[0],order[1],order[2],now),now),
+                'decision_evidence':checkout_decision_evidence.inspect(db,uid,order_id),
+                'operation':{'id':operation_id,'status':'COMMITTED','replayed':False}}
 
 
 def reconcile(path,uid,operation_id):

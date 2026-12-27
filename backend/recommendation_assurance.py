@@ -11,7 +11,7 @@ import time
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from backend import allocation_verifier, commerce, proposals, food_continuation, request_intelligence, request_store, intent_graph
+from backend import allocation_verifier, catalog_revision, commerce, proposals, food_continuation, request_intelligence, request_store, intent_graph
 from backend.dev_api import connect
 from backend.search import literal_contains, normalized
 
@@ -158,6 +158,32 @@ def answer_quantity(db_path, session, *, context_id, request_id, expected_revisi
                                   'quantity':quantity},now=now)
 
 
+def ranking_inputs(db, session, ranking):
+    """Resolve current soft ranking signals separately from hard eligibility."""
+    if ranking!='catalog_order':
+        return None,None,[]
+    from backend import contextual_ranking, customer_preferences, learned_preferences
+    uid=session['uid']
+    tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    preferences=learned=None
+    if 'customer_preferences_v1' in tables:
+        try:
+            saved=customer_preferences.read_in_transaction(db,uid)
+            if saved['enabled']:
+                preferences=saved
+        except (customer_preferences.PreferenceConflict,ValueError,TypeError):
+            pass
+    if 'preference_learning_v1' in tables:
+        try:
+            inferred=learned_preferences.infer_in_transaction(db,uid)
+            if inferred['settings']['enabled']:
+                learned=inferred
+        except (ValueError,TypeError):
+            pass
+    rules=contextual_ranking.active_rules(session.get('context_ranking_context'),session.get('context_ranking_rules',[]))
+    return preferences,learned,rules
+
+
 def verify(db_path, session, proposal, *, now=None):
     """Reload current facts and independently check every proposed candidate."""
     proposal = proposal if isinstance(proposal,RecommendationProposal) else RecommendationProposal.model_validate(proposal)
@@ -200,21 +226,9 @@ def verify(db_path, session, proposal, *, now=None):
         composition = request_intelligence.compose(user, conf, request_state) if request_state else None
         # Preferences are opt-in soft ranking signals only. Eligibility below
         # continues to use authoritative account, order and catalog facts.
-        preferences=None
-        if proposal.ranking=='catalog_order' and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='customer_preferences_v1'").fetchone():
-            from backend import customer_preferences
-            try:
-                candidate_preferences=customer_preferences.read_in_transaction(db,session['uid'])
-                if candidate_preferences['enabled']:preferences=candidate_preferences
-            except (customer_preferences.PreferenceConflict,ValueError,TypeError):
-                preferences=None
-        learned=None
-        if proposal.ranking=='catalog_order' and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='preference_learning_v1'").fetchone():
-            from backend import learned_preferences
-            try:
-                candidate_learning=learned_preferences.infer_in_transaction(db,session['uid'])
-                if candidate_learning['settings']['enabled']:learned=candidate_learning
-            except (ValueError,TypeError):learned=None
+        preferences,learned,active_context=ranking_inputs(db,session,proposal.ranking)
+        rank_digest=intent_graph.fact_digest([preferences,learned,active_context])
+        catalog_binding=catalog_revision.current(db)
         output=[]
         for candidate in proposal.candidate_ids:
             if composition and composition['status'] == 'REJECTED':
@@ -284,8 +298,6 @@ def verify(db_path, session, proposal, *, now=None):
                     'scope':'candidate_and_prospective_cart'} if req is not None else None),
                 'unknown_facts':unknown,'catalog_source':snap['source'],
                 'ranking_reason':'catalog result order','approval_required_for_order':True})
-    from backend import contextual_ranking
-    active_context=contextual_ranking.active_rules(session.get('context_ranking_context'),session.get('context_ranking_rules',[])) if proposal.ranking=='catalog_order' else []
     explicit_soft=bool(req and ((req.cuisine and not req.cuisine_hard) or (req.restaurant_requirement and not req.restaurant_hard)))
     if proposal.ranking=='catalog_order' and ((preferences and any((preferences['cuisines'],preferences['preferred_spice'] is not None,preferences['preferred_budget_paise'] is not None,preferences.get('favorite_dish_ids')))) or (learned and (learned['frequent_dishes'] or learned['frequent_cuisines'] or learned['preferred_spice'] is not None or learned['median_food_subtotal_paise'] is not None)) or active_context or explicit_soft):
         preferences=preferences or {'cuisines':[],'preferred_spice':None,'preferred_budget_paise':None,'favorite_dish_ids':[]}
@@ -374,6 +386,7 @@ def verify(db_path, session, proposal, *, now=None):
     graph=intent_graph.recommendation_evidence_graph(session['uid'],ctx,output,catalog)
     # Retain only the bounded comparison baseline in this session. It is never
     # authority, and disappears on session replacement or process restart.
+    verified_ids=[row['candidate_id'] for row in output if row['status']=='VERIFIED']
     session['recommendation_recomputation_baseline']={
         'owner':session['uid'],'context_id':ctx['id'],'fingerprint':ctx['fingerprint'],
         'intent_revision':ctx['intent_revision'],'draft_revision':ctx.get('draft_revision'),
@@ -381,7 +394,15 @@ def verify(db_path, session, proposal, *, now=None):
         'requirements':json.loads(json.dumps(ctx.get('requirements'))),
         'restaurant_ids':dict(ctx['restaurant_ids']),'quantity':proposal.quantity,
         'required_kind':proposal.required_kind,
-        'candidate_ids':[row['candidate_id'] for row in output if row['status']=='VERIFIED'],
+        'candidate_ids':verified_ids,
+        'dependency_inputs':{
+            'account':{k:intent_graph.fact_digest(v) for k,v in user.items()},
+            'order':{k:intent_graph.fact_digest(v) for k,v in conf.items() if k!='version'},
+            'cart':dict(items),'catalog':catalog_binding,
+            'listings':intent_graph.catalog_facts(catalog,set(verified_ids)|items.keys()),
+            'ranking':proposal.ranking,'ranking_digest':rank_digest,
+            'catalog_source':commerce.catalog_label(catalog),
+        },
         'graph':graph}
     return {'schema_version':'recommendation_evidence_v1','status':'OK','context_id':ctx['id'],
             'decision_graph':graph,

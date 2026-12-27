@@ -63,6 +63,24 @@ class AutomaticIndividualRepairTests(unittest.TestCase):
         self.assertEqual(result['status'],'NEEDS_CUSTOMER_DECISION')
         with self.assertRaises(groups.GroupConflict):group_allocation.automatic_repair(self.db,2,self.gid,state['revision'],bearer_digest=self.token(2))
 
+    def test_automatic_repair_respects_explicit_portions_and_keeps_other_locks(self):
+        self.select(1,'d4',True);self.select(2,'d1');self.select(3,'d4')
+        state=groups.inspect(self.db,2,self.gid,bearer_digest=self.token(2))
+        changed=groups.set_requirements(self.db,2,self.gid,state['revision'],0,{'quantity':2},
+                                        bearer_digest=self.token(2))
+        result=group_allocation.automatic_repair(self.db,1,self.gid,changed['revision'],bearer_digest=self.token(1))
+        self.assertEqual(result['status'],'FEASIBLE',result)
+        assignments={a['member_id']:a for a in result['assignments']}
+        self.assertEqual(assignments[state['member_id']]['quantity'],2)
+        host=groups.inspect(self.db,1,self.gid,bearer_digest=self.token(1))
+        self.assertEqual((assignments[host['member_id']]['dish_id'],assignments[host['member_id']]['quantity']),('d4',1))
+        identity=group_proposals.create(self.db,1,fixture.TOKENS[1],self.gid,result['group_revision'],
+            result['slots'],[a['dish_id'] for a in result['assignments']],result['bindings'])['proposal_id']
+        with self.assertRaises(groups.GroupConflict):
+            group_proposals.apply(self.db,1,fixture.TOKENS[1],self.gid,identity)
+        group_proposals.approve(self.db,2,fixture.TOKENS[2],self.gid,identity)
+        self.assertEqual(group_proposals.apply(self.db,1,fixture.TOKENS[1],self.gid,identity)['status'],'COMMITTED')
+
 class AutomaticIndividualRepairHTTP(unittest.TestCase):
     def test_independent_accounts_review_and_apply_discovered_repair(self):
         import os,socket,sqlite3,subprocess,sys,tempfile,time

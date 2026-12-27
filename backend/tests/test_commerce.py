@@ -41,6 +41,43 @@ class CommerceTest(unittest.TestCase):
         self.sync_catalog()
         return commerce.place(self.db,user,self.fixtures,token,ack,now)
 
+    def test_ambiguous_listing_cannot_supply_a_checkout_price(self):
+        self.update()
+        duplicate=copy.deepcopy(next(d for r in self.fixtures for d in r['dishes'] if d['id']=='d4'))
+        duplicate['price_paise']+=1
+        self.fixtures[0]['dishes'].append(duplicate)
+        self.sync_catalog()
+        cart=commerce.view(self.db,1,self.fixtures)
+        self.assertFalse(cart['checkout_ready'])
+        self.assertIsNone(cart['items'][0]['listed_unit_price_paise'])
+        with self.assertRaisesRegex(commerce.Rejected,'ambiguous'):
+            self.preview()
+
+    def test_checkout_evidence_binds_exact_approval_and_execution(self):
+        self.update(user=3, quantity=11)
+        preview = self.preview(user=3)
+        token = preview['confirmation_id']
+        placed = self.place(token, user=3, ack=preview['preview']['total_paise'])
+        order_id = placed['order_id']
+        evidence = placed['decision_evidence']
+        self.assertEqual(evidence['status'], 'VERIFIED_AGAINST_REVIEWED_CHECKOUT')
+        self.assertEqual(evidence['approval'], 'EXACT_TOTAL_ACKNOWLEDGED')
+        self.assertEqual(evidence['authorization'], 'NOT_GRANTED')
+        recovered = commerce.find_order_by_confirmation(self.db, 3, token)
+        self.assertEqual(recovered['decision_evidence'], evidence)
+        self.assertIsNone(commerce.find_order_by_confirmation(self.db, 1, token))
+        cancelled = commerce.track(self.db, 3, order_id, now=1002, cancel=True)
+        self.assertEqual(cancelled['decision_evidence']['execution'], 'CANCELLED')
+        with connect(self.db) as db:
+            snapshot, ref = db.execute('SELECT snapshot,confirmation_hash FROM orders WHERE id=?', (order_id,)).fetchone()
+            changed = json.loads(snapshot)
+            changed['items'][0]['name'] = 'Edited dish listing'
+            raw = commerce.canonical(changed)
+            db.execute('UPDATE orders SET snapshot=? WHERE id=?', (raw, order_id))
+            db.execute('UPDATE confirmations SET snapshot=? WHERE token_hash=?', (raw, ref))
+        checked = commerce.track(self.db, 3, order_id, now=1003)
+        self.assertEqual(checked['decision_evidence']['status'], 'INCONSISTENT_EVIDENCE')
+
     def test_missing_revision_history_rejects_pending_checkout(self):
         self.update(dish='d4')
         token=self.preview()['confirmation_id']

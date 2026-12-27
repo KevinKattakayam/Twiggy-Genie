@@ -1,7 +1,74 @@
 """Read-only dish-loss scenarios for a currently verified meal assignment."""
 from copy import deepcopy
 from collections import Counter
+from heapq import nsmallest
 from backend import allocation_verifier, commerce, planning
+from backend.search import normalized
+
+
+def discover_meal_candidates(user, conf, catalog, slots, originals, *, max_checks, preferred_cuisine=None):
+    """Find bounded, individually verified candidates while retaining originals."""
+    counts = Counter(d['id'] for venue in catalog for d in venue['dishes'])
+    listings = {d['id']: (venue, d) for venue in catalog for d in venue['dishes']
+                if counts[d['id']] == 1}
+    city = normalized(user['city'])
+    local = [(venue, dish) for venue, dish in listings.values()
+             if isinstance(venue.get('city'), str) and normalized(venue['city']) == city
+             and venue.get('open') is True and dish.get('available') is True]
+    missing = any(count != 1 for count in counts.values()) or any(
+        not isinstance(venue.get('city'), str) or not venue['city'].strip()
+        or (normalized(venue['city']) == city and (type(venue.get('open')) is not bool or
+            any(type(d.get('available')) is not bool for d in venue['dishes'])))
+        for venue in catalog)
+    checked = 0
+    truncated = False
+    flexible = sum(not slot.get('locked') for slot in slots)
+    allowance = max_checks // max(flexible, 1)
+    pools = []
+    for slot, original in zip(slots, originals):
+        reference=slot.get('dish_id') if slot.get('locked') or original is None else original
+        pool = [reference] if reference else []
+        if not slot.get('locked'):
+            comparable = listings.get(reference)
+            local_count = len(local) - int(comparable in local)
+            def continuity(pair):
+                score, _ = planning._comparison(comparable, pair)
+                cuisine=pair[0].get('cuisine')
+                mismatch=bool(preferred_cuisine and
+                              (not isinstance(cuisine,str) or normalized(cuisine)!=normalized(preferred_cuisine)))
+                return (mismatch,)+tuple(-value for value in score)+(pair[1]['id'],)
+            def price(pair):
+                value = pair[1].get('price_paise')
+                return (type(value) is not int or value < 0,
+                        value if type(value) is int and value >= 0 else 0, continuity(pair))
+            # Reserve part of the scan and pool for low-cost choices so a
+            # changed whole-order limit can still be repaired.
+            cheap_limit = allowance // 3
+            near = nsmallest(allowance - cheap_limit,
+                              (pair for pair in local if pair[1]['id'] != reference), key=continuity)
+            cheap = nsmallest(allowance,
+                               (pair for pair in local if pair[1]['id'] != reference), key=price)
+            seen = {dish['id'] for _, dish in near}
+            ordered = near + [pair for pair in cheap if pair[1]['id'] not in seen][:cheap_limit]
+            truncated |= local_count > len(ordered)
+            verified = []
+            for venue, dish in ordered:
+                # One authoritative listing suffices for a one-slot check.
+                # The full basket is verified again by the proposal builder.
+                checked += 1
+                listing = {**venue, 'dishes':[dish]}
+                verdict = allocation_verifier.verify(user, conf, [listing], [slot], [dish['id']])
+                missing |= verdict['status'] == 'UNKNOWN'
+                if verdict['status'] == 'VERIFIED':
+                    verified.append((venue, dish))
+            cheap_ids = [dish['id'] for _, dish in nsmallest(6, verified, key=price)]
+            near_ids = [dish['id'] for _, dish in nsmallest(19, verified, key=continuity)]
+            selected = list(dict.fromkeys(near_ids[:13] + cheap_ids + near_ids))[:19]
+            truncated |= len(verified) > len(selected)
+            pool.extend(selected)
+        pools.append(pool)
+    return pools, {'scope':'BOUNDED_CURRENT_CATALOG','checked':checked,
+                   'truncated':truncated,'missing_evidence':missing}
 
 
 def evaluate(user,conf,catalog,slots,assignment,candidates,scenario_specs=None):

@@ -37,6 +37,29 @@ class RecommendationAssuranceTest(unittest.IsolatedAsyncioTestCase):
     def check(self,ids,**kw):
         return assurance.verify(self.db,self.owner,{'context_id':self.ref['context_id'],'candidate_ids':ids,**kw},now=11)
 
+    def test_scoped_request_reuses_feasibility_but_not_stale_authority(self):
+        from backend import catalog_revision, customer_preferences, recommendation_recomputation
+        req=assurance.food_continuation.FoodContinuation()
+        ref=assurance.issue(self.db,self.owner,self.results,requirements=req,quantity_confirmed=True,
+                            allow_selection=True,now=10)
+        selection={'context_id':ref['context_id'],'candidate_ids':['ck-103']}
+        self.assertEqual(assurance.verify(self.db,self.owner,selection,now=11)['candidates'][0]['status'],'VERIFIED')
+        baseline=self.owner['recommendation_recomputation_baseline']
+        with connect(self.db) as db:
+            db.execute('BEGIN IMMEDIATE')
+            menu=json.loads(db.execute('SELECT restaurants FROM development_catalog').fetchone()[0])
+            next(d for r in menu for d in r['dishes'] if d['id']=='ck-105')['price_paise']+=1
+            self.assertEqual(catalog_revision.replace_catalog(db,menu)['completeness'],'complete')
+        customer_preferences.save(self.db,1,{'expected_revision':0,'enabled':True,'preferred_spice':2})
+        result=recommendation_recomputation.recompute(self.db,self.owner,baseline,now=11)
+        full=recommendation_recomputation.recompute(self.db,self.owner,baseline,now=11,force_full=True)
+        self.assertEqual(result['decisions'],full['decisions'])
+        self.assertTrue(result['dependency_impact']['ranking_changed'])
+        self.assertEqual(result['dependency_impact']['preserved_feasibility_candidates'],['ck-103'])
+        self.assertEqual(result['operational_recomputation']['reused'],1)
+        self.assertTrue(result['decisions'][0]['actionable_reference_stale'])
+        self.assertEqual(assurance.verify(self.db,self.owner,selection,now=11)['status'],'STALE')
+
     def test_unicode_equivalent_request_matches_in_verification_and_recomputation(self):
         from backend import recommendation_recomputation as recompute
         with closing(connect(self.db)) as db,db:

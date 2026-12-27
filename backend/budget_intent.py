@@ -122,15 +122,19 @@ def interpret_budget(message: str) -> BudgetIntent | None:
 
 def scope_answer(message: str) -> Literal['whole', 'item', 'cancel'] | None:
     """Only an immediate, explicit scope answer resolves a pending amount."""
-    text = ' '.join(message.casefold().replace('’', "'").split()).rstrip('.!?').strip()
+    text = ' '.join(message.casefold().replace('’', "'").split()).rstrip('.!?।').strip()
     text = re.sub(r"^(?:please )?(?:(?:i meant|i mean|it is|it's|that is|that's|the budget is) )?"
                   r'(?:for )?(?:the )?', '', text)
     text = re.sub(r'\s+please$', '', text).strip()
-    if text in {'total', 'total budget', 'whole budget', 'whole order', 'whole cart', 'entire order', 'entire cart', 'order total', 'everything'}:
+    if text in {'total', 'total budget', 'whole budget', 'whole order', 'whole cart', 'entire order', 'entire cart', 'order total', 'everything',
+                'पूरे ऑर्डर', 'पूरे ऑर्डर का', 'पूरे ऑर्डर के लिए', 'कुल बजट',
+                'poore order', 'poore order ka', 'poore order ke liye', 'pura order', 'total ka'}:
         return 'whole'
-    if text in {'each', 'per dish', 'per item', 'per portion', 'each dish', 'each item', 'each portion', 'each dish budget', 'per item budget', 'per dish budget'}:
+    if text in {'each', 'per dish', 'per item', 'per portion', 'each dish', 'each item', 'each portion', 'each dish budget', 'per item budget', 'per dish budget',
+                'हर डिश', 'हर डिश का', 'हर डिश के लिए', 'प्रति डिश', 'प्रति आइटम',
+                'har dish', 'har dish ka', 'har dish ke liye', 'har item ka', 'ek dish ka'}:
         return 'item'
-    if text in {'cancel', 'no', 'never mind', 'nevermind'}:
+    if text in {'cancel', 'no', 'never mind', 'nevermind', 'रद्द करें', 'छोड़िए', 'rehne do', 'chhodo'}:
         return 'cancel'
     return None
 

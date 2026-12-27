@@ -8,12 +8,21 @@ from backend.search import normalized
 def verify(user, constraints, restaurants, slots, assignment, *, allow_multiple_restaurants=False):
     if len(slots)!=len(assignment) or not slots:
         return {'status':'INVALID','reasons':['incomplete_allocation']}
-    indexed={d['id']:(r,d) for r in restaurants for d in r['dishes']}
+    indexed={}
+    ambiguous=set()
+    for restaurant in restaurants:
+        for dish in restaurant['dishes']:
+            dish_id=dish['id']
+            if dish_id in indexed:
+                ambiguous.add(dish_id)
+            indexed[dish_id]=(restaurant,dish)
     total=0; restaurant_id=None; estimates=[]; counts=Counter(); reasons=[]; unknown=[]
     restrictions=frozenset(user['allergens']+constraints['request_allergens'])
     for slot,dish_id in zip(slots,assignment):
         if slot.get('locked') and slot.get('dish_id')!=dish_id:
             reasons.append('locked_selection'); continue
+        if dish_id in ambiguous:
+            unknown.append('dish_identity_ambiguous'); continue
         found=indexed.get(dish_id)
         if not found: unknown.append('dish_missing'); continue
         restaurant,dish=found
@@ -71,5 +80,6 @@ def verify(user, constraints, restaurants, slots, assignment, *, allow_multiple_
         if not estimates or None in estimates: unknown.append('eta_unknown')
         elif max(estimates)>constraints['max_eta_minutes']: reasons.append('eta_limit')
     return {'status':'INVALID' if reasons else 'UNKNOWN' if unknown else 'VERIFIED',
-            'reasons':sorted(set(reasons+unknown)), 'subtotal_paise':None if 'price_unknown' in unknown else total,
+            'reasons':sorted(set(reasons+unknown)),
+            'subtotal_paise':None if {'price_unknown','dish_missing','dish_identity_ambiguous'}.intersection(unknown) else total,
             'fees_and_taxes':'not modelled'}
