@@ -1748,10 +1748,10 @@ async def inspect_mixed_basket_review(group_id: str,review_id: str,twiggy_sessio
 
 
 @router.post('/groups/{group_id}/mixed-basket/reviews/{review_id}/approve')
-async def approve_mixed_basket_review(group_id: str,review_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+async def approve_mixed_basket_review(group_id: str,review_id: str,request: Request,allow_equivalent: bool=False,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_mixed_basket
     guard(request,x_twiggy_request)
-    return group_authorized_call(group_mixed_basket.approve,twiggy_session,group_id,review_id)
+    return group_authorized_call(group_mixed_basket.approve,twiggy_session,group_id,review_id,allow_equivalent=allow_equivalent)
 
 
 @router.delete('/groups/{group_id}/mixed-basket/reviews/{review_id}/approval')
@@ -3955,6 +3955,7 @@ async def create_model_compound_review(message,s,mcp,arguments,*,current=None):
         compound_operations=[op.model_dump() for op in draft.operations],
         compound_requirements=draft.requirements.model_dump() if draft.requirements else None)
     s['proposal_ids']={p['proposal_id'] for p in review['proposals']}
+    review['request_text'] = message
     return public_data(review)
 
 
@@ -4331,6 +4332,9 @@ async def openai_turn(message, s, mcp):
                         yield update
                     return
                 if name=='review_compound_cart' and type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
+                    if cart_updated:
+                        yield ('text', {'text': 'Check the confirmed cart update before requesting another edit.'})
+                        return
                     yield ('tool_started',{'label':'Checking combined cart changes','tool':name,'source':'model'})
                     try:
                         review=await create_model_compound_review(message,s,mcp,item.get('arguments'))
@@ -4837,6 +4841,9 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                         yield update
                     return
                 if name=='review_compound_cart' and name in names and type(s.get('uid')) is int:
+                    if cart_updated:
+                        yield ('text', {'text': 'Check the confirmed cart update before requesting another edit.'})
+                        return
                     yield ('tool_started',{'label':'Checking combined cart changes','tool':name,'source':'model'})
                     try:
                         review=await create_model_compound_review(message,s,mcp,function.get('arguments'))

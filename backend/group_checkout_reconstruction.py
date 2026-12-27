@@ -160,7 +160,7 @@ def _verify_restored(db,body):
     return db.execute("SELECT 1 FROM group_order_outbox_v1 WHERE order_id=? AND event_id=?",(order,body['group_event_id'])).fetchone() is not None
 
 
-def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory):
+def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory,*,verify_only=False):
     evidence=Path(evidence_path)
     if not evidence.is_absolute() or evidence.is_symlink():raise restore_lab.RecoveryBlocked('Group evidence path invalid.')
     try:
@@ -207,6 +207,8 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
             if previous:
                 if previous[0]!=checksum or not _verify_restored(db,body):raise restore_lab.RecoveryBlocked('Reconstructed group checkout differs.')
                 return {'status':'ALREADY_RECONSTRUCTED','admission':'BLOCKED','authenticity':'ED25519_VERIFIED','delivery':'RECONCILIATION_REQUIRED','tail':'UNKNOWN','cross_stream_order':'UNKNOWN'}
+            if verify_only:
+                raise restore_lab.RecoveryBlocked('Earlier ordered operation has not been reconstructed.')
             group,checkout,uid,order=body['group_id'],body['checkout_id'],body['user_id'],body['order_id']
             try:
                 old=_checkout(saved,group,checkout);current=_checkout(db,group,checkout)

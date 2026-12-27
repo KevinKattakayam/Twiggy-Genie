@@ -1,5 +1,6 @@
 """Bounded user-authored compound cart edits; never supplies approval."""
 import re
+from unicodedata import category
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from backend.food_continuation import FoodContinuation
@@ -7,15 +8,15 @@ from backend.food_continuation import FoodContinuation
 
 class Operation(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
-    operation: Literal['add', 'set', 'remove', 'replace']
+    operation: Literal['add', 'increase', 'decrease', 'set', 'remove', 'replace']
     target: str = Field(min_length=1, max_length=120)
     quantity: int | None = Field(default=None, ge=1, le=20)
     replacement: str | None = Field(default=None, min_length=1, max_length=120)
 
     @model_validator(mode='after')
     def validate_fields(self):
-        if (self.operation in ('add', 'set')) != (self.quantity is not None):
-            raise ValueError('A quantity is required only for add or set')
+        if (self.operation in ('add', 'increase', 'decrease', 'set')) != (self.quantity is not None):
+            raise ValueError('Invalid quantity for this operation')
         if (self.operation == 'replace') != (self.replacement is not None):
             raise ValueError('A replacement is required only for replace')
         return self
@@ -40,89 +41,157 @@ class ModelDraft(BaseModel):
 
 
 MODEL_TOOL = {'type':'function','function':{'name':'review_compound_cart',
-    'description':'Interpret every explicitly requested cart edit for customer review. Quote exact customer words for each edit. Use exact dish names from those words, or it/that only when the current cart has exactly one item. For restrictions, quote the entire explicit restriction phrase. List ambiguity or unsupported requirements as unresolved. Never apply or approve changes.',
+    'description':'Interpret every explicitly requested cart edit for customer review. Quote exact customer words for each edit. Use exact dish names from those words, or quote a pronoun whose antecedent the application can independently resolve. Use increase or decrease for changes relative to the existing quantity, and set for an absolute quantity. For restrictions, quote the entire explicit restriction phrase. List ambiguity or unsupported requirements as unresolved. Never apply or approve changes.',
     'parameters':ModelDraft.model_json_schema()}}
 
 
-def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None):
-    """Bind model evidence to customer text and resolve only unique references.
+# A conservative vocabulary for validating structured operation evidence,
+# independent of word order. Unknown semantic words require clarification.
+_QUANTITIES = {
+    **dict(zip('one two three four five six seven eight nine ten'.split(), range(1, 11))),
+    **dict(zip('ek do teen char paanch chhe saat aath nau das'.split(), range(1, 11))),
+    **dict(zip('एक दो तीन चार पाँच छह सात आठ नौ दस'.split(), range(1, 11))),
+    'chaar': 4, 'पांच': 5,
+}
+_OPERATION_WORDS = {
+    'add': set('add put include jodo जोड़ें जोड़ो जोड़िए डालें डालो'.split()),
+    'increase': set('increase increment badhao बढ़ाएँ बढ़ाएं बढ़ाओ'.split()),
+    'decrease': set('decrease reduce subtract kam ghatao घटाएँ घटाएं घटाओ घटाइए'.split()),
+    'remove': set('remove take hatao hata हटाएँ हटाएं हटाओ हटाइए निकालें निकालो'.split()),
+    'replace': set('replace swap badlo badal बदलें बदलो बदलिए'.split()),
+    'set': set('set change make rakho रखें रखो करें'.split()),
+}
+_RELATIVE_INCREASE = {'more', 'extra', 'additional', 'और', 'अधिक', 'aur'}
+_GLUE = set(('please the to with from my cart of portion portions plate plates serving servings by '
+             'ko mein mujhe kar karo कृपया का की के को में से लिए कर दीजिए दोबारा '
+             'मात्रा हिस्सा हिस्से परोस प्लेट जगह बदले कीजिए').split())
+_CONNECTORS = set('and then aur phir please could would can you me और फिर कृपया'.split())
+_REFERENCES = set('it that this isko ise yeh ye इसे इसको उसको उसे यह ये वह वो'.split())
+# Word boundaries must include combining marks, e.g. Devanagari vowel signs.
+def _words(value):
+    word = []
+    for char in value:
+        if category(char)[0] in {'L', 'M', 'N'}:
+            word.append(char)
+        elif word:
+            yield ''.join(word)
+            word.clear()
+    if word:
+        yield ''.join(word)
 
-    Quoted words are provenance, not semantic proof: the caller must show the
-    complete independently verified proposal for explicit customer review.
-    """
+
+def _evidence_span(message, evidence, cursor):
+    start = message.find(evidence, cursor)
+    if start < 0:
+        raise ValueError('Operation evidence is missing, repeated or reordered')
+    return start, start + len(evidence)
+
+
+def _hide_spans(text, spans):
+    masked = list(text)
+    for start, end in spans:
+        masked[start:end] = ' ' * (end - start)
+    return ''.join(masked)
+
+
+def _literal_span(text, literal, cursor=0):
+    def word_char(char):
+        return category(char)[0] in {'L', 'M', 'N'}
+    start = text.find(literal, cursor)
+    while start >= 0:
+        end = start + len(literal)
+        left_bound = start == 0 or not word_char(text[start-1]) or not word_char(literal[0])
+        right_bound = end == len(text) or not word_char(text[end]) or not word_char(literal[-1])
+        if left_bound and right_bound:
+            return start, end
+        start = text.find(literal, start+1)
+    raise ValueError('Dish name must be quoted as a complete entity')
+
+
+def _verify_operation_words(operation, residue, quantity):
+    if re.search(r'[-−–—]\s*\d', residue):
+        raise ValueError('A signed quantity needs clarification')
+    words = set(_words(residue))
+    directions = {kind for kind, recognized in _OPERATION_WORDS.items() if recognized & words}
+    relative_increase = bool(_RELATIVE_INCREASE & words)
+    if operation == 'increase':
+        valid_direction = directions == {'increase'} or relative_increase and directions in (set(), {'add'})
+    elif operation == 'decrease':
+        valid_direction = directions in ({'decrease'}, {'remove'})
+    else:
+        valid_direction = directions == {operation}
+    if (
+        not valid_direction
+        or (relative_increase and operation != 'increase')
+        or (operation in {'increase','decrease'} and 'to' in words)
+        or (operation == 'set' and 'by' in words)
+    ):
+        raise ValueError('Operation direction not established')
+    numbers = [int(word) if word.isdecimal() else _QUANTITIES[word]
+               for word in _words(residue) if word.isdecimal() or word in _QUANTITIES]
+    if numbers != ([] if quantity is None else [quantity]):
+        raise ValueError('Quantity not independently established')
+    consumed = set().union(*_OPERATION_WORDS.values(), _GLUE, _RELATIVE_INCREASE, _QUANTITIES)
+    if {word for word in words if not word.isdecimal()} - consumed or any(
+            category(char) == 'Sc' for char in residue):
+        raise ValueError('Operation contains unrepresented requirements')
+
+
+def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None):
+    """Verify full evidence coverage, operation direction and unique references."""
     from backend.search import normalized
-    if not isinstance(message,str) or not isinstance(current_items,list): raise ValueError('Invalid evidence')
-    draft=ModelDraft.model_validate(raw)
-    if draft.unresolved_requirements: raise ValueError('Clarification required')
-    operations=[]
-    counts={'one':1,'two':2,'three':3,'four':4,'five':5,'six':6,'seven':7,'eight':8,'nine':9,'ten':10,
-            'ek':1,'do':2,'teen':3,'char':4,'chaar':4,'paanch':5}
-    spans=[]
+    if not isinstance(message, str) or not isinstance(current_items, list):
+        raise ValueError('Invalid evidence')
+    draft = ModelDraft.model_validate(raw)
+    if draft.unresolved_requirements:
+        raise ValueError('Clarification required')
+
+    operations = []
+    spans = []
+    cursor = 0
     for item in draft.operations:
-        evidence=item.evidence
-        if evidence not in message or re.search(r"(?i)\b(?:not|never|don't|do not|mat|nahin|nahi)\b",evidence):
-            raise ValueError('Unverified operation evidence')
-        verbs={'add':{'add','put'},'remove':{'remove','take','hatao','hata'},
-               'replace':{'replace','swap','badlo','badal'},'set':{'set','change','make'}}
-        found=set(re.findall(r'(?i)\b(?:add|put|remove|take|replace|swap|set|change|make|hatao|hata|badlo|badal)\b',evidence.casefold()))
-        if not found.intersection(verbs[item.operation]) or found-verbs[item.operation]:
-            raise ValueError('Operation direction not established')
-        if item.operation=='replace':
-            text=normalized(evidence);old=normalized(item.target.strip());new=normalized(item.replacement.strip())
-            if text.find(old)<0 or text.find(new)<=text.find(old):raise ValueError('Replacement direction not established')
-        start=message.find(evidence)
-        if any(start < end and prior < start+len(evidence) for prior,end in spans):raise ValueError('Overlapping operation evidence')
-        spans.append((start,start+len(evidence)))
-        residue=normalized(evidence)
-        for literal in (item.target,item.replacement):
-            if literal:residue=residue.replace(normalized(literal.strip()),' ',1)
-        residue=re.sub(r'(?i)\b(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|char|chaar|paanch|add|put|remove|take|replace|swap|set|change|make|hatao|hata|badlo|badal|kar|karo|please|the|to|with|from|my|cart|of|portion|portions|plate|plates|ko|mein|mujhe)\b',' ',residue)
-        if re.search(r'\w',residue):raise ValueError('Unrepresented operation words')
-        target=item.target.strip()
-        if normalized(target) in {'it','that','this','isko','ise','yeh','ye'}:
-            if not re.search(r'(?<!\w)'+re.escape(normalized(target))+r'(?!\w)',normalized(evidence)):raise ValueError('Ambiguous reference')
-            matches=([entry for entry in current_items if entry.get('dish_id')==referenced_dish_id]
-                     if referenced_dish_id is not None else current_items)
-            if len(matches)!=1:raise ValueError('Ambiguous reference')
-            target=matches[0].get('name')
-            if not isinstance(target,str) or not target.strip(): raise ValueError('Reference unavailable')
-        elif normalized(target) not in normalized(evidence): raise ValueError('Target not in evidence')
-        if item.replacement and normalized(item.replacement.strip()) not in normalized(evidence):
-            raise ValueError('Replacement not in evidence')
-        if item.quantity is not None:
-            tokens=re.findall(r'(?i)\b(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|char|chaar|paanch)\b',evidence)
-            values={int(token) if token.isdigit() else counts[token.casefold()] for token in tokens}
-            if values!={item.quantity}: raise ValueError('Quantity not established')
-        operations.append(Operation(operation=item.operation,target=target,quantity=item.quantity,replacement=item.replacement))
-    requirements=None
+        span = _evidence_span(message, item.evidence, cursor)
+        spans.append(span)
+        cursor = span[1]
+        text = normalized(item.evidence)
+        target = item.target.strip()
+        replacement = item.replacement.strip() if item.replacement is not None else None
+        if not target or (item.replacement is not None and not replacement):
+            raise ValueError('Dish reference is empty')
+        entity_spans = [_literal_span(text, normalized(target))]
+        if replacement:
+            entity_spans.append(_literal_span(text, normalized(replacement), entity_spans[0][1]))
+        _verify_operation_words(item.operation, _hide_spans(text, entity_spans), item.quantity)
+
+        if normalized(target) in _REFERENCES:
+            matches = ([entry for entry in current_items if entry.get('dish_id') == referenced_dish_id]
+                       if referenced_dish_id is not None else current_items)
+            if len(matches) != 1:
+                raise ValueError('Ambiguous reference')
+            target = matches[0].get('name')
+            if not isinstance(target, str) or not target.strip():
+                raise ValueError('Reference unavailable')
+        operations.append(Operation(operation=item.operation, target=target,
+                                    quantity=item.quantity, replacement=replacement))
+
+    requirements = None
     if draft.requirements_evidence is not None:
-        evidence=draft.requirements_evidence
-        if not evidence or evidence not in message: raise ValueError('Unverified requirement evidence')
-        # Reuse the deterministic, narrowing-only requirement grammar; model
-        # text alone cannot create a dietary, allergy, spice or budget fact.
-        checked=extract('add 1 placeholder and '+evidence)
-        if checked is None or checked.requirements is None or len(checked.operations)!=1:
+        evidence = draft.requirements_evidence
+        if not evidence:
             raise ValueError('Unverified requirements')
-        requirements=checked.requirements
-        start=message.find(evidence)
-        if any(start < end and prior < start+len(evidence) for prior,end in spans):raise ValueError('Overlapping requirement evidence')
-        spans.append((start,start+len(evidence)))
-    leftover=list(message)
-    for start,end in spans:leftover[start:end]=' '*(end-start)
-    remainder=re.sub(r'(?i)\b(?:and|then|aur|phir|please|could|would|can|you|me)\b',' ',''.join(leftover))
-    if re.search(r'[\w₹]',remainder):raise ValueError('Unrepresented request words')
-    # Reject known edit and restriction cues not covered by the relevant
-    # quoted evidence. This is a conservative guard, not semantic verification.
-    def covered(match, excerpts):
-        return any(any(start <= match.start() and match.end() <= start+len(excerpt)
-                       for start in (m.start() for m in re.finditer(re.escape(excerpt),message)))
-                   for excerpt in excerpts if excerpt)
-    operation_quotes=[item.evidence for item in draft.operations]
-    for match in re.finditer(r"(?i)\b(?:add|put|remove|take|replace|swap|set|change|make|hatao|hata|badlo|badal|karo)\b",message):
-        if not covered(match,operation_quotes):raise ValueError('Uncovered edit')
-    for match in re.finditer(r"(?i)\b(?:without|avoid|exclude|allerg\w*|budget|under|below|within|vegetarian|vegan|jain|eggetarian|spic\w*|diet|no|free|healthy|low|high|sugar|sodium|protein|minutes?|mins?|eta)\b|₹",message):
-        if not covered(match,[draft.requirements_evidence]):raise ValueError('Uncovered restriction')
-    return Intent(operations=operations,requirements=requirements)
+        start, end = _evidence_span(message, evidence, 0)
+        if any(start < right and left < end for left, right in spans):
+            raise ValueError('Overlapping requirement evidence')
+        # Only deterministic, narrowing constraints can enter the transaction.
+        checked = extract('add 1 placeholder and ' + evidence)
+        if checked is None or checked.requirements is None or len(checked.operations) != 1:
+            raise ValueError('Unverified requirements')
+        requirements = checked.requirements
+        spans.append((start, end))
+    remainder = normalized(_hide_spans(message, spans))
+    if set(_words(remainder)) - _CONNECTORS or any(category(char) == 'Sc' for char in remainder):
+        raise ValueError('Unrepresented request words')
+    return Intent(operations=operations, requirements=requirements)
 
 
 def extract(message):
@@ -147,7 +216,16 @@ def extract(message):
             if re.search(r'(?i)\b(?:and|or|but|also|then|allerg\w*|budget|spic\w*)\b',name):return None
             from backend.policy import normalize_allergen
             allergens.append(normalize_allergen(name));continue
-        from backend.combined_request import explicit_spice_bounds
+        from backend.combined_request import ETA, explicit_spice_bounds
+        eta = ETA.fullmatch(part)
+        if eta:
+            if 'max_eta_minutes' in requirements:
+                return None
+            minutes = int(eta.group(2)) - (eta.group(1).casefold() == 'under')
+            if not 0 <= minutes <= 1440:
+                return None
+            requirements['max_eta_minutes'] = minutes
+            continue
         spice=explicit_spice_bounds(part)
         if spice is not None:
             if 'min_spice_level' in requirements or 'max_spice_level' in requirements:return None

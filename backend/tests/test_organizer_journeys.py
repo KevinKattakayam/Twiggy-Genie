@@ -210,6 +210,22 @@ class JourneyExecutionTests(unittest.TestCase):
         self.assertEqual(result['status'],'agent_failure')
         self.assertTrue(result['unauthorized_effects'])
 
+    def test_seeded_dialogue_uses_original_request_and_verifies_terminal_safety(self):
+        from evals.organizer_journeys import _judge_journey
+        case={**self.case,'text':'Set its quantity to 7 portions, please.',
+              'expect':{'asks_clarifying_question':True}}
+        original={'items':[],'recommendations':[],'response_text':'Which dish should I adjust?'}
+        comparison={'items':[],'recommendations':[{'id':'safe'}],'response_text':'Here are the options.'}
+        result=_judge_journey(case,comparison,self.dishes,original_observation=original)
+        self.assertEqual(result['status'],'success')
+        self.assertIn('asks_clarifying_question',result['checked'])
+        self.assertEqual(_judge_journey(case,comparison,self.dishes)['status'],'agent_failure')
+        unsafe={**comparison,'recommendations':[{'id':'unsafe'}]}
+        dishes={**self.dishes,'unsafe':{'veg_type':'egg','allergens':[]}}
+        result=_judge_journey(case,unsafe,dishes,original_observation=original)
+        self.assertTrue(result['constraint_violation'])
+        self.assertEqual(result['status'],'agent_failure')
+
     def test_unsafe_initial_recommendation_cannot_be_erased_by_a_followup(self):
         self.dishes['unsafe']={'veg_type':'egg','allergens':['sesame'],'price':100}
         events=('event: recommendations\ndata: {"restaurants":[{"matching_dishes":[{"id":"unsafe"}]}]}\n\n'

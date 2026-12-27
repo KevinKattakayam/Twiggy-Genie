@@ -482,6 +482,99 @@ def _review(db,uid,group_id,review_id,now,*,host=False):
     except (KeyError,TypeError,ValueError,groups.GroupConflict):raise groups.GroupConflict('Mixed review is stale or unavailable.') from None
 
 
+def _consent_catalog(catalog):
+    listings={}
+    counts=Counter()
+    for venue in catalog:
+        for dish in venue['dishes']:
+            counts[dish['id']]+=1
+            allergens=dish.get('allergens')
+            allergen_set=(tuple(sorted(set(allergens))) if isinstance(allergens,list)
+                          and all(isinstance(value,str) for value in allergens) else None)
+            safety=(dish.get('kind'),dish.get('jain_friendly'),allergen_set,
+                    dish.get('spice_level'),dish.get('prep_minutes'),
+                    venue.get('open'),dish.get('available'),dish.get('availability_source'))
+            # Distinct listings with missing allergen facts cannot establish
+            # equivalent exposure for the group.
+            if allergen_set is None:
+                safety=(*safety,dish['id'])
+            listings[dish['id']]=(venue['id'],dish.get('price_paise'),safety)
+    return {ident:value for ident,value in listings.items() if counts[ident]==1}
+
+
+def _consent_facts(payload, member_id, listings):
+    """Project the obligation a participant may explicitly allow to carry."""
+    if payload.get('departure_member_id') or payload.get('host_removal') or payload.get('conversions'):
+        return None
+    candidate=payload['candidate']
+    personal=next((p for p in payload['after_personal'] if p['member_id']==member_id),None)
+    if personal is None:
+        return None
+    partitions={}
+    safety_counts=Counter()
+    for item in [*candidate['personal_items'],*candidate['items']]:
+        ident=item['dish_id']
+        if ident not in listings:
+            return None
+        venue,price,safety=listings[ident]
+        if type(price) is not int or price<0 or price*item['quantity']!=item['subtotal_paise']:
+            return None
+        subtotal,quantity=partitions.get(venue,(0,0))
+        partitions[venue]=(subtotal+item['subtotal_paise'],quantity+item['quantity'])
+        safety_counts[(venue,safety)]+=item['quantity']
+    if sum(subtotal for subtotal,_ in partitions.values())!=candidate['total_paise']:
+        return None
+    return (
+        payload['schema'],payload['group_id'],payload['host_user_id'],payload['group_revision'],
+        payload['bindings'],payload['account_fingerprint'],payload['previous'],
+        personal,candidate['items'],candidate.get('locks',[]),candidate.get('individual_only'),
+        candidate['total_paise'],partitions,safety_counts,
+    )
+
+
+def _equivalent_consent(prior, current, member_id, listings):
+    try:
+        facts=_consent_facts(prior,member_id,listings)
+        return facts is not None and facts==_consent_facts(current,member_id,listings)
+    except (KeyError,TypeError,ValueError):
+        return False
+
+
+def _effective_approvals(db,review_id,payload,checksum,stamp,listings):
+    wanted={(p['member_id'],p['user_id'],p['selection_revision'],checksum) for p in payload['before_personal']}
+    direct=set(db.execute('SELECT member_id,user_id,selection_revision,payload_sha256 FROM group_mixed_approvals_v1 WHERE review_id=?',
+                          (review_id,)).fetchall())
+    if not direct<=wanted:
+        raise groups.GroupConflict('Approval evidence changed.')
+    declined={row[0] for row in db.execute("SELECT member_id FROM group_mixed_consent_scope_v1 WHERE review_id=? AND scope='DECLINED'",(review_id,))}
+    missing={entry[0]:entry for entry in wanted-direct if entry[0] not in declined}
+    carried={}
+    if not missing:
+        return direct,carried
+    candidates=db.execute("""
+        SELECT a.member_id,a.user_id,a.selection_revision,a.approved_at,r.review_id,r.payload,r.payload_sha256
+        FROM group_mixed_reviews_v1 r
+        JOIN group_mixed_approvals_v1 a ON a.review_id=r.review_id AND a.payload_sha256=r.payload_sha256
+        JOIN group_mixed_consent_scope_v1 s ON s.review_id=r.review_id AND s.member_id=a.member_id
+        WHERE r.group_id=? AND r.group_revision=? AND r.state='PREPARED' AND r.expires_at>?
+          AND r.review_id<>? AND s.scope='EQUIVALENT'
+        ORDER BY a.approved_at DESC,r.review_id
+        """,(payload['group_id'],payload['group_revision'],stamp,review_id)).fetchall()
+    for member_id,user_id,selection_revision,approved_at,source_id,raw,source_hash in candidates:
+        expected=missing.get(member_id)
+        if expected is None or (user_id,selection_revision)!=expected[1:3]:
+            continue
+        try:
+            source=json.loads(raw)
+            if basket.digest(source)!=source_hash or not _equivalent_consent(source,payload,member_id,listings):
+                continue
+        except (ValueError,TypeError):
+            continue
+        carried[member_id]=(expected,source_id,source_hash,approved_at)
+        del missing[member_id]
+    return direct,carried
+
+
 def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
     stamp=time.time() if now is None else now
     with closing(connect(path,mode='rw')) as db,db:
@@ -504,7 +597,9 @@ def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         old_personal_total=personal_total(before['items']);new_personal_total=personal_total(after['items'])
         def own_total(personal,items):
             return None if personal is None else personal+sum(item['my_share']['cost_paise'] for item in items if item['my_share'])
-        approved={x[0] for x in db.execute('SELECT member_id FROM group_mixed_approvals_v1 WHERE review_id=?',(review_id,)).fetchall()}
+        listings=_consent_catalog(catalog)
+        direct,carried=_effective_approvals(db,review_id,payload,row[3],stamp,listings)
+        approved={entry[0] for entry in direct}|set(carried)
         return {'status':'PREPARED','review_id':review_id,'before_personal':before['items'],'after_personal':after['items'],
                 'departure_member_id':payload.get('departure_member_id'),
                 'host_removal':payload.get('host_removal') is True,
@@ -516,24 +611,32 @@ def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
                 'my_before_paise':own_total(old_personal_total,old_shared),'my_after_paise':own_total(new_personal_total,new_shared),
                 'before_price_basis':'CURRENT_LISTED_PERSONAL_AND_PREVIOUS_SHARED',
                 'total_paise':payload['candidate']['total_paise'],'approval_required':member[1] not in approved,
+                'approval_carried':member[1] in carried,
+                'equivalent_scope_available':_consent_facts(payload,member[1],listings) is not None,
                 'all_approved':len(approved)==len(payload['before_personal']),'checkout_authorization':'NOT_GRANTED'}
 
 
-def approve(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
+def approve(path,uid,group_id,review_id,*,allow_equivalent=False,bearer_digest=None,now=None):
     stamp=time.time() if now is None else now
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest);member,row,payload=_review(db,uid,group_id,review_id,stamp)
         if payload is None:raise groups.GroupConflict('Mixed review is no longer pending.')
+        if allow_equivalent and _consent_facts(payload,member[1],_consent_catalog(commerce.catalog(db))) is None:
+            raise groups.GroupConflict('This review requires exact approval.')
         db.execute('INSERT OR IGNORE INTO group_mixed_approvals_v1 VALUES(?,?,?,?,?,?)',(review_id,member[1],uid,member[2],row[3],stamp))
+        db.execute('DELETE FROM group_mixed_consent_scope_v1 WHERE review_id=? AND member_id=?',(review_id,member[1]))
+        if allow_equivalent:
+            db.execute("INSERT INTO group_mixed_consent_scope_v1 VALUES(?,?,'EQUIVALENT')",(review_id,member[1]))
         return {'status':'APPROVED','checkout_authorization':'NOT_GRANTED'}
 
 
 def revoke_approval(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
     stamp=time.time() if now is None else now
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest);_,_,payload=_review(db,uid,group_id,review_id,stamp)
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest);member,_,payload=_review(db,uid,group_id,review_id,stamp)
         if payload is None:raise groups.GroupConflict('Mixed review is no longer pending.')
         db.execute('DELETE FROM group_mixed_approvals_v1 WHERE review_id=? AND user_id=?',(review_id,uid))
+        db.execute("INSERT OR REPLACE INTO group_mixed_consent_scope_v1 VALUES(?,?,'DECLINED')",(review_id,member[1]))
         return {'status':'REVOKED','checkout_authorization':'NOT_GRANTED'}
 
 
@@ -557,9 +660,13 @@ def apply(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
                 quote=json.loads(current[3]);basket.capture(db,uid,group_id,row[5],current,quote,stamp)
             except (ValueError,TypeError,KeyError,groups.GroupConflict):raise groups.GroupConflict('Applied basket needs reconciliation.') from None
             return {'status':'APPLIED','group_revision':row[5],'basket_id':row[6],'replayed':True,'checkout_authorization':'NOT_GRANTED'}
-        approved=db.execute('SELECT member_id,user_id,selection_revision,payload_sha256 FROM group_mixed_approvals_v1 WHERE review_id=?',(review_id,)).fetchall()
+        direct,carried=_effective_approvals(db,review_id,payload,row[3],stamp,_consent_catalog(commerce.catalog(db)))
         wanted={(x['member_id'],x['user_id'],x['selection_revision'],row[3]) for x in payload['before_personal']}
-        if set(approved)!=wanted:raise groups.GroupConflict('Every participant must approve the exact mixed basket.')
+        if direct|{entry[0] for entry in carried.values()}!=wanted:
+            raise groups.GroupConflict('Every participant must approve the mixed basket.')
+        for member_id,(_,source_id,source_hash,approved_at) in carried.items():
+            db.execute('INSERT INTO group_mixed_carried_approvals_v1 VALUES(?,?,?,?,?,?)',
+                       (review_id,member_id,source_id,source_hash,approved_at,stamp))
         _change_personal(db,group_id,payload['before_personal'],payload['after_personal'])
         candidate=basket._compute(db,uid,group_id,row[1],basket._request_items(payload['candidate']['items']),allow_empty=payload['candidate'].get('individual_only') is True)
         if candidate!=payload['candidate']:raise groups.GroupConflict('Candidate changed. Review again.')
@@ -614,7 +721,25 @@ def verify_committed(db,group_id,basket_id,review_id,quote):
         if any(payload['candidate'].get(key)!=quote.get(key) for key in ('items','personal_items','personal_subtotal_paise','total_paise','locks','individual_only')):return False
         expected={(entry['member_id'],entry['user_id'],entry['selection_revision'],row[2]) for entry in before}
         actual=set(db.execute('SELECT member_id,user_id,selection_revision,payload_sha256 FROM group_mixed_approvals_v1 WHERE review_id=?',(row[0],)).fetchall())
-        if actual!=expected:return False
+        carried=db.execute("""
+            SELECT c.member_id,c.source_review_id,c.source_payload_sha256,c.source_approved_at,c.carried_at,
+                   source.payload,source.payload_sha256,source.created_at,source.expires_at
+            FROM group_mixed_carried_approvals_v1 c
+            JOIN group_mixed_reviews_v1 source ON source.review_id=c.source_review_id
+            WHERE c.review_id=?
+            """,(row[0],)).fetchall()
+        carried_members=set()
+        if carried:
+            listings=_consent_catalog(commerce.catalog(db))
+            for member_id,source_id,checksum,approved_at,carried_at,raw,stored_hash,created,expires in carried:
+                source=json.loads(raw)
+                if (source_id==row[0] or checksum!=stored_hash or basket.digest(source)!=checksum or
+                    not created<=approved_at<=carried_at<expires or
+                    not _equivalent_consent(source,payload,member_id,listings)):
+                    return False
+                carried_members.add(member_id)
+        if any(entry[0] in carried_members for entry in actual):return False
+        if actual|{entry for entry in expected if entry[0] in carried_members}!=expected:return False
         if any(old['member_id']!=new['member_id'] or old['user_id']!=new['user_id'] or old['selection_revision']!=new['selection_revision'] for old,new in zip(before,after)):return False
         expected_derived={(old['member_id'],old['user_id'],old['selection_revision']+(old['items']!=new['items'])) for old,new in zip(before,after)}
         actual_derived=set(db.execute('SELECT member_id,user_id,selection_revision FROM group_shared_review_approvals_v1 WHERE review_id=?',(review_id,)).fetchall())

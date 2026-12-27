@@ -875,6 +875,7 @@ function providerLabel(provider) {
     if(!proposal || !Array.isArray(review?.before?.items) || !Array.isArray(review?.snapshot?.items)) {announce('The cart changes could not be reviewed.');return;}
     const scope=currentCartScope,root=$('proposal'),card=node('article',undefined,'card');
     root.replaceChildren(node('h2','Review all cart changes'));root.hidden=false;
+    if(typeof result.request_text==='string')card.append(node('p',result.request_text,'fine'));
     const before=new Map(review.before.items.map(item=>[item.dish_id,item])),after=new Map(review.snapshot.items.map(item=>[item.dish_id,item]));
     for(const id of new Set([...before.keys(),...after.keys()])) {
       const old=before.get(id),next=after.get(id),a=old?.quantity||0,b=next?.quantity||0;
@@ -2670,10 +2671,18 @@ function providerLabel(provider) {
         }
         for(const [label,items] of [['Previous shared',review.before_shared],['Proposed shared',review.after_shared]])for(const item of items)
           mixedArea.append(node('p',`${label}: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise)+' · your weight '+item.my_share.weight+' of '+item.total_weight:''}`,'fine'));
-        if(review.approval_required){const approve=node('button','Approve this complete mixed basket','secondary');approve.type='button';approve.onclick=async()=>{approve.disabled=true;try{
-          await post(mixedBase+'/'+encodeURIComponent(id)+'/approve');announce('Mixed basket approval recorded.');await open.onclick();
+        if(review.approval_required){
+          const allowEquivalent=node('input');allowEquivalent.type='checkbox';
+          if(review.equivalent_scope_available){
+            const label=node('label');
+            label.append(allowEquivalent,document.createTextNode(' Keep my approval for another pending review if my selections, shared allocations, safety facts, costs and restaurant totals stay the same.'));
+            mixedArea.append(label);
+          }
+          const approve=node('button','Approve this complete mixed basket','secondary');approve.type='button';approve.onclick=async()=>{approve.disabled=true;try{
+          await post(mixedBase+'/'+encodeURIComponent(id)+'/approve'+(allowEquivalent.checked?'?allow_equivalent=true':''));announce('Mixed basket approval recorded.');await open.onclick();
         }catch(_){announce('Approval is unavailable; review the current basket.');}finally{approve.disabled=false;}};mixedArea.append(approve);}
-        else {const revoke=node('button','Revoke my mixed basket approval','secondary');revoke.type='button';revoke.onclick=async()=>{revoke.disabled=true;try{
+        else {if(review.approval_carried)mixedArea.append(node('p','Your earlier approval applies because your reviewed obligations are unchanged.'));
+          const revoke=node('button','Revoke my mixed basket approval','secondary');revoke.type='button';revoke.onclick=async()=>{revoke.disabled=true;try{
           const response=await fetch('/api/genie/'+mixedBase+'/'+encodeURIComponent(id)+'/approval',{method:'DELETE',headers:{'X-Twiggy-Request':'1'}});
           if(!response.ok)throw Error();announce('Mixed basket approval revoked.');await open.onclick();
         }catch(_){announce('Approval could not be revoked.');}finally{revoke.disabled=false;}};mixedArea.append(revoke);}

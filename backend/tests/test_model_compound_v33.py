@@ -62,6 +62,41 @@ class ModelDraftTest(unittest.TestCase):
         self.assertEqual(parsed.operations[0].target,'Golden Lentil Millet')
         self.assertEqual(parsed.requirements.request_allergens,['sesame'])
 
+    def test_relative_operations_validate_unicode_quantities_and_keep_uncovered_facts(self):
+        first = 'Golden Lentil Millet दो घटाएँ'
+        second = 'Garden Millet Bowl की मात्रा ३ बढ़ाएँ'
+        message = f'{first} और {second} and within 30 minutes'
+        operations = [{'operation':'decrease','target':'Golden Lentil Millet','quantity':2,'evidence':first},
+                      {'operation':'increase','target':'Garden Millet Bowl','quantity':3,'evidence':second}]
+        draft = {'operations':operations,'requirements_evidence':'within 30 minutes'}
+        intent = compound_cart.validate_model_draft(message,draft,self.items)
+        self.assertEqual([(op.operation,op.quantity) for op in intent.operations],
+                         [('decrease',2),('increase',3)])
+        self.assertEqual(intent.requirements.max_eta_minutes,30)
+        for changed_message, changed_draft in (
+            (message + ' और बिना तिल', draft),
+            (message, {**draft,'operations':operations[::-1]}),
+            (message, {**draft,'operations':[{**operations[0],'quantity':1},operations[1]]}),
+            (message, {**draft,'operations':[{**operations[0],'operation':'increase'},operations[1]]}),
+            (message.replace(second, second.replace('३','−३')),
+             {**draft,'operations':[operations[0],{**operations[1],'evidence':second.replace('३','−३')}]}),
+            (message.replace(first,'मत '+first), {**draft,'operations':[{**operations[0],'evidence':'मत '+first},operations[1]]}),
+        ):
+            with self.assertRaises(ValueError):
+                compound_cart.validate_model_draft(changed_message,changed_draft,self.items)
+
+    def test_absolute_quantity_cannot_be_applied_as_a_delta(self):
+        for message, operation in (
+            ('increase Golden Lentil Millet to two', 'increase'),
+            ('reduce Golden Lentil Millet to two', 'decrease'),
+            ('set Golden Lentil Millet by two', 'set'),
+            ('add two more Golden Lentil Millet', 'add'),
+        ):
+            draft={'operations':[{'operation':operation,'target':'Golden Lentil Millet',
+                                  'quantity':2,'evidence':message}]}
+            with self.assertRaises(ValueError):
+                compound_cart.validate_model_draft(message,draft,self.items)
+
 
 class ModelCompoundHTTPTest(unittest.TestCase):
     def test_groq_can_propose_a_complete_review_without_compound_routing_keywords(self):
@@ -86,7 +121,7 @@ class ModelCompoundHTTPTest(unittest.TestCase):
                 db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(menu,ensure_ascii=False),))
             with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
             url=f'http://127.0.0.1:{port}';bootstrap=path/'controlled.py'
-            bootstrap.write_text('''import json,uvicorn\nfrom backend import genie\nasync def fake(http,key,model,messages,tools):\n data={"operations":[{"operation":"add","target":"Golden Lentil Millet","quantity":1,"evidence":"add one Golden Lentil Millet"},{"operation":"add","target":"Garden Millet Bowl","quantity":1,"evidence":"add one Garden Millet Bowl"}]}\n return ({"role":"assistant","content":None,"tool_calls":[{"id":"fixture","type":"function","function":{"name":"review_compound_cart","arguments":json.dumps(data)}}]}, {})\ngenie.resilient_groq_complete=fake\nuvicorn.run("backend.app:app",host="127.0.0.1",port=%d,ws="none",access_log=False)\n'''%port)
+            bootstrap.write_text('''import json,uvicorn\nfrom backend import genie\nasync def fake(http,key,model,messages,tools):\n data={"operations":[{"operation":"add","target":"Golden Lentil Millet","quantity":1,"evidence":"add one Golden Lentil Millet"},{"operation":"add","target":"Garden Millet Bowl","quantity":1,"evidence":"add one Garden Millet Bowl"}]}\n current=next(item["content"] for item in reversed(messages) if item["role"]=="user")\n if "घटाएँ" in current:\n  data={"operations":[{"operation":"decrease","target":"Golden Lentil Millet","quantity":1,"evidence":"Golden Lentil Millet एक घटाएँ"},{"operation":"increase","target":"Garden Millet Bowl","quantity":2,"evidence":"Garden Millet Bowl दो बढ़ाएँ"}]}\n return ({"role":"assistant","content":None,"tool_calls":[{"id":"fixture","type":"function","function":{"name":"review_compound_cart","arguments":json.dumps(data)}}]}, {})\ngenie.resilient_groq_complete=fake\nuvicorn.run("backend.app:app",host="127.0.0.1",port=%d,ws="none",access_log=False)\n'''%port)
             env={**os.environ,'TWIGGY_DEV_DB':database,'TWIGGY_CATALOG_SOURCE':'independent-synthetic-v1',
                  'TWIGGY_MCP_URL':url+'/mcp','TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture-only',
                  'GROQ_MODEL':'fixture-only','NO_PROXY':'127.0.0.1,localhost','PYTHONDONTWRITEBYTECODE':'1'}
@@ -122,6 +157,20 @@ class ModelCompoundHTTPTest(unittest.TestCase):
                     fenced=client.post('/api/genie/chat',json={'message':message})
                     self.assertIn('earlier budget',fenced.text);self.assertNotIn('event: compound_cart_review',fenced.text)
                     self.assertIn('event: budget_review',client.post('/api/genie/chat',json={'message':'total'}).text)
+                    relative='Golden Lentil Millet एक घटाएँ और Garden Millet Bowl दो बढ़ाएँ'
+                    reply=client.post('/api/genie/chat',json={'message':relative})
+                    block=next(x for x in reply.text.split('\n\n') if 'event: compound_cart_review' in x)
+                    review=json.loads(next(line[6:] for line in block.splitlines() if line.startswith('data: ')))
+                    self.assertEqual(review['request_text'],relative)
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],state['cart'])
+                    applied=client.post('/api/genie/proposals/apply',json={'proposal_id':review['proposals'][0]['proposal_id']})
+                    self.assertEqual(applied.json()['status'],'OK')
+                    latest=client.get('/api/genie/state').json()
+                    self.assertEqual({item['dish_id']:item['quantity'] for item in latest['cart']['items']},{'ck-105':3})
+                    self.assertIsNone(latest['order_id'])
+                    rejected=client.post('/api/genie/chat',json={'message':relative+' और बिना तिल'})
+                    self.assertNotIn('event: compound_cart_review',rejected.text)
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],latest['cart'])
             finally:
                 process.terminate()
                 try:process.wait(timeout=10)

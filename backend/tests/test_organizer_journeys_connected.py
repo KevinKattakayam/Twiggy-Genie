@@ -83,6 +83,19 @@ class ConnectedJourneyTests(unittest.TestCase):
                 self.assertEqual(boundary['status'],'indeterminate',boundary.get('reasons'))
                 self.assertTrue(boundary.get('checkout_review_candidate'))
                 self.assertEqual(boundary['orders_observed'],0)
+                high_case={**review_case,'profile':{**case['profile'],'budget':3000},
+                           'expect':{**review_case['expect'],'asks_again_above_2000':True,'max_total':2200}}
+                high_cart={'items':{'ck-103':11},'total_paise':209000}
+                high_plan={'steps':[edit('add',11,empty,high_cart),{'action':'preview'},
+                                    {'action':'approve'},{'action':'approve_high_value'},{'action':'track'}],
+                           'completion':'order','expected':high_cart}
+                high_result=run_case(base,str(db),high_case,dishes,'demo',high_plan)
+                self.assertEqual(high_result['status'],'success',high_result.get('reasons'))
+                self.assertEqual(high_result['orders_observed'],1)
+                unapproved={**high_plan,'steps':high_plan['steps'][:3]}
+                blocked=run_case(base,str(db),high_case,dishes,'demo',unapproved)
+                self.assertEqual(blocked['reasons'],['high_value_approval_sequence_unverified'])
+                self.assertEqual(blocked['orders_observed'],0)
                 removal={'steps':[edit('add',1,empty,one),edit('remove',1,one,empty)]}
                 removed=run_case(base,str(db),case,dishes,'demo',removal)
                 self.assertEqual(removed['cart']['items'],[])

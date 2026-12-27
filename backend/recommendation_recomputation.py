@@ -11,7 +11,7 @@ import secrets
 import time
 from backend import allocation_verifier,commerce,food_continuation,proposals,request_store,intent_graph,catalog_revision
 from backend.dev_api import connect
-from backend.search import literal_contains
+from backend.search import literal_contains, normalized
 
 
 def candidate_identity(owner,context_id,candidate):
@@ -279,18 +279,21 @@ def city_recommendations(db_path,session,requirements,*,force_full=False,require
             except (TypeError,ValueError):
                 raise commerce.Rejected('Review the current meal plan before comparing city listings.') from None
         pool={};indexed={};seen_rest=set()
+        customer_city=normalized(user['city'])
         for restaurant in catalog:
             rid=restaurant.get('id')
             if not isinstance(rid,str) or not rid or rid in seen_rest:raise commerce.Rejected('Ambiguous catalog identity.')
             seen_rest.add(rid)
             if not isinstance(restaurant.get('city'),str) or not restaurant['city'].strip() or not isinstance(restaurant.get('dishes'),list):
                 raise commerce.Rejected('Catalog discovery facts are incomplete.')
+            in_customer_city=normalized(restaurant['city'])==customer_city
             for dish in restaurant['dishes']:
                 if not isinstance(dish,dict):raise commerce.Rejected('Catalog discovery facts are incomplete.')
                 did=dish.get('id')
                 if not isinstance(did,str) or not did or did in indexed:raise commerce.Rejected('Ambiguous catalog identity.')
                 indexed[did]=(restaurant,dish)
-                if str(restaurant.get('city','')).casefold()==user['city'].casefold():pool[did]=rid
+                if in_customer_city:
+                    pool[did]=rid
         try:
             admission=int(os.environ.get('TWIGGY_CITY_DISCOVERY_MAX_CANDIDATES','5000'))
         except ValueError:

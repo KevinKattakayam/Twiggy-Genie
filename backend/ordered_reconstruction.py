@@ -205,7 +205,8 @@ def _dispatch(database,reference,source,backup_path,key_directory,kind,*,ordered
         return handler.reconstruct_fenced(database, reference, source, backup_path,
                                          key_directory=key_directory, require_authenticated=True,
                                          ordered_successor=ordered_successor, verify_only=verify_only)
-    return handler.reconstruct_fenced(database,reference,source,backup_path,key_directory)
+    return handler.reconstruct_fenced(database,reference,source,backup_path,key_directory,
+                                      verify_only=verify_only)
 
 
 def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory):
@@ -250,24 +251,42 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
         # reference lock is released because the existing handlers acquire it.
         records = [(item, *_source_record(evidence.parent, item)) for item in prior]
         source, target_payload = _source_record(evidence.parent, body)
-        # A consecutive cart chain may supersede earlier snapshots. Verify
-        # its tail against current state and verify each preceding link
-        # against the next authenticated before-state, without applying it.
-        successor = None
+        # Each verified successor can stand in for its own preceding cart
+        # snapshot. Keep chains per owner so independent effects interleaved
+        # in the common journal do not discard that evidence.
+        cart_successors = {}
         if body['kind'] == 'cart':
+            target_owner = target_payload.get('user_id')
+            target_operation = target_payload.get('operation_id')
+            if type(target_owner) is not int or target_owner < 1 or not isinstance(target_operation, str):
+                raise restore_lab.RecoveryBlocked('Ordered cart identity is invalid.')
             with closing(restore_lab._connect(database)) as db:
                 applied = db.execute(
                     'SELECT payload_sha256 FROM cart_reconstruction_evidence_v1 WHERE user_id=? AND operation_id=?',
-                    (target_payload['user_id'], target_payload['operation_id']),
+                    (target_owner, target_operation),
                 ).fetchone()
             if applied == (body['source_sha256'],):
                 _dispatch(database, reference, source, backup_path, key_directory, 'cart', verify_only=True)
-                successor = target_payload
+                cart_successors[target_owner] = target_payload
         for item, prior_source, payload in reversed(records):
+            kind = item['kind']
+            owner = payload.get('user_id')
+            if kind == 'cart' and (type(owner) is not int or owner < 1):
+                raise restore_lab.RecoveryBlocked('Ordered cart identity is invalid.')
+            successor = cart_successors.get(owner) if kind == 'cart' else None
             prior_result=_dispatch(database,reference,prior_source,backup_path,key_directory,item['kind'],
                                    ordered_successor=successor, verify_only=True)
             if prior_result.get('status')!='ALREADY_RECONSTRUCTED':raise restore_lab.RecoveryBlocked('Earlier operation could not be verified.')
-            successor = payload if item['kind'] == 'cart' else None
+            if kind == 'cart':
+                cart_successors[owner] = payload
+            elif kind in ('proposal', 'placement'):
+                # These handlers can change the individual's cart outside the
+                # direct-edit contract. Do not infer continuity across them.
+                cart_successors.pop(owner, None)
+            elif kind not in ('cancellation', 'group_checkout'):
+                # Future operation kinds must declare their effect before
+                # they can be treated as independent of direct cart state.
+                cart_successors.clear()
         result=_dispatch(database,reference,source,backup_path,key_directory,body['kind'])
         if result.get('status') not in ('RECONSTRUCTED','ALREADY_RECONSTRUCTED'):raise restore_lab.RecoveryBlocked('Ordered operation outcome unavailable.')
         with restore_lab._lock(reference,True) as ref:

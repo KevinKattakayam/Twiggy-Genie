@@ -155,7 +155,7 @@ def export(path,uid,operation,reference,key_directory):
     return {'status':'GAP_RECORDED' if gap else 'EXPORTED','evidence_id':identifier,'sequence':sequence,'tail':'UNKNOWN'}
 
 
-def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory):
+def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory,*,verify_only=False):
     """Reconstruct one signed cancellation fact into an already-fenced restore."""
     evidence=Path(evidence_path)
     if not evidence.is_absolute() or evidence.is_symlink():raise restore_lab.RecoveryBlocked('Cancellation evidence path invalid.')
@@ -220,6 +220,8 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
                 outbox=db.execute("SELECT event_id,state FROM order_lifecycle_outbox_v1 WHERE order_id=? AND user_id=? AND sequence=2 AND kind='CANCELLED'",(body['order_id'],uid)).fetchone()
                 if prior[0]!=digest or not current or current[:3]!=base[:3] or current[3]!=body['cancelled_at'] or journal!=(body['order_id'],body['request_hash'],'COMMITTED',body['cancelled_at']) or outbox!=(body['event_id'],'DEAD'):raise restore_lab.RecoveryBlocked('Reconstructed cancellation differs.')
                 return {'status':'ALREADY_RECONSTRUCTED','admission':'BLOCKED','authenticity':'ED25519_VERIFIED','delivery':'RECONCILIATION_REQUIRED','tail':'UNKNOWN'}
+            if verify_only:
+                raise restore_lab.RecoveryBlocked('Earlier ordered operation has not been reconstructed.')
             if current!=base or db.execute('SELECT 1 FROM order_cancellation_operations_v1 WHERE user_id=? AND operation_id=?',(uid,operation)).fetchone():raise restore_lab.RecoveryBlocked('Cancellation precondition differs.')
             if db.execute('UPDATE orders SET cancelled_at=? WHERE id=? AND user_id=? AND cancelled_at IS NULL',(body['cancelled_at'],body['order_id'],uid)).rowcount!=1:raise restore_lab.RecoveryBlocked('Order changed.')
             # The order trigger creates a fresh event ID. Replace it with the

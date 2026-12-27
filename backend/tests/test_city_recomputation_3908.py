@@ -43,6 +43,22 @@ class CityRecomputationTest(unittest.TestCase):
         self.edit(change);actual=self.run_subject();self.assert_reference(actual)
         self.assertEqual((actual['execution']['recomputed'],actual['execution']['reused']),(1,total-1))
         self.assertGreater(actual['execution']['transitively_affected_nodes'],1)
+
+    def test_unicode_equivalent_customer_city_uses_same_candidate_pool(self):
+        def rename(menu):
+            for restaurant in menu:
+                if restaurant['city']=='Mysuru':
+                    restaurant['city']='Sāgar Bay'
+        self.edit(rename)
+        with connect(self.db) as db:
+            db.execute('UPDATE users SET city=? WHERE id=1',('Sāgar Bay',))
+        expected=self.run_subject()
+        with connect(self.db) as db:
+            db.execute('UPDATE users SET city=? WHERE id=1',('Sa\u0304gar Bay',))
+        equivalent=self.run_subject()
+        self.assertGreater(expected['execution']['discovered'],0)
+        self.assertEqual(equivalent['ranking'],expected['ranking'])
+        self.assertEqual(equivalent['execution']['discovered'],expected['execution']['discovered'])
     def test_add_remove_and_reopen_rebuild_ranking(self):
         initial=self.run_subject();original=initial['execution']['discovered']
         def add(menu):

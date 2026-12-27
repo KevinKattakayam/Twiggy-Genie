@@ -142,7 +142,8 @@ def judge(case, observation, source_dishes):
             return sorted(result)
         except (KeyError, TypeError):
             return None
-    preview_observed = (bool(items) and observation.get('approval') == 'AWAITING_ORDER_APPROVAL'
+    preview_observed = (bool(items) and (observation.get('approval') == 'AWAITING_ORDER_APPROVAL'
+        or (observation.get('approval') == 'AWAITING_HIGH_VALUE_APPROVAL' and observation.get('first_approval_observed') is True))
         and isinstance(preview, dict) and signature(items) is not None
         and signature(items) == signature(preview.get('items')) and preview.get('total_paise') == total)
     if expect.get('asks_clarifying_question') is True:

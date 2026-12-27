@@ -160,7 +160,7 @@ def _verify_restored(db,saved,body):
     return True
 
 
-def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory):
+def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory,*,verify_only=False):
     """Restore a signed placement fact into an already-fenced database."""
     evidence=Path(evidence_path)
     if not evidence.is_absolute() or evidence.is_symlink():raise restore_lab.RecoveryBlocked('Placement evidence path invalid.')
@@ -211,6 +211,8 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
             if prior:
                 if prior[0]!=digest or not _verify_restored(db,saved,body):raise restore_lab.RecoveryBlocked('Reconstructed placement differs.')
                 return {'status':'ALREADY_RECONSTRUCTED','admission':'BLOCKED','authenticity':'ED25519_VERIFIED','delivery':'RECONCILIATION_REQUIRED','tail':'UNKNOWN'}
+            if verify_only:
+                raise restore_lab.RecoveryBlocked('Earlier ordered operation has not been reconstructed.')
             try:
                 cart_evidence._check_backup_scope(db,backup_path,record['backup_sha256'],uid,binding)
                 expected=_rows(saved,uid,confirmation)

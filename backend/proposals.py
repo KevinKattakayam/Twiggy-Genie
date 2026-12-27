@@ -548,6 +548,14 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                 if op.operation=='remove': del proposed[old]
                 elif op.operation=='set': proposed[old]=op.quantity
                 elif op.operation=='add': proposed[old]=proposed.get(old,0)+op.quantity
+                elif op.operation in ('increase', 'decrease'):
+                    quantity = proposed[old] + (op.quantity if op.operation == 'increase' else -op.quantity)
+                    if quantity < 0:
+                        raise commerce.Rejected('The requested reduction exceeds the current quantity.')
+                    if quantity:
+                        proposed[old] = quantity
+                    else:
+                        del proposed[old]
                 else:
                     new=resolve(op.replacement,current_only=False)
                     if new==old: raise commerce.Rejected('Choose a different replacement.')

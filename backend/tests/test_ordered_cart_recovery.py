@@ -4,17 +4,32 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 
-from backend import cart_edit_journal, cart_reconstruction_evidence as cart
+from backend import cart_edit_journal, cart_reconstruction_evidence as cart, commerce
+from backend import group_checkout_reconstruction as group_evidence
 from backend import group_fractional_checkout as checkout
 from backend import ordered_reconstruction as ordered, order_evidence_export
 from backend import placement_reconstruction_evidence as placement, restore_lab
 from backend.dev_api import connect
 from backend.tests import test_group_checkout_reconstruction_v27 as fixture
+from backend.tests import test_group_checkout_v7 as group_fixture
+from backend.tests.test_commerce import FIXTURE
 
 
 class OrderedCartRecoveryTest(unittest.TestCase):
     def setUp(self):
-        fixture.GroupReconstructionTests.setUp(self)
+        original = restore_lab.backup
+
+        def backup_with_another_cart(database, reference, destination):
+            with closing(connect(database)) as db, db:
+                db.execute(
+                    'INSERT INTO users (id,diet,allergens,city,budget) SELECT ?,diet,allergens,city,? FROM users WHERE id=?',
+                    (5, 900, 4),
+                )
+            commerce.update_cart(database, 5, FIXTURE, 'd4', 1, 'add', None, None, None, None, False)
+            return original(database, reference, destination)
+
+        with patch.object(restore_lab, 'backup', side_effect=backup_with_another_cart):
+            fixture.GroupReconstructionTests.setUp(self)
         placement.enable(self.db, str(self.backup), str(self.ref), str(self.keys))
         cart.enable(self.db, str(self.backup))
         ordered.enable(self.db, str(self.backup), str(self.ref), str(self.keys))
@@ -23,14 +38,14 @@ class OrderedCartRecoveryTest(unittest.TestCase):
     restore = fixture.GroupReconstructionTests.restore
     captured = fixture.GroupReconstructionTests.captured
 
-    def _edit(self, version=1, quantity=2):
-        operation = f'synthetic_ordered_cart_edit_{version}'
-        workflow = f'synthetic_ordered_cart_flow_{version}'
-        cart_edit_journal.prepare(self.db, 4, operation, workflow, 'd4', quantity, 'set', version)
-        cart_edit_journal.dispatch(self.db, 4, operation)
-        cart_edit_journal.apply(self.db, 4, operation, workflow, 'd4', quantity, 'set', version)
-        cart_edit_journal.reconcile(self.db, 4, operation)
-        artifact = cart.export(self.db, 4, operation)
+    def _edit(self, version=1, quantity=2, user_id=4):
+        operation = f'synthetic_ordered_cart_edit_{user_id}_{version}'
+        workflow = f'synthetic_ordered_cart_flow_{user_id}_{version}'
+        cart_edit_journal.prepare(self.db, user_id, operation, workflow, 'd4', quantity, 'set', version)
+        cart_edit_journal.dispatch(self.db, user_id, operation)
+        cart_edit_journal.apply(self.db, user_id, operation, workflow, 'd4', quantity, 'set', version)
+        cart_edit_journal.reconcile(self.db, user_id, operation)
+        artifact = cart.export(self.db, user_id, operation)
         return self.dest / (artifact['evidence_id'] + '.json')
 
     def _ordered(self, sequence):
@@ -102,6 +117,36 @@ class OrderedCartRecoveryTest(unittest.TestCase):
             ordered.reconstruct_fenced(self.db, str(self.ref), record, str(self.backup), str(self.keys))
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute('SELECT quantity FROM cart_items WHERE user_id=4').fetchone(), (1,))
+
+    def test_interleaved_cart_owners_and_group_checkout_reconstruct(self):
+        self._edit(1, 2, user_id=4)
+        self._edit(1, 3, user_id=5)
+        first_group, group_path = self.captured()
+        self._edit(2, 1, user_id=4)
+        self._edit(2, 2, user_id=5)
+        second_group = checkout.approve(
+            self.db, 1, group_fixture.TOKENS[1], group_fixture.SESSION,
+            self.other_group, self.other_draft['checkout_id'], 'order',
+        )
+        group_evidence.export(self.db, 1, self.other_group, self.other_draft['checkout_id'], str(self.ref), str(self.keys))
+        journal = [self._ordered(sequence)[0] for sequence in range(1, 7)]
+        self.restore()
+        with self.assertRaisesRegex(restore_lab.RecoveryBlocked, 'has not been reconstructed'):
+            group_evidence.reconstruct_fenced(
+                self.db, str(self.ref), group_path, str(self.backup), str(self.keys), verify_only=True,
+            )
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM orders').fetchone(), (0,))
+        for path in journal:
+            result = ordered.reconstruct_fenced(self.db, str(self.ref), path, str(self.backup), str(self.keys))
+            self.assertEqual((result['status'], result['admission']), ('RECONSTRUCTED', 'BLOCKED'))
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute(
+                'SELECT user_id,quantity FROM cart_items WHERE user_id IN (4,5) ORDER BY user_id',
+            ).fetchall(), [(4, 1), (5, 2)])
+            self.assertEqual(db.execute(
+                'SELECT count(*) FROM orders WHERE id IN (?,?)', (first_group['order_id'], second_group['order_id']),
+            ).fetchone(), (2,))
 
     def test_cart_capture_interruption_rolls_back_effect(self):
         capture = ordered.capture

@@ -229,7 +229,7 @@ def _write_state(db,uid,state):
     if state['attempt'] is not None:db.execute('INSERT INTO contract_attempts(user_id,proposal_hash,expires_at,outcome) VALUES(?,?,?,?)',(uid,*state['attempt']))
 
 
-def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory):
+def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory,*,verify_only=False):
     evidence=Path(evidence_path)
     if not evidence.is_absolute() or evidence.is_symlink():raise restore_lab.RecoveryBlocked('Proposal evidence path invalid.')
     try:
@@ -278,6 +278,8 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
             if prior:
                 if prior[0]!=digest or not _restored(db,saved,body,recovered):raise restore_lab.RecoveryBlocked('Reconstructed proposal differs.')
                 return {'status':'ALREADY_RECONSTRUCTED','admission':'BLOCKED','authenticity':'ED25519_VERIFIED','tail':'UNKNOWN'}
+            if verify_only:
+                raise restore_lab.RecoveryBlocked('Earlier ordered operation has not been reconstructed.')
             try:
                 cart_evidence._check_backup_scope(db,backup_path,record['backup_sha256'],uid,binding)
                 current=_proposal(db,uid,ident)
