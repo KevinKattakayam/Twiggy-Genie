@@ -2610,6 +2610,7 @@ function providerLabel(provider) {
         mixedArea.replaceChildren();
         if(!Array.isArray(result.alternatives)||!result.alternatives.length){mixedArea.append(node('p','No verified repair was found within the search limit. Review unavailable items, locks and participant requirements.','fine'));return;}
         mixedArea.append(node('p','Choose a verified alternative to see each participant’s reviewed cost. Quantities, weights and locks stay fixed; everyone must approve.','fine'));
+        if(result.ranking==='CONTINUITY_WITH_BOUNDED_TRADEOFF')mixedArea.append(node('p','Options consider continuity and a cost versus changed selections trade-off among checked baskets. Taste is not ranked.','fine'));
         for(const [index,option] of result.alternatives.entries()){
           const button=node('button',`Inspect repair ${index+1} · ${money(option.total_paise)} · ${option.changed_personal} personal and ${option.changed_shared} shared changes`,'secondary');button.type='button';
           button.onclick=async()=>{await showMixed.onclick();const open=[...mixedArea.querySelectorAll('button')].find(item=>item.dataset.reviewId===option.review_id);if(open)await open.onclick();else announce('This review is no longer available.');};mixedArea.append(button);

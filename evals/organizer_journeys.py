@@ -788,7 +788,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                 elif verdict['status']=='indeterminate': outcome['reasons']=verdict['reasons']
                 else:
                     expected=plan.get('expected',{}); completion=plan.get('completion'); observed_items=observation['items']
-                    found={d.get('dish_id') or d.get('id') for d in observation['recommendations'] if isinstance(d,dict)}
+                    found={d.get('dish_id') or d.get('id') for d in observation['latest_recommendations'] if isinstance(d,dict)}
                     item_map={d.get('dish_id'):d.get('quantity') for d in observed_items if isinstance(d,dict)}
                     expected_cart=('items' in expected and 'total_paise' in expected and len(item_map)==len(observed_items) and item_map==expected['items'] and observation['total_paise']==expected['total_paise'])
                     discovery=(completion=='discovery' and 'dish_ids' in expected and set(expected['dish_ids']).issubset(found))

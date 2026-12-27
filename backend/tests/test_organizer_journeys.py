@@ -190,6 +190,24 @@ class JourneyExecutionTests(unittest.TestCase):
         self.assertEqual(result['status'],'success')
         self.assertTrue(result['task_completed'])
         self.assertEqual(result['tool_calls'],1)
+
+    def test_discovery_completion_requires_the_final_displayed_cards(self):
+        from evals.organizer_journeys import run_case
+        from evals.organizer_tasks import observe
+        events=('event: recommendations\ndata: {"restaurants":[{"matching_dishes":[{"id":"safe"}]}]}\n\n'
+                'event: recommendations\ndata: {"restaurants":[]}\n\n'
+                'event: done\ndata: {"mcp_calls":2}\n\n')
+        plan={'completion':'discovery','expected':{'dish_ids':['safe']}}
+        result=run_case('http://example',self.db,self.case,self.dishes,'demo',plan,self.client_factory(chat_events=events))
+        self.assertEqual(result['status'],'indeterminate')
+        self.assertFalse(result['task_completed'])
+        # The original candidate remains in the safety observation even
+        # after a later event replaces the visible recommendation cards.
+        observation=observe({'recommendations':[{'restaurants':[{'matching_dishes':[{'id':'safe'}]}]},
+                                                {'restaurants':[]}]},
+                            {'cart':{'items':[],'total_paise':0}})
+        self.assertEqual(observation['recommendations'],[{'id':'safe'}])
+        self.assertEqual(observation['latest_recommendations'],[])
     def test_empty_search_requires_review_of_search_scope(self):
         from evals.organizer_journeys import run_case
         self.case['text']='Find a meal without soy'

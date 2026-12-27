@@ -204,11 +204,26 @@ def _backup_record(saved,body):
     return row,before
 
 
-def _restored(db,saved,body,binding):
+def _restored(db,saved,body,binding,*,ordered_successor=None):
     uid=body['user_id'];ident=body['proposal_hash'];row,_=_backup_record(saved,body)
     if body['kind']=='compound_cart' and not _compound_meal_matches(db,saved,uid,json.loads(row[1])):return False
     actual=_proposal(db,uid,ident)
-    if not actual or tuple(actual)!=(*row[:3],1) or _state(db,uid)!=body['after']:return False
+    state=_state(db,uid)
+    expected_state=body['after']
+    if ordered_successor is not None:
+        # The ordered coordinator verifies this authenticated, already-applied
+        # cart successor first. Its before image must join the proposal's after
+        # image exactly; none of the proposal's restriction/approval facts may
+        # be waived merely because a later cart edit exists.
+        try:
+            if (ordered_successor['user_id']!=uid or
+                ordered_successor['before']!={**body['before'],
+                    'version':expected_state['settings'][0], 'items':expected_state['items']}):return False
+            expected_state=json.loads(_canonical(expected_state))
+            expected_state['settings'][0]=state['settings'][0]
+            expected_state['items']=state['items']
+        except (KeyError,TypeError):return False
+    if not actual or tuple(actual)!=(*row[:3],1) or state!=expected_state:return False
     expected=(body['original_state_hash'],body['kind'],body['after']['settings'][0],_canonical(binding),None,None,body['committed_at'])
     outcome=db.execute('SELECT original_state_hash,proposal_kind,result_cart_version,recovery_binding,workflow_id,fencing_token,committed_at FROM proposal_operation_outcomes_v1 WHERE user_id=? AND proposal_hash=?',(uid,ident)).fetchone()
     return outcome==expected
@@ -229,7 +244,7 @@ def _write_state(db,uid,state):
     if state['attempt'] is not None:db.execute('INSERT INTO contract_attempts(user_id,proposal_hash,expires_at,outcome) VALUES(?,?,?,?)',(uid,*state['attempt']))
 
 
-def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory,*,verify_only=False):
+def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory,*,verify_only=False,ordered_successor=None):
     evidence=Path(evidence_path)
     if not evidence.is_absolute() or evidence.is_symlink():raise restore_lab.RecoveryBlocked('Proposal evidence path invalid.')
     try:
@@ -276,7 +291,7 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
             if restore_lab._hash(backup_path)!=record['backup_sha256']:raise restore_lab.RecoveryBlocked('Proposal backup changed during verification.')
             prior=db.execute('SELECT payload_sha256 FROM proposal_reconstruction_evidence_v1 WHERE sequence=?',(sequence,)).fetchone()
             if prior:
-                if prior[0]!=digest or not _restored(db,saved,body,recovered):raise restore_lab.RecoveryBlocked('Reconstructed proposal differs.')
+                if prior[0]!=digest or not _restored(db,saved,body,recovered,ordered_successor=ordered_successor if verify_only else None):raise restore_lab.RecoveryBlocked('Reconstructed proposal differs.')
                 return {'status':'ALREADY_RECONSTRUCTED','admission':'BLOCKED','authenticity':'ED25519_VERIFIED','tail':'UNKNOWN'}
             if verify_only:
                 raise restore_lab.RecoveryBlocked('Earlier ordered operation has not been reconstructed.')

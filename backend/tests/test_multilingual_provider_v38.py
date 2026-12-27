@@ -21,6 +21,9 @@ from backend import genie, provider_openai_normalized
 async def synthetic_provider(http,key,model,messages,tools):
     text=messages[-1]['content']
     assert any(tool['function']['name']=='propose_customer_requirements' for tool in tools)
+    if 'मुझे दो हिस्से चाहिए' in text:
+        assert any(item.get('role')=='user' and item.get('content')=='दो meals, sesame allergy' for item in messages[:-1])
+        assert any(item.get('role')=='assistant' and item.get('content')=='Review the interpreted requirements before searching.' for item in messages[:-1])
     if 'तीन' in text:
         items=[{'field':'quantity','value':3,'evidence':'तीन','action':'replace'}]
     else:

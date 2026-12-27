@@ -9,6 +9,8 @@ from backend import group_checkout_reconstruction as group_evidence
 from backend import group_fractional_checkout as checkout
 from backend import ordered_reconstruction as ordered, order_evidence_export
 from backend import placement_reconstruction_evidence as placement, restore_lab
+from backend import proposal_reconstruction_evidence as proposal_evidence, proposals
+from hashlib import sha256
 from backend.dev_api import connect
 from backend.tests import test_group_checkout_reconstruction_v27 as fixture
 from backend.tests import test_group_checkout_v7 as group_fixture
@@ -160,3 +162,49 @@ class OrderedCartRecoveryTest(unittest.TestCase):
             self.assertEqual(db.execute('SELECT quantity FROM cart_items WHERE user_id=4').fetchone(), (1,))
             self.assertEqual(db.execute('SELECT count(*) FROM cart_reconstruction_evidence_v1').fetchone(), (0,))
             self.assertEqual(db.execute('SELECT count(*) FROM ordered_reconstruction_journal_v1').fetchone(), (0,))
+
+
+class OrderedProposalCartRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        original = restore_lab.backup
+        def backup_with_review(database, reference, destination):
+            self.token = proposals.create(database, 4, 'cart_edit', target='d4',
+                cart_edit={'operation':'set','quantity':2})['proposals'][0]['proposal_id']
+            return original(database, reference, destination)
+        with patch.object(restore_lab, 'backup', side_effect=backup_with_review):
+            fixture.GroupReconstructionTests.setUp(self)
+        placement.enable(self.db, str(self.backup), str(self.ref), str(self.keys))
+        cart.enable(self.db, str(self.backup))
+        proposal_evidence.enable(self.db, str(self.backup), str(self.ref), str(self.keys))
+        ordered.enable(self.db, str(self.backup), str(self.ref), str(self.keys))
+
+    tearDown = fixture.GroupReconstructionTests.tearDown
+    restore = fixture.GroupReconstructionTests.restore
+    captured = fixture.GroupReconstructionTests.captured
+    _edit = OrderedCartRecoveryTest._edit
+    _ordered = OrderedCartRecoveryTest._ordered
+
+    def test_review_then_cart_edit_then_checkout_recover_without_replay(self):
+        proposals.apply(self.db, 4, self.token)
+        proposal_evidence.export(self.db, 4, sha256(self.token.encode()).hexdigest(), str(self.ref), str(self.keys))
+        cart_path = self._edit(version=2, quantity=1)
+        order, _ = self.captured()
+        paths = [self._ordered(sequence)[0] for sequence in (1, 2, 3)]
+        self.restore()
+        def reconstruct(path):
+            return ordered.reconstruct_fenced(self.db, str(self.ref), path, str(self.backup), str(self.keys))
+        with patch.object(proposals, 'apply', side_effect=AssertionError('must not replay review')), \
+             patch.object(cart_edit_journal, 'apply', side_effect=AssertionError('must not replay edit')), \
+             patch.object(checkout, 'approve', side_effect=AssertionError('must not replay checkout')):
+            self.assertEqual(reconstruct(paths[0])['status'], 'RECONSTRUCTED')
+            self.assertEqual(reconstruct(paths[1])['status'], 'RECONSTRUCTED')
+            original = cart_path.read_bytes()
+            cart_path.write_bytes(b'{}')
+            with self.assertRaises(restore_lab.RecoveryBlocked): reconstruct(paths[2])
+            cart_path.write_bytes(original)
+            self.assertEqual(reconstruct(paths[2])['status'], 'RECONSTRUCTED')
+            self.assertEqual(reconstruct(paths[2])['status'], 'ALREADY_RECONSTRUCTED')
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute('SELECT quantity FROM cart_items WHERE user_id=4').fetchone(), (1,))
+            self.assertEqual(db.execute('SELECT count(*) FROM orders WHERE id=?', (order['order_id'],)).fetchone(), (1,))
+            self.assertEqual(db.execute('SELECT count(*) FROM ordered_reconstruction_applied_v1').fetchone(), (3,))

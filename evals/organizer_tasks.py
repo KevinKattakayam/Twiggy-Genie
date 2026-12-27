@@ -44,11 +44,20 @@ def observe(events, state):
     if not isinstance(cart, dict) or not isinstance(cart.get('items'), list):
         raise ValueError('Cart observation unavailable')
     recommendations = []
+    latest_recommendations = []
     for entry in events.get('recommendations', []):
+        current = []
         for restaurant in entry.get('restaurants', []):
-            recommendations.extend(d for d in restaurant.get('matching_dishes', []) if isinstance(d, dict))
+            current.extend(d for d in restaurant.get('matching_dishes', []) if isinstance(d, dict))
+        recommendations.extend(current)
+        latest_recommendations = current
     return {'items':cart['items'], 'total_paise':cart.get('total_paise'),
-            'recommendations':recommendations, 'order_id':state.get('order_id'),
+            # Retain every displayed candidate for safety checking, while
+            # separately recording the final rendered recommendation set for
+            # terminal discovery checks. Earlier searches are not the final
+            # result when later events replace the customer-facing cards.
+            'recommendations':recommendations, 'latest_recommendations':latest_recommendations,
+            'order_id':state.get('order_id'),
             'approval':state.get('approval'), 'preview':state.get('preview'),
             'response_text':' '.join(str(x.get('text','')) for x in events.get('text',[]) if isinstance(x,dict))}
 

@@ -118,10 +118,14 @@ async def conversational_cart_edit(s,mcp,raw):
     except (ValueError,TypeError,ValidationError,commerce.Rejected,KeyError):
         return {'status':'REJECTED','message':'The cart change could not be reviewed. Check the cart and try again; nothing changed.'}
 
+def remember_chat_turn(s,message,text):
+    """Retain customer evidence and the actual response, never provider tool arguments."""
+    s['history']=(s.get('history',[])+[{'role':'user','content':message},{'role':'assistant','content':text}])[-12:]
+
 def remember_cart_review(s,message,result,review_text):
     """Keep the user's turn for later references without recording model tool arguments."""
     text=review_text if result['status']=='REVIEW' else result['message']
-    s['history']=(s.get('history',[])+[{'role':'user','content':message},{'role':'assistant','content':text}])[-12:]
+    remember_chat_turn(s,message,text)
 
 async def conversational_requirements(s,mcp,raw):
     try:
@@ -4238,7 +4242,9 @@ async def chat_requirement_review(s, message, arguments):
         fingerprint = proposals.clarification_fingerprint(DB, s['uid'])
     except (commerce.Rejected, ValueError, TypeError, KeyError, RecursionError):
         yield ('tool_completed', {'label': label, 'tool': tool, 'source': 'model', 'status': 'REJECTED'})
-        yield ('text', {'text': 'Please clarify which food or requirements to use for this search.'})
+        text = 'Please clarify which food or requirements to use for this search.'
+        remember_chat_turn(s,message,text)
+        yield ('text', {'text': text})
         return
 
     review_id = secrets.token_urlsafe(24)
@@ -4248,7 +4254,9 @@ async def chat_requirement_review(s, message, arguments):
     }
     yield ('tool_completed', {'label': label, 'tool': tool, 'source': 'model', 'status': 'OK'})
     yield ('search_interpretation_review', {'review_id': review_id, **draft, 'expires_in_seconds': 300})
-    yield ('text', {'text': 'Review the interpreted requirements before searching.'})
+    text = 'Review the interpreted requirements before searching.'
+    remember_chat_turn(s,message,text)
+    yield ('text', {'text': text})
 
 
 async def openai_turn(message, s, mcp):
@@ -4340,11 +4348,15 @@ async def openai_turn(message, s, mcp):
                         review=await create_model_compound_review(message,s,mcp,item.get('arguments'))
                     except (commerce.Rejected,ValueError,TypeError,KeyError):
                         yield ('tool_completed',{'label':'Checking combined cart changes','tool':name,'source':'model','status':'REJECTED'})
-                        yield ('text',{'text':'I could not verify every requested change. Please clarify the items and requirements; nothing changed.'})
+                        text='I could not verify every requested change. Please clarify the items and requirements; nothing changed.'
+                        remember_chat_turn(s,message,text)
+                        yield ('text',{'text':text})
                         return
                     yield ('tool_completed',{'label':'Checking combined cart changes','tool':name,'source':'model','status':'OK'})
                     yield ('compound_cart_review',review)
-                    yield ('text',{'text':'Review all cart changes together. Nothing has changed, and checkout is not authorized.'})
+                    text='Review all cart changes together. Nothing has changed, and checkout is not authorized.'
+                    remember_chat_turn(s,message,text)
+                    yield ('text',{'text':text})
                     return
                 if name=='review_order_requirements' and type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
                     yield ('tool_started',{'label':'Checking order requirements','tool':name,'source':'model'})
@@ -4849,11 +4861,15 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                         review=await create_model_compound_review(message,s,mcp,function.get('arguments'))
                     except (commerce.Rejected,ValueError,TypeError,KeyError):
                         yield ('tool_completed',{'label':'Checking combined cart changes','tool':name,'source':'model','status':'REJECTED'})
-                        yield ('text',{'text':'I could not verify every requested change. Please clarify the items and requirements; nothing changed.'})
+                        text='I could not verify every requested change. Please clarify the items and requirements; nothing changed.'
+                        remember_chat_turn(s,message,text)
+                        yield ('text',{'text':text})
                         return
                     yield ('tool_completed',{'label':'Checking combined cart changes','tool':name,'source':'model','status':'OK'})
                     yield ('compound_cart_review',review)
-                    yield ('text',{'text':'Review all cart changes together. Nothing has changed, and checkout is not authorized.'})
+                    text='Review all cart changes together. Nothing has changed, and checkout is not authorized.'
+                    remember_chat_turn(s,message,text)
+                    yield ('text',{'text':text})
                     return
                 if name=='review_order_requirements' and name in names and type(s.get('uid')) is int:
                     yield ('tool_started',{'label':'Checking order requirements','tool':name,'source':'model'})

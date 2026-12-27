@@ -205,6 +205,9 @@ def _dispatch(database,reference,source,backup_path,key_directory,kind,*,ordered
         return handler.reconstruct_fenced(database, reference, source, backup_path,
                                          key_directory=key_directory, require_authenticated=True,
                                          ordered_successor=ordered_successor, verify_only=verify_only)
+    if kind == 'proposal':
+        return handler.reconstruct_fenced(database,reference,source,backup_path,key_directory,
+                                          ordered_successor=ordered_successor,verify_only=verify_only)
     return handler.reconstruct_fenced(database,reference,source,backup_path,key_directory,
                                       verify_only=verify_only)
 
@@ -273,7 +276,7 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
             owner = payload.get('user_id')
             if kind == 'cart' and (type(owner) is not int or owner < 1):
                 raise restore_lab.RecoveryBlocked('Ordered cart identity is invalid.')
-            successor = cart_successors.get(owner) if kind == 'cart' else None
+            successor = cart_successors.get(owner) if kind in ('cart','proposal') else None
             prior_result=_dispatch(database,reference,prior_source,backup_path,key_directory,item['kind'],
                                    ordered_successor=successor, verify_only=True)
             if prior_result.get('status')!='ALREADY_RECONSTRUCTED':raise restore_lab.RecoveryBlocked('Earlier operation could not be verified.')

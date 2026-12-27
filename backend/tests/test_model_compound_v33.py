@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import httpx
 from backend import compound_cart
@@ -96,6 +97,26 @@ class ModelDraftTest(unittest.TestCase):
                                   'quantity':2,'evidence':message}]}
             with self.assertRaises(ValueError):
                 compound_cart.validate_model_draft(message,draft,self.items)
+
+    def test_multilingual_search_review_keeps_original_turn_and_clarification(self):
+        import asyncio
+        from backend import genie
+        session={'uid':42,'history':[]}
+        message='Find something without sesame'
+        args=json.dumps({'requirements':[{'field':'allergens','value':['sesame'],
+                                          'evidence':'without sesame'}]})
+        async def collect(raw):
+            return [item async for item in genie.chat_requirement_review(session,message,raw)]
+        with patch.object(genie.proposals,'clarification_fingerprint',return_value='fingerprint'):
+            events=asyncio.run(collect(args))
+        self.assertTrue(any(kind=='search_interpretation_review' for kind,_ in events))
+        self.assertEqual(session['history'],[{'role':'user','content':message},
+            {'role':'assistant','content':'Review the interpreted requirements before searching.'}])
+        events=asyncio.run(collect('{invalid'))
+        self.assertEqual(events[-1][0],'text')
+        self.assertEqual(session['history'][-2],{'role':'user','content':message})
+        self.assertEqual(session['history'][-1]['content'],events[-1][1]['text'])
+        self.assertNotIn(args,str(session['history']))
 
 
 class ModelCompoundHTTPTest(unittest.TestCase):

@@ -262,6 +262,7 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
     stamp=time.time() if now is None else now
     scan_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_CANDIDATES',512,4096)
     combination_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_COMBINATIONS',100,1000)
+    tradeoff_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_TRADEOFF_COMBINATIONS',24,1000)
     alternative_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_ALTERNATIVES',3,5)
     pool_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_CHOICES_PER_SELECTION',20,100)
     with closing(connect(path,mode='rw')) as db,db:
@@ -361,8 +362,8 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             options.append(valid)
         def priority(indexes):
             return (sum(options[i][value]!=slots[i]['dish_id'] for i,value in enumerate(indexes)),indexes)
-        start=tuple(0 for _ in slots);heap=[priority(start)];seen={start};tested=0;alternatives=[]
-        while heap and tested<combination_limit:
+        start=tuple(0 for _ in slots);heap=[priority(start)];seen={start};tested=0;verified=[]
+        while heap and tested<combination_limit and (len(verified)<alternative_limit or tested<tradeoff_limit):
             changes,indexes=heapq.heappop(heap);tested+=1
             if changes:
                 personal=[{'member_id':p['member_id'],'items':[{'dish_id':i['dish_id'],'quantity':i['quantity']} for i in p['items']]} for p in before]
@@ -374,19 +375,41 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
                     else:shared_by_id[slot['selection_id']]['dish_id']=chosen
                 try:
                     payload=_payload(db,uid,group_id,revision,personal,list(shared_by_id.values()))
-                    review=_store_review(db,uid,group_id,revision,payload,stamp)
-                    alternatives.append({**review,'changed_personal':sum(options[i][indexes[i]]!=s['dish_id'] for i,s in enumerate(slots) if s['kind']=='personal'),
-                        'changed_shared':sum(options[i][indexes[i]]!=s['dish_id'] for i,s in enumerate(slots) if s['kind']=='shared'),
-                        'previous_review_total_paise':old.get('total_paise')})
-                    if len(alternatives)>=alternative_limit:break
+                    personal_changes=sum(options[i][indexes[i]]!=s['dish_id'] for i,s in enumerate(slots) if s['kind']=='personal')
+                    shared_changes=sum(options[i][indexes[i]]!=s['dish_id'] for i,s in enumerate(slots) if s['kind']=='shared')
+                    verified.append({'payload':payload,'changed_personal':personal_changes,'changed_shared':shared_changes,
+                                     'objectives':(personal_changes+shared_changes,payload['candidate']['total_paise'])})
                 except groups.GroupConflict:pass
             for i,index in enumerate(indexes):
                 if index+1<len(options[i]):
                     nxt=indexes[:i]+(index+1,)+indexes[i+1:]
                     if nxt not in seen:seen.add(nxt);heapq.heappush(heap,priority(nxt))
+        # Preserve diverse discovery-order choices (which reflect listing and
+        # restaurant continuity) and reserve one slot for a verified cost/
+        # disruption trade-off. Those two objectives cannot measure taste.
+        frontier=[entry for entry in verified if not any(
+            other['objectives'] != entry['objectives'] and
+            all(a <= b for a,b in zip(other['objectives'],entry['objectives']))
+            for other in verified)]
+        frontier.sort(key=lambda entry:entry['objectives'])
+        chosen=verified[:max(0,alternative_limit-1)]
+        choice=next((entry for entry in frontier if entry not in chosen),None)
+        if choice is not None:chosen.append(choice)
+        for entry in verified:
+            if len(chosen)>=alternative_limit:break
+            if entry not in chosen:chosen.append(entry)
+        alternatives=[]
+        for entry in chosen:
+            review=_store_review(db,uid,group_id,revision,entry['payload'],stamp)
+            alternatives.append({**review,'changed_personal':entry['changed_personal'],
+                                 'changed_shared':entry['changed_shared'],
+                                 'nondominated_among_checked':entry in frontier,
+                                 'previous_review_total_paise':old.get('total_paise')})
         return {'status':'PREPARED' if alternatives else 'NEEDS_CUSTOMER_DECISION','alternatives':alternatives,
-                'candidate_checks':checks,'combinations_checked':tested,
-                'search_complete':not heap and len(alternatives)<alternative_limit and not incomplete and not unknown,
+                'candidate_checks':checks,'combinations_checked':tested,'verified_combinations':len(verified),
+                'search_complete':not heap and not incomplete and not unknown and len(verified)<=len(alternatives),
+                'ranking':'CONTINUITY_WITH_BOUNDED_TRADEOFF',
+                'objectives':['changed_selections','total_paise'],
                 'scope':'BOUNDED_CURRENT_CATALOG','checkout_authorization':'NOT_GRANTED'}
 
 

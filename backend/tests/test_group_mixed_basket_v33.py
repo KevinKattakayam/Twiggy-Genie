@@ -52,6 +52,32 @@ class MixedBasketTests(unittest.TestCase):
         preview=checkout.preview(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,result['group_revision'])
         order=checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,preview['checkout_id'],'order')
         self.assertEqual(order['status'],'COMMITTED')
+    def test_automatic_repairs_compare_verified_cost_and_disruption(self):
+        revision,_,_=self.start()
+        with connect(self.db) as db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            for restaurant in catalog:
+                for dish in restaurant['dishes']:
+                    if dish['id']=='d4':dish['available']=True
+                    if dish['id']=='replacement-personal':dish['price_paise']=1
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+        result=mixed.automatic_repair(self.db,1,self.gid,revision,bearer_digest=self.digests[1])
+        self.assertEqual(result['status'],'PREPARED')
+        self.assertEqual(result['ranking'],'CONTINUITY_WITH_BOUNDED_TRADEOFF')
+        self.assertGreater(result['verified_combinations'],0)
+        self.assertTrue(any(x['nondominated_among_checked'] for x in result['alternatives']))
+        for option in result['alternatives']:
+            if option['nondominated_among_checked']:
+                points=[(other['changed_personal']+other['changed_shared'],other['total_paise']) for other in result['alternatives']]
+                point=(option['changed_personal']+option['changed_shared'],option['total_paise'])
+                self.assertFalse(any(other!=point and all(a<=b for a,b in zip(other,point)) for other in points))
+            self.assertEqual(option['checkout_authorization'],'NOT_GRANTED')
+            view=mixed.inspect(self.db,1,self.gid,option['review_id'],bearer_digest=self.digests[1])
+            self.assertEqual(view['total_paise'],option['total_paise'])
+        with connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT dish_id FROM collaborative_selections_v1 WHERE group_id=? AND user_id=1',(self.gid,)).fetchone()[0],'d4')
+            self.assertEqual(db.execute('SELECT count(*) FROM orders').fetchone()[0],0)
+
     def test_locked_personal_selection_cannot_be_changed(self):
         revision,personal,shared=self.start(locked=True)
         with self.assertRaises(groups.GroupConflict):mixed.propose(self.db,1,self.gid,revision,personal,shared,bearer_digest=self.digests[1])
