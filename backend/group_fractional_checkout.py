@@ -88,6 +88,7 @@ def _capture(db,uid,group_id,revision,*,now=None):
               'bindings':quote['bindings'],'shared_budget_paise':group[2],'allow_multiple_restaurants':groups.multiple_restaurants(db,group_id),
               'participants':members,'catalog':catalog,'selection':{'dish_id':quote['dish_id'],'quantity':quote['quantity'],
               'shares':quote['shares'],'subtotal_paise':quote['subtotal_paise']},'approvals':approvals}
+    if quote.get('replacement'):evidence['repair']=quote['replacement']
     evidence['snapshot']=_snapshot(catalog,members,evidence['selection'])
     if evidence['snapshot']['total_paise']!=quote['proposed_group_subtotal_paise'] or not verify(evidence):
         raise groups.GroupConflict('Shared basket could not be independently verified.')
@@ -111,7 +112,15 @@ def verify(e):
         allocations={s['member_id']:s['cost_paise'] for s in shares}
         members={m['member_id']:m for m in participants}
         if not set(allocations)<=set(members):return False
-        required={(m['member_id'],m['user_id']) for m in participants if m['member_id'] in allocations}
+        affected=set(allocations)
+        if 'repair' in e:
+            repair=e['repair'];prior=repair['shares']
+            if (not isinstance(repair['selection_id'],str) or not isinstance(repair['dish_id'],str)
+                or type(repair['quantity']) is not int or not 1<=repair['quantity']<=20
+                or shared.allocate_cost(repair['subtotal_paise'],[{'member_id':s['member_id'],'weight':s['weight']} for s in prior])!=prior):return False
+            affected.update(s['member_id'] for s in prior)
+        if not affected<=set(members):return False
+        required={(m['member_id'],m['user_id']) for m in participants if m['member_id'] in affected}
         approvals=e['approvals']
         if not isinstance(approvals,list) or len(approvals)!=len(required) or {(a['member_id'],a['user_id']) for a in approvals}!=required or any(type(a['selection_revision']) is not int for a in approvals):return False
         revisions={b['member_id']:b['selection_revision'] for b in e['bindings']['members']}

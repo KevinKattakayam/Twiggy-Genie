@@ -101,6 +101,24 @@ class FractionalCheckoutTests(unittest.TestCase):
         ordinary=shared.propose(self.db,1,self.gid,revision,'d4',1,shares,quote['quote_id'],quote['bindings'],bearer_digest=self.digests[1])['review_id']
         for uid in (1,2,3):shared.approve_review(self.db,uid,self.gid,ordinary,bearer_digest=self.digests[uid])
         with self.assertRaises(groups.GroupConflict):shared.replace_fractional(self.db,1,self.gid,ordinary,original['selection_id'],bearer_digest=self.digests[1])
+    def test_changed_share_participants_require_prior_participant_approval(self):
+        original=self.selection();state=groups.inspect(self.db,1,self.gid)
+        old_members=state['members'];shares=[{'member_id':m['member_id'],'weight':weight} for m,weight in zip(old_members[:2],(4,7))]
+        quote=shared.quote(self.db,1,self.gid,state['revision'],'d4',1,shares,bearer_digest=self.digests[1])
+        review=shared.propose_replacement(self.db,1,self.gid,state['revision'],original['selection_id'],'d4',1,shares,quote['quote_id'],quote['bindings'],bearer_digest=self.digests[1])['review_id']
+        # Find the account excluded by the new shares without relying on member ordering.
+        with connect(self.db) as db:
+            removed_uid=db.execute('SELECT user_id FROM collaborative_members_v1 WHERE group_id=? AND member_id=?',(self.gid,old_members[2]['member_id'])).fetchone()[0]
+        view=shared.inspect_review(self.db,removed_uid,self.gid,review,bearer_digest=self.digests[removed_uid])
+        self.assertTrue(view['approval_required']);self.assertEqual(next(s for s in view['shares'] if s['mine'])['cost_paise'],0)
+        for uid in (1,2,3):
+            if uid!=removed_uid:shared.approve_review(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        with self.assertRaises(groups.GroupConflict):shared.replace_fractional(self.db,1,self.gid,review,original['selection_id'],bearer_digest=self.digests[1])
+        shared.approve_review(self.db,removed_uid,self.gid,review,bearer_digest=self.digests[removed_uid])
+        shared.replace_fractional(self.db,1,self.gid,review,original['selection_id'],bearer_digest=self.digests[1])
+        draft=self.preview();result=checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'order')
+        self.assertEqual(result['status'],'COMMITTED')
+        self.assertIsNone(checkout.inspect(self.db,removed_uid,self.gid,draft['checkout_id'],bearer_digest=self.digests[removed_uid])['my_shared_share'])
     def test_repair_unavailable_shared_dish_with_unfamiliar_catalog_item(self):
         import copy,json
         original=self.selection()
