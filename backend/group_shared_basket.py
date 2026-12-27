@@ -21,7 +21,7 @@ def _compute(db,uid,group_id,revision,items):
     group=groups._group(db,uid,group_id,revision,host=True)
     if not isinstance(items,list) or not 1<=len(items)<=20:raise groups.GroupConflict('Choose one to twenty shared selections.')
     normalized=[];ids=set();members=db.execute('SELECT user_id,member_id,budget_paise FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall()
-    totals=Counter();restaurants=set();bindings=None;personal_total=0
+    totals=Counter();restaurants=set();bindings=None;personal_total=0;personal_counts=Counter()
     for item in items:
         if not isinstance(item,dict) or set(item)!={'selection_id','dish_id','quantity','shares'}:raise groups.GroupConflict('Invalid shared selection.')
         selection_id=groups._id(item['selection_id'])
@@ -41,6 +41,7 @@ def _compute(db,uid,group_id,revision,items):
         selected=db.execute('SELECT dish_id,quantity FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,user_id)).fetchall()
         if any(counts[did]!=1 for did,_ in selected):raise groups.GroupConflict('Catalog facts unavailable.')
         physical+=sum(q for _,q in selected);own_cost=sum(index[d][1]['price_paise']*q for d,q in selected)
+        personal_counts.update(dict(selected))
         restaurants.update(index[d][0]['id'] for d,_ in selected)
         user=commerce.profile(db,user_id);conf=commerce.settings(db,user_id);own=groups._requirements(db,user_id,group_id)
         if own['revision']:
@@ -56,8 +57,11 @@ def _compute(db,uid,group_id,revision,items):
     if physical>20:raise groups.GroupConflict('The basket exceeds the twenty purchased-unit limit.')
     if len(restaurants)>1 and not groups.multiple_restaurants(db,group_id):raise groups.GroupConflict('Multiple restaurants are not enabled.')
     if group[2] is not None and total>group[2]:raise groups.GroupConflict('The shared budget would be exceeded.')
+    personal_items=[{'dish_id':dish,'quantity':qty,'subtotal_paise':index[dish][1]['price_paise']*qty}
+                    for dish,qty in sorted(personal_counts.items())]
+    if sum(item['subtotal_paise'] for item in personal_items)!=personal_total:raise groups.GroupConflict('Personal items changed.')
     return {'schema':SCHEMA,'items':sorted(normalized,key=lambda x:x['selection_id']),'bindings':bindings,
-            'personal_subtotal_paise':personal_total,'total_paise':total}
+            'personal_items':personal_items,'personal_subtotal_paise':personal_total,'total_paise':total}
 
 def _request_items(items):
     return [{'selection_id':i['selection_id'],'dish_id':i['dish_id'],'quantity':i['quantity'],
@@ -128,7 +132,8 @@ def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
                 own=next((s for s in item['shares'] if s['member_id']==member[1]),None)
                 previous.append({'selection_id':item['selection_id'],'dish_id':item['dish_id'],'quantity':item['quantity'],
                     'subtotal_paise':item['subtotal_paise'],'my_share':own})
-        return {'status':'PREPARED','review_id':review_id,'items':items,'total_paise':payload['basket']['total_paise'],
+        return {'status':'PREPARED','review_id':review_id,'items':items,'personal_items':payload['basket']['personal_items'],
+                'total_paise':payload['basket']['total_paise'],
                 'previous_items':previous,'approval_required':member[1] not in approved,'all_approved':members==approved,'checkout_authorization':'NOT_GRANTED'}
 
 def approve(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
@@ -160,7 +165,7 @@ def apply(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         if prior:db.execute('UPDATE group_fractional_selections_v1 SET active=0 WHERE selection_id=? AND group_id=? AND active=1',(prior[0],group_id))
         if db.execute("UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=? AND revision=? AND state='ACTIVE'",(group_id,row[1])).rowcount!=1:raise groups.GroupConflict('Group changed.')
         newrev=row[1]+1;computed=_compute(db,uid,group_id,newrev,_request_items(payload['basket']['items']))
-        for key in ('items','personal_subtotal_paise','total_paise'):
+        for key in ('items','personal_items','personal_subtotal_paise','total_paise'):
             if computed[key]!=payload['basket'][key]:raise groups.GroupConflict('Basket changed. Review again.')
         basket_id=secrets.token_urlsafe(24)
         db.execute('INSERT INTO group_fractional_selections_v1(selection_id,group_id,review_id,group_revision,quote_json,created_at) VALUES(?,?,?,?,?,?)',(basket_id,group_id,review_id,newrev,canonical(computed),stamp))
@@ -173,7 +178,7 @@ def capture(db,uid,group_id,revision,row,quote,now):
     try:
         payload=json.loads(review[1])
         if payload['schema']!=SCHEMA or digest(payload)!=review[0]:raise ValueError()
-        if any(payload['basket'][k]!=quote[k] for k in ('items','personal_subtotal_paise','total_paise')):raise ValueError()
+        if any(payload['basket'][k]!=quote[k] for k in ('items','personal_items','personal_subtotal_paise','total_paise')):raise ValueError()
         if _compute(db,uid,group_id,revision,_request_items(quote['items']))!=quote:raise ValueError()
         prior=payload['previous']
         if prior:

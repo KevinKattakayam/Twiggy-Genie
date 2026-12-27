@@ -15,6 +15,8 @@ class BasketTests(unittest.TestCase):
         items=[{'selection_id':None,'dish_id':'d4','quantity':1,'shares':[{'member_id':m[0],'weight':1},{'member_id':m[1],'weight':2}]},
                {'selection_id':None,'dish_id':'d1','quantity':1,'shares':[{'member_id':m[1],'weight':3},{'member_id':m[2],'weight':7}]}]
         proposal=basket.propose(self.db,1,self.gid,state['revision'],items,bearer_digest=self.digests[1]);review=proposal['review_id']
+        participant_view=basket.inspect(self.db,2,self.gid,review,bearer_digest=self.digests[2])
+        self.assertEqual(participant_view['personal_items'],[{'dish_id':'d4','quantity':1,'subtotal_paise':20000}])
         with self.assertRaises(groups.GroupConflict):basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
         for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
         applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
