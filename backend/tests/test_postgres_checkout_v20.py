@@ -113,4 +113,20 @@ class PostgreSQLGenieCheckout(unittest.TestCase):
             self.assertEqual(bool(out['place']),out['recover']['status']=='OK')
             if out['place']:self.assertEqual(out['recover']['order_id'],out['place'])
 
+    def test_restart_recovers_committed_order_without_replay(self):
+        from backend import postgres_app_storage as store,postgres_genie_checkout as recovery
+        with httpx.Client(base_url=self.url,headers={'X-Twiggy-Request':'1'},timeout=30) as c:
+            credentials,state=self.account(c);self.add(c,state)
+            with patch.dict(os.environ,{'TWIGGY_POSTGRES_DSN':os.environ['TWIGGY_TEST_POSTGRES_DSN'],'TWIGGY_POSTGRES_RECOVERY_EPOCH':'1'}):
+                uid,token,_=store.login(type('Login',(),credentials)());digest=sha256(token.encode()).hexdigest()
+                confirmation=store.preview(uid,digest)['confirmation_id']
+                recovery.prepare(uid,digest,confirmation,'synthetic-review-identity','synthetic-session-identity')
+                committed=store.place(uid,digest,confirmation,None)['order_id']
+            self.stop();self.start();self.assertEqual(c.post('/api/genie/login',json=credentials).status_code,200)
+            self.assertEqual(c.get('/api/genie/state').json()['approval'],'PLACEMENT_UNKNOWN')
+            outcome=c.post('/api/genie/recover',json={}).json()
+            self.assertEqual(outcome['status'],'OK',outcome)
+            self.assertTrue(outcome['read_only']);self.assertEqual(outcome['order']['order_id'],committed)
+            self.assertEqual(c.post('/api/genie/recover',json={}).json()['order']['order_id'],committed)
+
 if __name__=='__main__':unittest.main()
