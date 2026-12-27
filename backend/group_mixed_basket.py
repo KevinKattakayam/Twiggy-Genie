@@ -6,7 +6,9 @@ savepoint and the existing shared quote and independent checkout verifier. No
 candidate mutation can escape that savepoint.
 """
 from contextlib import closing
+from collections import Counter
 from hashlib import sha256
+import heapq
 import json
 import secrets
 import time
@@ -111,7 +113,7 @@ def _candidate(db,host,group_id,revision,before,after,items,previous):
         db.execute('ROLLBACK TO mixed_candidate');db.execute('RELEASE mixed_candidate')
 
 
-def _payload(db,host,group_id,revision,personal,items):
+def _payload(db,host,group_id,revision,personal,items,*,departure_member_id=None):
     groups._group(db,host,group_id,revision,host=True)
     members=_members(db,group_id);before=_personal(db,group_id,members);after=_desired(before,personal)
     previous=basket._active(db,group_id);items=_shared_items(previous,items)
@@ -119,11 +121,23 @@ def _payload(db,host,group_id,revision,personal,items):
     try: old=json.loads(previous[1]);old_items=old['items'] if old.get('schema')==basket.SCHEMA else [{**old,'selection_id':previous[0]}]
     except (ValueError,KeyError,TypeError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
     if before==after and basket._request_items(old_items)==basket._request_items(candidate['items']):raise groups.GroupConflict('No changes to review.')
-    return {'schema':SCHEMA,'host_user_id':host,'group_id':group_id,'group_revision':revision,
+    result={'schema':SCHEMA,'host_user_id':host,'group_id':group_id,'group_revision':revision,
             'bindings':group_allocation_verifier.current_bindings(db,host,group_id,revision),
             'account_fingerprint':group_proposals._fingerprint(db,group_id),
             'previous':{'selection_id':previous[0],'digest':sha256(previous[1].encode()).hexdigest()},
             'before_personal':before,'after_personal':after,'before_shared':old_items,'candidate':candidate}
+    if departure_member_id is not None:
+        target=next((person for person in after if person['member_id']==departure_member_id),None)
+        role=db.execute('SELECT role FROM collaborative_members_v1 WHERE group_id=? AND member_id=?',(group_id,departure_member_id)).fetchone()
+        unchanged_people=all(old['items']==new['items'] for old,new in zip(before,after) if old['member_id']!=departure_member_id)
+        old_purchases={(item['selection_id'],item['dish_id'],item['quantity']) for item in old_items}
+        new_purchases={(item['selection_id'],item['dish_id'],item['quantity']) for item in candidate['items']}
+        if (not target or not role or role[0]!='PARTICIPANT' or target['items'] or
+            not unchanged_people or old_purchases!=new_purchases or len(old_items)!=len(candidate['items']) or
+            any(share['member_id']==departure_member_id for item in candidate['items'] for share in item['shares'])):
+            raise groups.GroupConflict('Departure review must remove only the requesting participant’s selections and shares.')
+        result['departure_member_id']=departure_member_id
+    return result
 
 
 def propose(path,uid,group_id,revision,personal,items,*,bearer_digest=None,now=None):
@@ -131,12 +145,202 @@ def propose(path,uid,group_id,revision,personal,items,*,bearer_digest=None,now=N
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
         payload=_payload(db,uid,group_id,revision,personal,items)
-        if db.execute("SELECT count(*) FROM group_mixed_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:
-            raise groups.GroupConflict('Too many pending mixed reviews.')
-        review=secrets.token_urlsafe(24);checksum=basket.digest(payload)
-        db.execute('INSERT INTO group_mixed_reviews_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                   (review,group_id,uid,revision,basket.canonical(payload),checksum,'PREPARED',None,None,stamp+TTL,stamp))
-        return {'review_id':review,'status':'PREPARED','total_paise':payload['candidate']['total_paise'],'checkout_authorization':'NOT_GRANTED'}
+        return _store_review(db,uid,group_id,revision,payload,stamp)
+
+
+def _store_review(db,uid,group_id,revision,payload,stamp):
+    if db.execute("SELECT count(*) FROM group_mixed_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:
+        raise groups.GroupConflict('Too many pending mixed reviews.')
+    review=secrets.token_urlsafe(24);checksum=basket.digest(payload)
+    db.execute('INSERT INTO group_mixed_reviews_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+               (review,group_id,uid,revision,basket.canonical(payload),checksum,'PREPARED',None,None,stamp+TTL,stamp))
+    return {'review_id':review,'status':'PREPARED','total_paise':payload['candidate']['total_paise'],'checkout_authorization':'NOT_GRANTED'}
+
+
+def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
+    """Discover bounded full-basket alternatives; never mutate selections or approve.
+
+    Existing personal and shared quantities, shared weights and participant locks
+    remain fixed. Every candidate goes through the existing rollback-only mixed
+    verifier before becoming a normal, unanimous mixed review.
+    """
+    from backend import allocation_verifier, request_intelligence
+    stamp=time.time() if now is None else now
+    scan_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_CANDIDATES',512,4096)
+    combination_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_COMBINATIONS',100,1000)
+    alternative_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_ALTERNATIVES',3,5)
+    pool_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_CHOICES_PER_SELECTION',20,100)
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
+        groups._group(db,uid,group_id,revision,host=True)
+        previous=basket._active(db,group_id)
+        if not previous:raise groups.GroupConflict('An active shared basket is required.')
+        members=_members(db,group_id);before=_personal(db,group_id,members)
+        try:
+            old=json.loads(previous[1]);shared_items=old['items'] if old.get('schema')==basket.SCHEMA else [{**old,'selection_id':previous[0]}]
+            shared_requests=basket._request_items(shared_items)
+        except (ValueError,TypeError,KeyError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
+        if not shared_requests:raise groups.GroupConflict('An active shared basket is required.')
+        pending=db.execute("SELECT count(*) FROM group_mixed_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]
+        alternative_limit=min(alternative_limit,10-pending)
+        if alternative_limit<1:raise groups.GroupConflict('Too many pending mixed reviews.')
+        catalog=commerce.catalog(db);counts=Counter(d['id'] for r in catalog for d in r['dishes'])
+        city_by_dish={d['id']:r.get('city').casefold() for r in catalog
+                      if r.get('open') is True and isinstance(r.get('city'),str) and r['city'].strip()
+                      for d in r['dishes'] if d.get('available') is True and counts[d['id']]==1}
+        choices=sorted(city_by_dish)
+        locks={lock['selection_id'] for lock in basket._locks(db,group_id)}
+        member_by_id={m[1]:m[0] for m in members};contexts={}
+        for member_uid,member_id,_ in members:
+            user=commerce.profile(db,member_uid);conf=commerce.settings(db,member_uid)
+            own=groups._requirements(db,member_uid,group_id)
+            if own['revision']:
+                state,_=groups._validated_requirements(own['values'],own['revision'])
+                effective=request_intelligence.compose(user,conf,state)
+                if effective['status']!='READY' or effective['quantity'] is not None:
+                    return {'status':'NEEDS_CUSTOMER_DECISION','reason':'participant_requirements_need_review','checkout_authorization':'NOT_GRANTED'}
+                levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
+                if effective['diet_requirements']:conf['request_diet']=max(effective['diet_requirements'],key=lambda x:levels[x])
+                conf['request_allergens']=effective['allergens']
+                for field in ('per_item_budget_paise','min_spice_level','max_spice_level','max_eta_minutes'):conf[field]=effective[field]
+            contexts[member_id]=(user,{**conf,'budget_paise':10**15})
+        slots=[]
+        for person in before:
+            for position,item in enumerate(person['items']):
+                slots.append({'kind':'personal','member_id':person['member_id'],'dish_id':item['dish_id'],
+                              'position':position,'quantity':item['quantity'],'locked':item['locked'],'affected':[person['member_id']]})
+        for item in shared_requests:
+            affected=[share['member_id'] for share in item['shares']]
+            if any(member not in member_by_id for member in affected):
+                return {'status':'NEEDS_CUSTOMER_DECISION','reason':'shared_participant_unavailable','checkout_authorization':'NOT_GRANTED'}
+            slots.append({'kind':'shared','selection_id':item['selection_id'],'dish_id':item['dish_id'],
+                          'quantity':item['quantity'],'locked':item['selection_id'] in locks,'affected':affected})
+        if len(slots)>20 or sum(slot['quantity'] for slot in slots)>20:
+            return {'status':'NEEDS_CUSTOMER_DECISION','reason':'basket_capacity','checkout_authorization':'NOT_GRANTED'}
+        if scan_limit<len(slots):raise groups.GroupConflict('Mixed candidate limit is below selection count.')
+        scan_per_slot=max(1,scan_limit//len(slots));checks=0
+        incomplete=(any(count!=1 for count in counts.values()) or any(
+            type(r.get('open')) is not bool or not isinstance(r.get('city'),str) or not r['city'].strip()
+            or any(type(d.get('available')) is not bool for d in r['dishes']) for r in catalog))
+        unknown=False;options=[]
+        for slot in slots:
+            raw_cities=[contexts[member][0].get('city') for member in slot['affected']]
+            if any(not isinstance(value,str) or not value.strip() for value in raw_cities):
+                return {'status':'NEEDS_CUSTOMER_DECISION','reason':'participant_city_unavailable','checkout_authorization':'NOT_GRANTED'}
+            cities={value.casefold() for value in raw_cities}
+            if len(cities)!=1 or not next(iter(cities)):
+                return {'status':'NEEDS_CUSTOMER_DECISION','reason':'participant_city_unavailable','checkout_authorization':'NOT_GRANTED'}
+            city=next(iter(cities))
+            ordered=[slot['dish_id']] if slot['locked'] else [slot['dish_id']]+[dish for dish in choices if dish!=slot['dish_id'] and city_by_dish[dish]==city]
+            valid=[]
+            for position,dish in enumerate(ordered):
+                if position>=scan_per_slot:incomplete=True;break
+                checks+=1; eligible=True
+                for member in slot['affected']:
+                    user,conf=contexts[member]
+                    verdict=allocation_verifier.verify(user,conf,catalog,[{'quantity':slot['quantity'],'requirements':{}}],[dish],allow_multiple_restaurants=True)
+                    if verdict['status']=='UNKNOWN':unknown=True
+                    if verdict['status']!='VERIFIED':eligible=False;break
+                if eligible:
+                    valid.append(dish)
+                    if len(valid)>=pool_limit:
+                        if position+1<len(ordered):incomplete=True
+                        break
+            if not valid:
+                return {'status':'NEEDS_CUSTOMER_DECISION','reason':'no_verified_candidate','candidate_checks':checks,
+                        'search_complete':False,'checkout_authorization':'NOT_GRANTED'}
+            options.append(valid)
+        def priority(indexes):
+            return (sum(options[i][value]!=slots[i]['dish_id'] for i,value in enumerate(indexes)),indexes)
+        start=tuple(0 for _ in slots);heap=[priority(start)];seen={start};tested=0;alternatives=[]
+        while heap and tested<combination_limit:
+            changes,indexes=heapq.heappop(heap);tested+=1
+            if changes:
+                personal=[{'member_id':p['member_id'],'items':[{'dish_id':i['dish_id'],'quantity':i['quantity']} for i in p['items']]} for p in before]
+                person_map={p['member_id']:p for p in personal}; shared_by_id={s['selection_id']:dict(s) for s in shared_requests}
+                for index,slot in enumerate(slots):
+                    chosen=options[index][indexes[index]]
+                    if slot['kind']=='personal':
+                        person_map[slot['member_id']]['items'][slot['position']]['dish_id']=chosen
+                    else:shared_by_id[slot['selection_id']]['dish_id']=chosen
+                try:
+                    payload=_payload(db,uid,group_id,revision,personal,list(shared_by_id.values()))
+                    review=_store_review(db,uid,group_id,revision,payload,stamp)
+                    alternatives.append({**review,'changed_personal':sum(options[i][indexes[i]]!=s['dish_id'] for i,s in enumerate(slots) if s['kind']=='personal'),
+                        'changed_shared':sum(options[i][indexes[i]]!=s['dish_id'] for i,s in enumerate(slots) if s['kind']=='shared'),
+                        'previous_review_total_paise':old.get('total_paise')})
+                    if len(alternatives)>=alternative_limit:break
+                except groups.GroupConflict:pass
+            for i,index in enumerate(indexes):
+                if index+1<len(options[i]):
+                    nxt=indexes[:i]+(index+1,)+indexes[i+1:]
+                    if nxt not in seen:seen.add(nxt);heapq.heappush(heap,priority(nxt))
+        return {'status':'PREPARED' if alternatives else 'NEEDS_CUSTOMER_DECISION','alternatives':alternatives,
+                'candidate_checks':checks,'combinations_checked':tested,
+                'search_complete':not heap and len(alternatives)<alternative_limit and not incomplete and not unknown,
+                'scope':'BOUNDED_CURRENT_CATALOG','checkout_authorization':'NOT_GRANTED'}
+
+
+def departure_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
+    """The departing participant requests review, not departure or cost transfer.
+
+    All current members must approve one complete mixed review. Application
+    clears only the requester's unlocked personal items and reviewed shares;
+    the requester must separately leave after application.
+    """
+    stamp=time.time() if now is None else now
+    limit=basket._repair_limit('TWIGGY_MIXED_DEPARTURE_CANDIDATES',128,1000)
+    alternative_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_ALTERNATIVES',3,5)
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
+        group=groups._group(db,uid,group_id,revision)
+        if group[4]!='PARTICIPANT':raise groups.GroupConflict('Only a departing participant may request this review.')
+        member_id=group[5];host=group[0];members=_members(db,group_id);before=_personal(db,group_id,members)
+        person=next((entry for entry in before if entry['member_id']==member_id),None)
+        if not person:raise groups.GroupConflict('Participant unavailable.')
+        if any(item['locked'] for item in person['items']) or any(lock['member_id']==member_id for lock in basket._locks(db,group_id)):
+            raise groups.GroupConflict('Unlock your protected selections before requesting departure.')
+        previous=basket._active(db,group_id)
+        if not previous:raise groups.GroupConflict('An active shared basket is required.')
+        try:
+            saved=json.loads(previous[1]);old=saved['items'] if saved.get('schema')==basket.SCHEMA else [{**saved,'selection_id':previous[0]}]
+            requests=basket._request_items(old)
+        except (ValueError,TypeError,KeyError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
+        affected=[index for index,item in enumerate(requests) if any(s['member_id']==member_id for s in item['shares'])]
+        if not affected and not person['items']:
+            return {'status':'NO_REALLOCATION_REQUIRED','checkout_authorization':'NOT_GRANTED'}
+        base=[{**item,'shares':[dict(share) for share in item['shares'] if share['member_id']!=member_id]} for item in requests]
+        if any(len(item['shares'])<2 for item in base):
+            return {'status':'NEEDS_CUSTOMER_DECISION','reason':'fewer_than_two_shared_owners',
+                    'message':'A shared selection needs at least two remaining owners. Review it explicitly before departure.',
+                    'checkout_authorization':'NOT_GRANTED'}
+        personal=[{'member_id':entry['member_id'],'items':[] if entry['member_id']==member_id else
+                   [{'dish_id':item['dish_id'],'quantity':item['quantity']} for item in entry['items']]} for entry in before]
+        pending=db.execute("SELECT count(*) FROM group_mixed_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]
+        alternative_limit=min(alternative_limit,10-pending)
+        if alternative_limit<1:raise groups.GroupConflict('Too many pending mixed reviews.')
+        def candidates():
+            yield base
+            for index in affected:
+                for share_index,share in enumerate(base[index]['shares']):
+                    for change in (1,-1):
+                        weight=share['weight']+change
+                        if not 1<=weight<=10000:continue
+                        variant=[{**item,'shares':[dict(s) for s in item['shares']]} for item in base]
+                        variant[index]['shares'][share_index]['weight']=weight
+                        yield variant
+        alternatives=[];checked=0
+        for items in candidates():
+            if checked>=limit:break
+            checked+=1
+            try:
+                payload=_payload(db,host,group_id,revision,personal,items,departure_member_id=member_id)
+                alternatives.append(_store_review(db,host,group_id,revision,payload,stamp))
+                if len(alternatives)>=alternative_limit:break
+            except groups.GroupConflict:continue
+        return {'status':'PREPARED' if alternatives else 'NEEDS_CUSTOMER_DECISION','alternatives':alternatives,
+                'candidates_checked':checked,'search_complete':False,'checkout_authorization':'NOT_GRANTED',
+                'message':'All current participants must review and approve. Departure is a separate action after application.'}
 
 
 def _review(db,uid,group_id,review_id,now,*,host=False):
@@ -150,7 +354,8 @@ def _review(db,uid,group_id,review_id,now,*,host=False):
         payload=json.loads(row[2])
         if payload['schema']!=SCHEMA or basket.digest(payload)!=row[3]:raise ValueError()
         request=[{'member_id':p['member_id'],'items':[{'dish_id':i['dish_id'],'quantity':i['quantity']} for i in p['items']]} for p in payload['after_personal']]
-        current=_payload(db,row[0],group_id,row[1],request,basket._request_items(payload['candidate']['items']))
+        current=_payload(db,row[0],group_id,row[1],request,basket._request_items(payload['candidate']['items']),
+                         departure_member_id=payload.get('departure_member_id'))
         if current!=payload:raise ValueError()
         return member,row,payload
     except (KeyError,TypeError,ValueError,groups.GroupConflict):raise groups.GroupConflict('Mixed review is stale or unavailable.') from None
@@ -180,6 +385,7 @@ def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
             return None if personal is None else personal+sum(item['my_share']['cost_paise'] for item in items if item['my_share'])
         approved={x[0] for x in db.execute('SELECT member_id FROM group_mixed_approvals_v1 WHERE review_id=?',(review_id,)).fetchall()}
         return {'status':'PREPARED','review_id':review_id,'before_personal':before['items'],'after_personal':after['items'],
+                'departure_member_id':payload.get('departure_member_id'),
                 'personal_changes':[{'member_id':old['member_id'],'mine':old['member_id']==member[1],
                     'before_items':old['items'],'after_items':new['items']} for old,new in zip(payload['before_personal'],payload['after_personal'])],
                 'before_shared':old_shared,'after_shared':new_shared,

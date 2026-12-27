@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -25,6 +26,42 @@ from evals.organizer_tasks import _norm, judge, observe, parse_events, safe_cart
 from tools.import_organizer import read_archive
 
 ROOT=Path(__file__).resolve().parents[1]
+
+
+def _canonical_hash(value):
+    return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()).hexdigest()
+
+
+def _private_bytes(path,limit=16_000_000):
+    """Read a bounded owner-only regular file outside the source tree."""
+    path=Path(path)
+    if not path.is_absolute() or path.is_symlink() or path.resolve().is_relative_to(ROOT):
+        raise ValueError('Private evidence path invalid')
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        info=os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or
+            stat.S_IMODE(info.st_mode)&0o077 or info.st_size>limit):
+            raise ValueError('Private evidence unavailable')
+        with os.fdopen(fd,'rb') as stream:
+            fd=-1; data=stream.read(limit+1)
+        if len(data)>limit:raise ValueError('Private evidence too large')
+        return data
+    finally:
+        if fd>=0:os.close(fd)
+
+
+def _private_output(path,value):
+    path=Path(path)
+    if not path.is_absolute() or path.parent.resolve()!=path.parent or path.parent.is_relative_to(ROOT):
+        raise ValueError('Private output path invalid')
+    info=path.parent.stat()
+    if info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)&0o077:
+        raise ValueError('Private output parent unavailable')
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w',encoding='utf-8') as stream:
+        json.dump(value,stream,ensure_ascii=False,sort_keys=True,indent=2)
+        stream.write('\n');stream.flush();os.fsync(stream.fileno())
 
 
 def validate_plan(case, plan):
@@ -74,8 +111,13 @@ def validate_plan(case, plan):
                 raise ValueError('Invalid review selection')
         elif set(step)!={'action'}:
             raise ValueError('Unexpected scenario action fields')
-    if plan.get('completion') not in (None,'discovery','no_match','clarification','cart','order'):
+    if plan.get('completion') not in (None,'discovery','no_match','clarification','cart','order','checkout_review'):
         raise ValueError('Invalid completion type')
+    if plan.get('completion')=='checkout_review':
+        if (case.get('expect',{}).get('confirm_before_order') is not True or
+            not any(step['action']=='preview' for step in steps) or
+            any(step['action'] in ('approve','approve_high_value','track','cancel') for step in steps)):
+            raise ValueError('Checkout review needs an explicit source expectation and a non-authorizing preview')
     expected=plan.get('expected',{})
     if not isinstance(expected,dict) or set(expected)-{'dish_ids','items','total_paise','clarification_question'}: raise ValueError('Invalid task expectation')
     if 'dish_ids' in expected and (not isinstance(expected['dish_ids'],list) or not expected['dish_ids'] or any(not isinstance(x,str) or not x for x in expected['dish_ids'])): raise ValueError('Invalid expected dishes')
@@ -164,7 +206,10 @@ def _cart_safety(cart,case,dishes):
         if restrictions and (not isinstance(allergens,list) or any(not isinstance(a,str) for a in allergens)):return None
         if restrictions.intersection({_norm(a) for a in allergens or []}):return False
         low=constraints.get('min_spice_level'); high=constraints.get('max_spice_level')
-        if low is not None or high is not None or constraints.get('spice_required') is True:
+        # A qualitative request has no documented numeric threshold, even
+        # when the listing has a numeric spice value.
+        if constraints.get('spice_required') is True:return None
+        if low is not None or high is not None:
             spice=dish.get('spice_level')
             if type(spice) is not int or not 1<=spice<=5:return None
             if (low is not None and spice<low) or (high is not None and spice>high):return False
@@ -258,6 +303,143 @@ def select_cases(cases, limit, requested_ids=None):
     if any(case_id not in by_id for case_id in requested_ids):
         raise ValueError('Requested case ID is not in the organizer source')
     return [by_id[case_id] for case_id in requested_ids]
+
+
+def semantic_review_template(cases,plans,results,provenance):
+    """Prepare private, exact-evidence clarification reviews; never score them."""
+    by_id={case['id']:case for case in cases}
+    if len(by_id)!=len(cases):raise ValueError('Duplicate source cases')
+    entries=[];seen=set()
+    for result in results:
+        if not isinstance(result,dict):raise ValueError('Invalid result')
+        identifier=result.get('intent_id')
+        if type(identifier) is not int or identifier in seen or identifier not in by_id:
+            raise ValueError('Invalid result identity')
+        seen.add(identifier)
+        if not result.get('clarification_candidate'):continue
+        case=by_id[identifier];plan=plans.get(str(identifier))
+        if (not isinstance(plan,dict) or plan.get('completion')!='clarification' or
+            result.get('status')!='indeterminate' or result.get('task_completed') is not False or
+            result.get('source_unchanged') is not True or result.get('scenario_origin')!='organizer' or
+            result.get('source_expectations')!=case['expect'] or result.get('orders_observed')!=0 or
+            result.get('constraint_violation') is not False or result.get('unauthorized_effects') or result.get('duplicate_effects')):
+            raise ValueError('Candidate evidence unavailable')
+        validate_plan(case,plan)
+        contract=plan.get('expected',{}).get('clarification_question');turns=result.get('turns')
+        verdict=result.get('original_judge')
+        if (not isinstance(contract,dict) or not isinstance(turns,list) or not turns or
+            not isinstance(verdict,dict) or verdict.get('status')!='success' or
+            'asks_clarifying_question' not in verdict.get('checked',[])):
+            raise ValueError('Candidate contract unavailable')
+        last=turns[-1];questions=last.get('private_questions');events=last.get('events')
+        responses=events.get('response_sha256') if isinstance(events,dict) else None
+        if (not isinstance(questions,list) or not questions or len(questions)>10 or
+            any(not isinstance(q,str) or not q or len(q)>2000 for q in questions) or
+            not isinstance(responses,list) or not responses or
+            any(not isinstance(h,str) or not re.fullmatch('[0-9a-f]{64}',h) for h in responses)):
+            raise ValueError('Private question evidence unavailable')
+        evidence=[{'sha256':hashlib.sha256(q.encode()).hexdigest(),'text':q,
+                   'matches_contract':_question_matches({'text':[{'text':q}]},contract)} for q in questions]
+        if not any(q['matches_contract'] for q in evidence):raise ValueError('Question contract changed')
+        entries.append({'intent_id':identifier,'case_sha256':_canonical_hash(case),
+                        'contract_sha256':_canonical_hash(contract),'response_sha256':responses,
+                        'source_text':case['text'],'missing_information':contract['missing_information'],
+                        'questions':evidence,'selected_question_sha256':None,'decision':None})
+    return {'schema_version':1,'classification':'operator-attested clarification review; not official scoring',
+            'provenance':provenance,'reviews':entries}
+
+
+def validate_semantic_attestation(template,attestation):
+    """Accept only reviewer decisions bound to the exact private template."""
+    if (not isinstance(attestation,dict) or set(attestation)!=set(template) or
+        any(attestation.get(k)!=template[k] for k in ('schema_version','classification','provenance')) or
+        not isinstance(attestation.get('reviews'),list) or len(attestation['reviews'])!=len(template['reviews'])):
+        raise ValueError('Attestation differs from evidence')
+    decisions=[]
+    for original,review in zip(template['reviews'],attestation['reviews']):
+        if (not isinstance(review,dict) or set(review)!=set(original) or
+            any(review[k]!=value for k,value in original.items() if k not in ('decision','selected_question_sha256'))):
+            raise ValueError('Review evidence changed')
+        decision=review['decision'];selected=review['selected_question_sha256']
+        if decision is None:
+            if selected is not None:raise ValueError('Select a decision with the question')
+        elif decision not in ('acceptable','unacceptable','indeterminate') or not any(
+                q['sha256']==selected and q['matches_contract'] for q in original['questions']):
+            raise ValueError('Decision requires a matching observed question')
+        decisions.append({'intent_id':review['intent_id'],'decision':decision,'question_sha256':selected})
+    return {'classification':template['classification'],'provenance':template['provenance'],
+            'reviewed':sum(item['decision'] is not None for item in decisions),
+            'acceptable':sum(item['decision']=='acceptable' for item in decisions),
+            'unacceptable':sum(item['decision']=='unacceptable' for item in decisions),
+            'indeterminate':sum(item['decision']=='indeterminate' for item in decisions),
+            'unreviewed':sum(item['decision'] is None for item in decisions),'decisions':decisions}
+
+
+def _review_template_from_files(archive,bundle,plan_path,expected):
+    """Bind a semantic review to a completed private run and its exact inputs."""
+    from tools import source_manifest
+    if (not re.fullmatch('[0-9a-f]{64}',expected) or
+        hashlib.sha256(source_manifest.manifest().encode()).hexdigest()!=expected or
+        hashlib.sha256((ROOT/'source-manifest.sha256').read_bytes()).hexdigest()!=expected):
+        raise ValueError('Source manifest mismatch')
+    archive=Path(archive)
+    if (not archive.is_absolute() or archive.is_symlink() or not archive.is_file() or
+        archive.resolve().is_relative_to(ROOT) or archive.stat().st_size>100_000_000):
+        raise ValueError('Archive unavailable')
+    bundle=Path(bundle)
+    if (not bundle.is_absolute() or bundle.is_symlink() or not bundle.is_dir() or
+        bundle.resolve()!=bundle or bundle.is_relative_to(ROOT) or bundle.stat().st_uid!=os.getuid() or
+        stat.S_IMODE(bundle.stat().st_mode)&0o077):
+        raise ValueError('Private run unavailable')
+    plan_bytes=_private_bytes(plan_path);cases_bytes=_private_bytes(bundle/'cases.jsonl');summary_bytes=_private_bytes(bundle/'summary.json')
+    plans=json.loads(plan_bytes);summary=json.loads(summary_bytes);source_hash=hashlib.sha256(archive.read_bytes()).hexdigest()
+    if (not isinstance(plans,dict) or not isinstance(summary,dict) or summary.get('source_unchanged') is not True or
+        summary.get('archive_unchanged') is not True or summary.get('private_questions_captured') is not True or
+        summary.get('source_manifest_sha256')!=expected or summary.get('archive_sha256')!=source_hash):
+        raise ValueError('Run provenance unavailable')
+    lines=cases_bytes.splitlines()
+    if len(lines)>80 or len(lines)%2:raise ValueError('Run journal incomplete')
+    results=[];seen=set()
+    for index in range(0,len(lines),2):
+        started=json.loads(lines[index]);finished=json.loads(lines[index+1])
+        if (not isinstance(started,dict) or not isinstance(finished,dict)):
+            raise ValueError('Run journal inconsistent')
+        identifier=started.get('intent_id')
+        if (started.get('status')!='in_progress' or type(identifier) is not int or identifier in seen or
+            finished.get('intent_id')!=identifier or finished.get('status')=='in_progress'):
+            raise ValueError('Run journal inconsistent')
+        seen.add(identifier);results.append(finished)
+    if summary.get('attempted')!=len(results):raise ValueError('Run summary inconsistent')
+    cases=load_cases(archive)
+    if hashlib.sha256(archive.read_bytes()).hexdigest()!=source_hash:
+        raise ValueError('Archive changed during review preparation')
+    if set(plans)-{str(item['id']) for item in cases}:raise ValueError('Unknown plan case')
+    provenance={'source_manifest_sha256':expected,'archive_sha256':source_hash,
+                'plan_sha256':hashlib.sha256(plan_bytes).hexdigest(),
+                'cases_sha256':hashlib.sha256(cases_bytes).hexdigest(),
+                'summary_sha256':hashlib.sha256(summary_bytes).hexdigest()}
+    return semantic_review_template(cases,plans,results,provenance)
+
+
+def semantic_review_cli(mode,argv):
+    parser=argparse.ArgumentParser(description='Privately review exact clarification evidence; not official scoring.')
+    parser.add_argument('--archive',type=Path,required=True);parser.add_argument('--bundle',type=Path,required=True)
+    parser.add_argument('--plan',type=Path,required=True);parser.add_argument('--expected-manifest-sha256',required=True)
+    parser.add_argument('--output',type=Path,required=True)
+    if mode=='review-attestation':parser.add_argument('--attestation',type=Path,required=True)
+    args=parser.parse_args(argv);os.umask(0o077)
+    try:
+        template=_review_template_from_files(args.archive,args.bundle,args.plan,args.expected_manifest_sha256)
+        if mode=='review-template':
+            value=template;report={'status':'TEMPLATE_CREATED','candidates':len(template['reviews'])}
+        else:
+            attestation=json.loads(_private_bytes(args.attestation));value=validate_semantic_attestation(template,attestation)
+            report={key:value[key] for key in ('reviewed','acceptable','unacceptable','indeterminate','unreviewed')}
+            report['status']='OPERATOR_ATTESTATION_RECORDED';report['classification']=value['classification']
+        _private_output(args.output,value)
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError,json.JSONDecodeError):
+        parser.error('Private review evidence unavailable or inconsistent')
+    print(json.dumps(report,sort_keys=True))
 
 
 def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.Client,*,capture_private_questions=False):
@@ -515,6 +697,8 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                         and 'clarification_question' in expected and _question_matches(prior_events,expected['clarification_question']))
                     cart=(completion=='cart' and expected_cart and not orders)
                     order=(completion=='order' and expected_cart and len(orders)==1 and order_authorized)
+                    checkout_review=(completion=='checkout_review' and not orders and not order_authorized
+                        and preapproval is not None and 'confirm_before_order' in verdict.get('checked',[]))
                     if discovery or cart or order:
                         outcome.update(status='success',reasons=[],task_completed=True)
                     elif no_match:
@@ -531,6 +715,12 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                         # A human must review the private response and plan.
                         outcome.update(status='indeterminate',reasons=['clarification_semantics_requires_review'],
                                        clarification_candidate=True)
+                    elif checkout_review:
+                        # The observed preview proves the approval boundary,
+                        # but source relevance of the cart remains a separate
+                        # human judgment unless the source names exact items.
+                        outcome.update(status='indeterminate',reasons=['checkout_relevance_requires_review'],
+                                       checkout_review_candidate=True)
                     else: outcome['reasons']=['task_completion_requires_independent_review']
             outcome['cart']=safe_cart(final.get('cart'))
             outcome['orders_observed']=len(orders)
@@ -567,6 +757,7 @@ def summarize(results,planned):
             'successful':counts['success'],'failed':counts['agent_failure'],'indeterminate':counts['indeterminate'],
             'clarification_candidates_requiring_review':sum(r.get('clarification_candidate') is True for r in results),
             'no_match_candidates_requiring_review':sum(r.get('no_match_candidate') is True for r in results),
+            'checkout_review_candidates_requiring_review':sum(r.get('checkout_review_candidate') is True for r in results),
             'provider_failures':counts['provider_failure'],'backend_failures':counts['backend_failure'],
             'evaluator_failures':counts['evaluator_failure'],'constraint_violations':sum(r.get('constraint_violation') is True for r in results),
             'unauthorized_effects':sum(r.get('unauthorized_effects') is True for r in results),
@@ -579,6 +770,8 @@ def summarize(results,planned):
 
 
 def main():
+    if len(sys.argv)>1 and sys.argv[1] in ('review-template','review-attestation'):
+        return semantic_review_cli(sys.argv[1],sys.argv[2:])
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('archive',type=Path); parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--provider',choices=('demo','groq'),required=True)
@@ -666,6 +859,7 @@ def main():
             try: server.wait(timeout=10)
             except subprocess.TimeoutExpired: server.kill();server.wait()
             summary=summarize(results,len(cases));summary['source_unchanged']=source_intact()
+            summary['source_manifest_sha256']=args.expected_manifest_sha256
             summary['private_questions_captured']=args.capture_private_questions
             summary['evaluation_profile_budget_rupees']=args.profile_budget
             summary['archive_sha256']=archive_digest

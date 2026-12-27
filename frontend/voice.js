@@ -26,14 +26,18 @@
     finals = new Map(); partial.textContent = ''; active = null;
     start.disabled = !supportedInput; stop.disabled = true; language.disabled = false;
   }
-  function discardRecognition() {
+  function discardRecognition(preserve = false) {
     generation += 1;
     const current = active;
-    resetListening(false);
+    resetListening(preserve);
     if (current) { try { current.abort(); } catch (_) { /* Already stopped. */ } }
   }
   start.addEventListener('click', () => {
     if (!supportedInput || active) return;
+    // Prevent spoken responses feeding back into an active microphone session.
+    if (supportedOutput && reading) {
+      playbackGeneration += 1; synthesis.cancel(); reading = false; stopPlayback.disabled = true;
+    }
     const currentGeneration = ++generation;
     let recognition;
     try {
@@ -88,6 +92,9 @@
     const text = String(lastReply() || '').trim();
     if (!text) { announce('There is no assistant response to read yet.'); return; }
     try {
+      // Keep finalized speech editable, then invalidate late recognition
+      // callbacks before starting playback. Interim text is not submitted.
+      if (active) discardRecognition(true);
       const currentPlayback = ++playbackGeneration;
       synthesis.cancel();
       const utterance = new Utterance(text.slice(0,8000));

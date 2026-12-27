@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from backend import allocation_verifier, commerce, proposals, food_continuation, request_intelligence, request_store, intent_graph
 from backend.dev_api import connect
+from backend.search import literal_contains, normalized
 
 TTL_SECONDS = 300
 MAX_CANDIDATES = 20
@@ -235,9 +236,9 @@ def verify(db_path, session, proposal, *, now=None):
                     output.append({'candidate_id':candidate,'status':'UNKNOWN','reasons':['budget_scope_unresolved']}); continue
                 if req.required_kind and proposal.required_kind and req.required_kind!=proposal.required_kind:
                     output.append({'candidate_id':candidate,'status':'REJECTED','reasons':['incompatible_dish_classes']}); continue
-                if req.cuisine and req.cuisine_hard and req.cuisine.casefold() not in str(restaurant.get('cuisine','')).casefold():
+                if req.cuisine and req.cuisine_hard and not literal_contains(str(restaurant.get('cuisine','')),req.cuisine):
                     output.append({'candidate_id':candidate,'status':'REJECTED','reasons':['requested_cuisine']}); continue
-                if req.restaurant_requirement and req.restaurant_hard and req.restaurant_requirement.casefold() not in str(restaurant.get('name','')).casefold():
+                if req.restaurant_requirement and req.restaurant_hard and not literal_contains(str(restaurant.get('name','')),req.restaurant_requirement):
                     output.append({'candidate_id':candidate,'status':'REJECTED','reasons':['requested_restaurant']}); continue
                 if req.required_kind:slot['required_kind']=req.required_kind
                 request_conf=proposals.narrow_order_constraints(conf,req.model_dump(),user=user)
@@ -294,18 +295,18 @@ def verify(db_path, session, proposal, *, now=None):
     explicit_soft=bool(req and ((req.cuisine and not req.cuisine_hard) or (req.restaurant_requirement and not req.restaurant_hard)))
     if proposal.ranking=='catalog_order' and ((preferences and any((preferences['cuisines'],preferences['preferred_spice'] is not None,preferences['preferred_budget_paise'] is not None,preferences.get('favorite_dish_ids')))) or (learned and (learned['frequent_dishes'] or learned['frequent_cuisines'] or learned['preferred_spice'] is not None or learned['median_food_subtotal_paise'] is not None)) or active_context or explicit_soft):
         preferences=preferences or {'cuisines':[],'preferred_spice':None,'preferred_budget_paise':None,'favorite_dish_ids':[]}
-        cuisines={c.casefold() for c in preferences['cuisines']}
+        cuisines={normalized(c) for c in preferences['cuisines']}
         favorites=set(preferences.get('favorite_dish_ids',[]))
         frequent={item['dish_id']:item['order_count'] for item in (learned or {}).get('frequent_dishes',[])}
-        inferred_cuisines={item['cuisine'] for item in (learned or {}).get('frequent_cuisines',[])} if not cuisines else set()
+        inferred_cuisines={normalized(item['cuisine']) for item in (learned or {}).get('frequent_cuisines',[])} if not cuisines else set()
         inferred_spice=(learned or {}).get('preferred_spice') if preferences['preferred_spice'] is None else None
         inferred_budget=(learned or {}).get('median_food_subtotal_paise') if preferences['preferred_budget_paise'] is None else None
         def preference_score(row):
             cuisine=row.get('restaurant_cuisine')
             restaurant_name=row.get('restaurant_name')
-            request_cuisine_penalty=0 if not req or not req.cuisine or req.cuisine_hard or isinstance(cuisine,str) and req.cuisine.casefold() in cuisine.casefold() else 1
-            request_restaurant_penalty=0 if not req or not req.restaurant_requirement or req.restaurant_hard or isinstance(restaurant_name,str) and req.restaurant_requirement.casefold() in restaurant_name.casefold() else 1
-            cuisine_penalty=0 if not cuisines or isinstance(cuisine,str) and cuisine.casefold() in cuisines else 1
+            request_cuisine_penalty=0 if not req or not req.cuisine or req.cuisine_hard or isinstance(cuisine,str) and literal_contains(cuisine,req.cuisine) else 1
+            request_restaurant_penalty=0 if not req or not req.restaurant_requirement or req.restaurant_hard or isinstance(restaurant_name,str) and literal_contains(restaurant_name,req.restaurant_requirement) else 1
+            cuisine_penalty=0 if not cuisines or isinstance(cuisine,str) and normalized(cuisine) in cuisines else 1
             spice=row.get('spice_level');target=preferences['preferred_spice']
             spice_unknown=target is not None and type(spice) is not int
             spice_distance=abs(spice-target) if target is not None and type(spice) is int else 0
@@ -314,8 +315,8 @@ def verify(db_path, session, proposal, *, now=None):
             price=row.get('cart_total_if_added_paise');budget=preferences['preferred_budget_paise']
             budget_penalty=0 if budget is None or type(price) is int and price<=budget else 1
             favorite_penalty=0 if not favorites or row.get('candidate_id') in favorites else 1
-            context_penalty=0 if not active_context or isinstance(cuisine,str) and any(cuisine.casefold()==rule['cuisine'] for rule in active_context) else 1
-            inferred_cuisine_penalty=0 if not inferred_cuisines or isinstance(cuisine,str) and cuisine.casefold() in inferred_cuisines else 1
+            context_penalty=0 if not active_context or isinstance(cuisine,str) and any(normalized(cuisine)==normalized(rule['cuisine']) for rule in active_context) else 1
+            inferred_cuisine_penalty=0 if not inferred_cuisines or isinstance(cuisine,str) and normalized(cuisine) in inferred_cuisines else 1
             inferred_spice_unknown=inferred_spice is not None and type(spice) is not int
             inferred_spice_distance=abs(spice-inferred_spice) if inferred_spice is not None and type(spice) is int else 0
             inferred_budget_penalty=0 if inferred_budget is None or type(price) is int and price<=inferred_budget else 1
@@ -326,11 +327,11 @@ def verify(db_path, session, proposal, *, now=None):
                 reasons=[]
                 cuisine=row.get('restaurant_cuisine')
                 name=row.get('restaurant_name')
-                if req and req.cuisine and not req.cuisine_hard and isinstance(cuisine,str) and req.cuisine.casefold() in cuisine.casefold():
+                if req and req.cuisine and not req.cuisine_hard and isinstance(cuisine,str) and literal_contains(cuisine,req.cuisine):
                     reasons.append('matches your requested cuisine preference')
-                if req and req.restaurant_requirement and not req.restaurant_hard and isinstance(name,str) and req.restaurant_requirement.casefold() in name.casefold():
+                if req and req.restaurant_requirement and not req.restaurant_hard and isinstance(name,str) and literal_contains(name,req.restaurant_requirement):
                     reasons.append('matches your requested restaurant preference')
-                if cuisines and isinstance(cuisine,str) and cuisine.casefold() in cuisines:
+                if cuisines and isinstance(cuisine,str) and normalized(cuisine) in cuisines:
                     reasons.append('matches a saved cuisine preference')
                 if row.get('candidate_id') in favorites:
                     reasons.append('saved as a favorite dish')
@@ -341,9 +342,9 @@ def verify(db_path, session, proposal, *, now=None):
                 price=row.get('cart_total_if_added_paise')
                 if preferences['preferred_budget_paise'] is not None and type(price) is int and price<=preferences['preferred_budget_paise']:
                     reasons.append('resulting food subtotal fits your saved preferred budget')
-                if active_context and isinstance(cuisine,str) and any(cuisine.casefold()==rule['cuisine'] for rule in active_context):
+                if active_context and isinstance(cuisine,str) and any(normalized(cuisine)==normalized(rule['cuisine']) for rule in active_context):
                     reasons.append('matches an active context rule')
-                if inferred_cuisines and isinstance(cuisine,str) and cuisine.casefold() in inferred_cuisines:
+                if inferred_cuisines and isinstance(cuisine,str) and normalized(cuisine) in inferred_cuisines:
                     reasons.append('matches a cuisine from your eligible order history')
                 if inferred_spice is not None and type(spice) is int and spice==inferred_spice:
                     reasons.append('matches a spice level from your eligible order history')

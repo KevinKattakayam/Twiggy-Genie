@@ -69,6 +69,26 @@ class ContextRecommendationTest(unittest.TestCase):
         expired=assurance.verify(self.db,session,proposal,now=now+1)['candidates']
         self.assertEqual([x['candidate_id'] for x in initial],[x['candidate_id'] for x in expired])
 
+    def test_context_cuisine_matches_equivalent_unicode_after_policy_checks(self):
+        from backend import recommendation_assurance as assurance
+        from backend.dev_api import connect
+        import json,time
+        with connect(self.db) as db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            next(r for r in catalog if r['id']=='synthetic-venue-24')['cuisine']='Café cuisine'
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog,ensure_ascii=False),))
+        now=time.time();local=datetime.fromtimestamp(now,timezone.utc)
+        session={'uid':1,'context_ranking_context':{'local_time':local.isoformat(),'timezone':'UTC',
+            'meal_period':context._meal_period(local.hour),'weather':{'status':'NOT_ENABLED'}},
+            'context_ranking_rules':[{'trigger':context._meal_period(local.hour),'cuisine':'Cafe\u0301 cuisine'}]}
+        results={'restaurants':[{'id':'v-21','matching_dishes':[{'id':'ck-103'}]},
+                 {'id':'synthetic-venue-24','matching_dishes':[{'id':'synthetic-dish-24'}]}]}
+        ref=assurance.issue(self.db,session,results,now=now)
+        rows=assurance.verify(self.db,session,{'context_id':ref['context_id'],'candidate_ids':ref['candidate_ids']},now=now+1)['candidates']
+        self.assertEqual(rows[0]['candidate_id'],'synthetic-dish-24')
+        self.assertEqual(rows[0]['status'],'VERIFIED')
+        self.assertIn('active context rule',rows[0]['ranking_reason'])
+
     def test_rain_changes_ranking_only_when_fresh_and_saved_preference_wins(self):
         from backend import recommendation_assurance as assurance, customer_preferences
         import time

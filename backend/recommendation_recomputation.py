@@ -11,6 +11,7 @@ import secrets
 import time
 from backend import allocation_verifier,commerce,food_continuation,proposals,request_store,intent_graph,catalog_revision
 from backend.dev_api import connect
+from backend.search import literal_contains
 
 
 def candidate_identity(owner,context_id,candidate):
@@ -212,9 +213,9 @@ def recompute(db_path, session, baseline, *, now=None, force_full=False):
                     if req:
                         if req.required_kind and slot['required_kind'] and req.required_kind!=slot['required_kind']:
                             raise ValueError('Incompatible dish class')
-                        if req.cuisine and req.cuisine_hard and req.cuisine.casefold() not in str(found[0].get('cuisine','')).casefold():
+                        if req.cuisine and req.cuisine_hard and not literal_contains(str(found[0].get('cuisine','')),req.cuisine):
                             raise ValueError('Requested cuisine differs')
-                        if req.restaurant_requirement and req.restaurant_hard and req.restaurant_requirement.casefold() not in str(found[0].get('name','')).casefold():
+                        if req.restaurant_requirement and req.restaurant_hard and not literal_contains(str(found[0].get('name','')),req.restaurant_requirement):
                             raise ValueError('Requested restaurant differs')
                         slot.update(diet=req.requested_diet,allergens=req.request_allergens,min_spice_level=req.min_spice_level,max_spice_level=req.max_spice_level,
                                     required_kind=req.required_kind or slot['required_kind'])

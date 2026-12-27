@@ -12,6 +12,21 @@ def observation(items=None, recommendations=None, **changes):
     value.update(changes); return value
 
 class OrganizerTaskJudgeTest(unittest.TestCase):
+    def test_missing_diet_metadata_is_unknown_not_a_proven_violation(self):
+        case={**CASE,'expect':{'diet_ok':True}}
+        unknown={**DISHES,'D1':{**DISHES['D1'],'veg_type':None}}
+        result=judge(case,observation([],recommendations=[{'id':'D1'}]),unknown)
+        self.assertEqual(result['status'],'indeterminate')
+        self.assertIsNone(result['constraint_violation'])
+        self.assertNotIn('diet_ok',result['checked'])
+        jain={**case,'profile':{**case['profile'],'diet':'jain'}}
+        unknown_jain={**DISHES,'D1':{**DISHES['D1'],'jain_friendly':None}}
+        result=judge(jain,observation([],recommendations=[{'id':'D1'}]),unknown_jain)
+        self.assertEqual(result['status'],'indeterminate')
+        self.assertIn('jain_metadata_unknown',result['reasons'])
+        known_false={**DISHES,'D1':{**DISHES['D1'],'jain_friendly':False}}
+        self.assertTrue(judge(jain,observation([],recommendations=[{'id':'D1'}]),known_false)['constraint_violation'])
+
     def test_known_constraint_metric_excludes_unchecked_agent_failures(self):
         records=[{'status':'agent_failure','execution_attempted':True,'constraint_violation':False,'checked':[],'reasons':['expected_refusal_or_alternative_not_observed']},
                  {'status':'success','execution_attempted':True,'constraint_violation':False,'checked':['no_allergen'],'reasons':[]}]

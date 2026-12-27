@@ -37,6 +37,25 @@ class RecommendationAssuranceTest(unittest.IsolatedAsyncioTestCase):
     def check(self,ids,**kw):
         return assurance.verify(self.db,self.owner,{'context_id':self.ref['context_id'],'candidate_ids':ids,**kw},now=11)
 
+    def test_unicode_equivalent_request_matches_in_verification_and_recomputation(self):
+        from backend import recommendation_recomputation as recompute
+        with closing(connect(self.db)) as db,db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            restaurant=next(r for r in catalog if r['id']=='v-21')
+            restaurant['name']='Étoile Kitchen'; restaurant['cuisine']='Café cuisine'
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog,ensure_ascii=False),))
+        req=assurance.food_continuation.FoodContinuation(cuisine='Cafe\u0301',restaurant_requirement='E\u0301toile')
+        ref=assurance.issue(self.db,self.owner,self.results,requirements=req,quantity_confirmed=True,now=10)
+        result=assurance.verify(self.db,self.owner,{'context_id':ref['context_id'],'candidate_ids':['ck-103']},now=11)
+        self.assertEqual(result['candidates'][0]['status'],'CONDITIONAL')
+        # Conditional candidates are not normally in a selectable baseline.
+        # Exercise the non-authorizing recomputation path directly with one
+        # candidate to verify its independent name comparison remains aligned.
+        baseline=dict(self.owner['recommendation_recomputation_baseline']);baseline['candidate_ids']=['ck-103']
+        checked=recompute.recompute(self.db,self.owner,baseline,now=11,force_full=True)
+        self.assertEqual(checked['decisions'][0]['fresh_feasibility'],'VERIFIED')
+        self.assertFalse(result['candidates'][0].get('checkout_authorization'))
+
     def test_multi_candidate_selective_execution_and_full_agreement(self):
         from backend import catalog_revision, recommendation_recomputation as recompute
         with connect(self.db) as db:

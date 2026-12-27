@@ -127,6 +127,30 @@ def _create_review(db,uid,group_id,revision,previous,computed,stamp):
     return {'review_id':review,'status':'PREPARED','total_paise':computed['total_paise'],'checkout_authorization':'NOT_GRANTED'}
 
 
+def rereview_current(path,uid,group_id,revision,*,bearer_digest=None,now=None):
+    """Recheck the saved complete basket after membership or fact changes.
+
+    Existing quantities and weights are copied as historical inputs, then
+    independently requoted. This creates a new review, never an approval.
+    """
+    stamp=time.time() if now is None else now
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
+        groups._group(db,uid,group_id,revision,host=True)
+        previous=_active(db,group_id)
+        if not previous:raise groups.GroupConflict('An active shared basket is required.')
+        try:
+            saved=json.loads(previous[1])
+            if saved.get('schema')!=SCHEMA:raise ValueError()
+            items=_request_items(saved['items'])
+            current={member for member, in db.execute('SELECT member_id FROM collaborative_members_v1 WHERE group_id=?',(group_id,))}
+            if any(share['member_id'] not in current for item in items for share in item['shares']):raise ValueError()
+            computed=_compute(db,uid,group_id,revision,items)
+        except (ValueError,TypeError,KeyError,groups.GroupConflict):
+            raise groups.GroupConflict('The saved basket needs explicit repair before review.') from None
+        return _create_review(db,uid,group_id,revision,previous,computed,stamp)
+
+
 def _repair_limit(name,default,maximum):
     try:
         value=int(os.environ.get(name,str(default)))

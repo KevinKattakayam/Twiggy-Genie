@@ -14,6 +14,13 @@
       try { if (storage) { storage.setItem(key, match[1]); removeFragment(location, history); } } catch (_) { /* Keep the fragment across login. */ }
       return match[1];
     }
+    // An explicitly supplied but malformed invitation must not silently
+    // revive a different invitation left in this tab from an earlier session.
+    if (typeof location.hash === 'string' && location.hash.startsWith('#group-invite=')) {
+      try { storage?.removeItem(key); } catch (_) { /* Keep the invalid fragment if storage cannot be cleared. */ return null; }
+      removeFragment(location, history);
+      return null;
+    }
     try { const token = storage?.getItem(key); return pattern.test(token || '') ? token : null; }
     catch (_) { return null; }
   }

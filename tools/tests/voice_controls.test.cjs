@@ -93,3 +93,27 @@ test('playback is explicit, can stop and replay, and ignores stale callbacks', (
   assert.match(e.status.textContent, /stopped/);
   assert.equal(e.stopPlayback.disabled, true);
 });
+test('playback stops recognition and preserves only finalized editable speech', () => {
+  const {elements:e, instances, synthesis} = setup();
+  e.message.value = 'typed'; e.start.fire('click');
+  const recognition=instances[0];
+  recognition.onresult({resultIndex:0,results:[result('finished',true),result('unfinished',false)]});
+  e.play.fire('click');
+  assert.equal(recognition.aborted,true);
+  assert.equal(e.message.value,'typed finished');
+  recognition.onresult({resultIndex:0,results:[result('late response audio',true)]});
+  recognition.onend();
+  assert.equal(e.message.value,'typed finished');
+  assert.equal(synthesis.spoken.length,1);
+  assert.deepEqual(e.message.events,['input']);
+});
+test('starting recognition interrupts playback and ignores stale playback events', () => {
+  const {elements:e, instances, synthesis} = setup();
+  e.play.fire('click'); const utterance=synthesis.spoken[0]; utterance.onstart();
+  e.start.fire('click');
+  assert.equal(instances.length,1);
+  assert.equal(e.stopPlayback.disabled,true);
+  assert.equal(synthesis.cancels,2);
+  instances[0].onstart(); utterance.onend();
+  assert.match(e.status.textContent,/Listening/);
+});

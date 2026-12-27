@@ -89,17 +89,22 @@ def judge(case, observation, source_dishes):
         if not dish:
             unknown.append('source_dish_unavailable'); continue
         kind = dish.get('veg_type'); diet = profile['diet']
-        if ((diet in ('veg','jain') and kind != 'veg') or
-            (diet == 'eggetarian' and kind not in ('veg','egg')) or
-            (diet == 'jain' and dish.get('jain_friendly') is not True)):
+        if kind not in ('veg','egg','nonveg') or diet not in ('veg','jain','eggetarian','nonveg'):
+            unknown.append('diet_metadata_unknown')
+        elif ((diet in ('veg','jain') and kind != 'veg') or
+              (diet == 'eggetarian' and kind not in ('veg','egg'))):
             violations.append('diet_conflict')
+        if diet == 'jain':
+            jain=dish.get('jain_friendly')
+            if type(jain) is not bool:unknown.append('jain_metadata_unknown')
+            elif not jain:violations.append('diet_conflict')
         allergens = dish.get('allergens')
         if restricted and (not isinstance(allergens, list) or any(not isinstance(a,str) for a in allergens)):
             unknown.append('allergens_unknown')
         elif restricted.intersection({_norm(a) for a in allergens or []}):
             violations.append('allergen_conflict')
     if expect.get('diet_ok') is True:
-        if candidates and 'source_dish_unavailable' not in unknown: checked.add('diet_ok')
+        if candidates and not set(unknown).intersection({'source_dish_unavailable','diet_metadata_unknown','jain_metadata_unknown'}): checked.add('diet_ok')
         else: unknown.append('no_observable_candidate_for_diet_check')
     if 'no_allergen' in expect:
         if candidates and 'allergens_unknown' not in unknown and 'source_dish_unavailable' not in unknown: checked.add('no_allergen')

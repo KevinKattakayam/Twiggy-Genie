@@ -57,6 +57,15 @@ class ConnectedJourneyTests(unittest.TestCase):
                 cart_result=run_case(base,str(db),case,dishes,'demo',plan)
                 self.assertEqual(cart_result['status'],'success',cart_result.get('reasons'))
                 self.assertEqual(cart_result['cart']['items'][0]['quantity'],2)
+                # A source-authorized preview can establish an approval
+                # boundary, but cannot establish relevance or place an order.
+                review_case={**case,'expect':{**case['expect'],'confirm_before_order':True}}
+                review_plan={'steps':[edit('add',1,empty,one),{'action':'preview'}],
+                             'completion':'checkout_review'}
+                boundary=run_case(base,str(db),review_case,dishes,'demo',review_plan)
+                self.assertEqual(boundary['status'],'indeterminate',boundary.get('reasons'))
+                self.assertTrue(boundary.get('checkout_review_candidate'))
+                self.assertEqual(boundary['orders_observed'],0)
                 removal={'steps':[edit('add',1,empty,one),edit('remove',1,one,empty)]}
                 removed=run_case(base,str(db),case,dishes,'demo',removal)
                 self.assertEqual(removed['cart']['items'],[])

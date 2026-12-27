@@ -1016,3 +1016,54 @@ PostgreSQL parity or independent disaster recovery. Model-assisted compound
 interpretation remains review-only and unsupported or ambiguous language
 requires clarification. Local tests do not establish live-provider, browser
 or external HTTPS acceptance.
+
+## V34 — Recommendation name consistency
+
+Current-catalog recommendation verification and independent recomputation use
+the same Unicode-equivalent literal matching as MCP discovery for cuisine and
+restaurant names. Explicit, learned and consented context ranking signals use
+the same normalization for comparisons without changing stored preference
+values or overriding safety requirements. Focused local verification does not
+establish live-provider or browser acceptance.
+
+## V34 — Automatic mixed-basket candidate discovery
+
+The host can request bounded current-catalog alternatives for existing personal
+and shared selections. Each candidate is checked as a complete mixed basket
+inside the existing rollback-only independent verifier, then offered through
+the existing unanimous, revision-bound review and atomic application. Existing
+quantities, shared weights and participant locks remain fixed. Search limits and
+truncation are disclosed; failure to find a candidate is not an infeasibility
+proof and no checkout is authorized. A local multi-account, multi-restaurant HTTP
+journey exercises disruption, review, approval and simulated checkout.
+Selective approval preservation, real-browser acceptance and authenticated
+group-mutation recovery remain open.
+
+## V34 — Reviewed participant departure
+
+A participant can request bounded reallocation alternatives before leaving an
+active mixed basket. Each alternative preserves other participants' selections,
+shared purchased quantities and locks, and requires unanimous revision-bound
+approval before the host applies it. Departure remains a separate explicit
+action. Remaining members must review the basket again before checkout. The
+current shared-selection model requires at least two remaining owners; other
+cases require an explicit customer decision. Search is bounded and does not
+establish that every possible allocation has been considered. A local
+three-account HTTP journey exercises repair, departure, renewed approval and
+simulated checkout; external and browser acceptance remain open.
+
+## V34 — Contextual cart references and voice interruption
+
+A verified quantity edit can establish an immediate prior-turn cart reference.
+Subsequent supported references require the same authoritative cart version
+and an existing unique item; stale or removed targets require clarification.
+The reference is not checkout authority. Voice recognition and playback now
+interrupt one another, preserving finalized editable transcription and ignoring
+late callbacks. Speech remains explicitly submitted by the customer. These
+paths have local synthetic tests; live provider, real microphone, playback and
+browser acceptance remain open.
+
+Invalid incoming group-invitation fragments no longer revive an unrelated
+pending invitation stored in the same tab. Valid invitation handoff and
+sign-in continuity remain available. The focused test uses browser API
+fixtures; independent multi-session browser acceptance remains open.

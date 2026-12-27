@@ -31,6 +31,7 @@ router = APIRouter(prefix='/api/genie')
 SESSIONS = {}
 PASSWORD_WORKERS = CapacityLimiter(2)
 CITY_COMPARISON_WORKERS = CapacityLimiter(2)
+MIXED_REPAIR_WORKERS = CapacityLimiter(2)
 CHAT_METRICS = ContextVar("chat_metrics", default=None)
 SEARCH_CONTEXT = ContextVar("search_context", default=None)
 MUTATION_TRACE = ContextVar("mutation_trace", default=None)
@@ -1303,6 +1304,25 @@ def public_data(value):
         return [public_data(v) for v in value]
     return value
 
+
+def confirmed_cart_event(result):
+    """Project a complete confirmed MCP cart result for live UI updates."""
+    if not isinstance(result,dict) or result.get('status')!='OK':return None
+    cart=result.get('data')
+    if not isinstance(cart,dict) or type(cart.get('cart_version')) is not int or cart['cart_version']<0:return None
+    items=cart.get('items');constraints=cart.get('constraints')
+    if (not isinstance(items,list) or not isinstance(constraints,dict)
+            or not isinstance(constraints.get('diet'),str)
+            or not isinstance(constraints.get('profile_allergens'),list)
+            or not isinstance(constraints.get('request_allergens'),list)
+            or type(constraints.get('budget_paise')) is not int
+            or (cart.get('total_paise') is not None and type(cart['total_paise']) is not int)):
+        return None
+    if any(not isinstance(item,dict) or not isinstance(item.get('dish_id'),str)
+           or not isinstance(item.get('name'),str) or type(item.get('quantity')) is not int
+           or item['quantity']<1 for item in items):return None
+    return public_data(cart)
+
 def event(kind, data):
     try:
         serialized=json.dumps(data, ensure_ascii=False)
@@ -1676,6 +1696,22 @@ class MixedBasketReview(GroupRevision):
     shared: list[MixedSharedReplacement] = Field(min_length=1,max_length=20)
 
 
+@router.post('/groups/{group_id}/mixed-basket/repair')
+async def discover_mixed_basket_repair(group_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_mixed_basket
+    guard(request,x_twiggy_request)
+    return await to_thread.run_sync(lambda:group_authorized_call(group_mixed_basket.automatic_repair,
+        twiggy_session,group_id,body.expected_revision),limiter=MIXED_REPAIR_WORKERS)
+
+
+@router.post('/groups/{group_id}/mixed-basket/departure-repair')
+async def discover_departure_repair(group_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_mixed_basket
+    guard(request,x_twiggy_request)
+    return await to_thread.run_sync(lambda:group_authorized_call(group_mixed_basket.departure_repair,
+        twiggy_session,group_id,body.expected_revision),limiter=MIXED_REPAIR_WORKERS)
+
+
 @router.post('/groups/{group_id}/mixed-basket/reviews')
 async def create_mixed_basket_review(group_id: str,body: MixedBasketReview,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_mixed_basket
@@ -1722,6 +1758,13 @@ async def create_shared_basket_review(group_id: str,body: SharedBasketReview,req
     from backend import group_shared_basket
     guard(request,x_twiggy_request)
     return group_authorized_call(group_shared_basket.propose,twiggy_session,group_id,body.expected_revision,[item.model_dump() for item in body.items])
+
+
+@router.post('/groups/{group_id}/shared-basket/rereview')
+async def rereview_shared_basket(group_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_basket
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_basket.rereview_current,twiggy_session,group_id,body.expected_revision)
 
 
 @router.post('/groups/{group_id}/shared-basket/repair')
@@ -3706,6 +3749,8 @@ async def demo_turn(message, mcp):
         yield ('tool_started', {'label':LABELS['add_to_cart']})
         result = await execute_tool(mcp, 'add_to_cart', {'dish_id':items[0]['dish_id'],'quantity':quantity,'operation':'set','expected_cart_version':cart['data']['cart_version']})
         yield ('tool_completed', {'label':LABELS['add_to_cart'], 'status':result['status']})
+        updated=confirmed_cart_event(result)
+        if updated is not None:yield ('cart',updated)
         yield ('text', {'text':'Cart updated.' if result['status']=='OK' else result.get('message','The cart could not be updated.')}); return
     swap = re.fullmatch(r'(?:please )?(?:swap|replace) (.+?) (?:for|with) (.+?)[.!]?', text)
     if swap and 'spicy' not in text:
@@ -3725,6 +3770,8 @@ async def demo_turn(message, mcp):
         yield ('tool_started', {'label':LABELS['add_to_cart']})
         result = await execute_tool(mcp, 'add_to_cart', {'dish_id':choices[0]['id'], 'replace_dish_id':old[0]['dish_id'], 'quantity':old[0]['quantity'], 'operation':'replace', 'expected_cart_version':cart['data']['cart_version']})
         yield ('tool_completed', {'label':LABELS['add_to_cart'], 'status':result['status']})
+        updated=confirmed_cart_event(result)
+        if updated is not None:yield ('cart',updated)
         yield ('text', {'text':'Cart updated.' if result['status']=='OK' else 'The replacement could not be applied. Your original cart is unchanged.'}); return
     if 'swap' in text or 'spicy' in text or 'minute' in text or 'under' in text or 'allerg' in text:
         yield ('text', {'text':'The development script cannot verify that request. Please choose a listed dish and set dietary preferences in your profile; spice and delivery time are unavailable in this sample.'}); return
@@ -3746,6 +3793,29 @@ class QuantityEditIntent(BaseModel):
     operation: Literal['add', 'set', 'subtract', 'remove']
     quantity: int = Field(ge=1, le=20)
     target: str | None = None
+    reference: bool = False
+
+
+def current_cart_reference(session, cart):
+    """Resolve only the prior turn's user-named item in the same cart version."""
+    ref=session.get('_last_cart_reference')
+    if (not isinstance(ref,dict) or ref.get('turn')!=session.get('_chat_turn',0)-1
+            or time.monotonic()-ref.get('created_at',0)>=300
+            or type(cart.get('cart_version')) is not int or cart['cart_version']!=ref.get('cart_version')):
+        return None
+    matches=[item for item in cart.get('items',[]) if item.get('dish_id')==ref.get('dish_id')]
+    return matches[0] if len(matches)==1 else None
+
+
+def remember_cart_reference(session, result):
+    """Remember a verified cart outcome, never an unconfirmed mutation."""
+    if (result.get('status')=='OK' and isinstance(result.get('_reference_dish_id'),str)
+            and type(result.get('_reference_cart_version')) is int):
+        session['_last_cart_reference']={'dish_id':result['_reference_dish_id'],
+            'cart_version':result['_reference_cart_version'], 'turn':session.get('_chat_turn',0),
+            'created_at':time.monotonic()}
+    else:
+        session.pop('_last_cart_reference',None)
 
 
 class CompoundQuantityEdit(ValueError):
@@ -3804,7 +3874,11 @@ async def review_model_compound(message,s,mcp):
             if key in output:raise ValueError('Duplicate interpretation field')
             output[key]=value
         return output
-    draft=compound_cart.validate_model_draft(message,json.loads(fn['arguments'],object_pairs_hook=unique),items)
+    reference=current_cart_reference(s,current)
+    prior=s.get('_last_cart_reference')
+    immediate=isinstance(prior,dict) and prior.get('turn')==s.get('_chat_turn',0)-1
+    draft=compound_cart.validate_model_draft(message,json.loads(fn['arguments'],object_pairs_hook=unique),items,
+        referenced_dish_id=reference['dish_id'] if reference else '' if immediate else None)
     scope=s.get('_chat_scope')
     if not isinstance(scope,str):raise ValueError('Review scope unavailable')
     review=proposals.create(DB,s['uid'],'compound_cart',scope=scope,expected_cart_version=current['cart_version'],
@@ -3856,14 +3930,15 @@ def quantity_edit_intent(message):
     count = values[word] if word in values else int(word)
     if not 1 <= count <= 20:
         raise ValueError('Quantity must be between one and twenty.')
-    if target in {'it', 'that', 'off it', 'off that', 'the quantity', 'quantity', 'the total', 'total'}:
+    reference=target in {'it','that','this','isko','ise','yeh','ye','off it','off that'}
+    if target in {'it', 'that', 'this', 'isko', 'ise', 'yeh', 'ye', 'off it', 'off that', 'the quantity', 'quantity', 'the total', 'total'}:
         target = None
     elif target:
         target = target.removeprefix('the ').strip()
     # Compound requests must not be partially executed as a single cart edit.
     if target and re.search(r'(?i)\b(?:and|or|but|then|also|except|without|instead)\b', target):
         raise CompoundQuantityEdit('Please request each cart change separately so I can preserve the rest of your basket.')
-    return QuantityEditIntent(operation=operation, quantity=count, target=target)
+    return QuantityEditIntent(operation=operation, quantity=count, target=target, reference=reference)
 
 
 async def validate_quantity_edit(mcp, intent, args):
@@ -3962,14 +4037,16 @@ async def apply_quantity_edit(mcp, pending, item):
     updated = next((entry for entry in result['data']['items'] if entry['dish_id'] == item['dish_id']), None)
     if operation == 'remove' or (operation == 'set' and quantity == 0):
         if updated is None:
-            return {'status':'OK', 'message':f"Removed {item['name']} from the cart."}
+            return {'status':'OK', 'message':f"Removed {item['name']} from the cart.", '_cart_event':confirmed_cart_event(result)}
         return {'status':'UNKNOWN', 'message':'The cart update could not be verified. Review the live cart.'}
     if updated is None:
         return {'status':'UNKNOWN', 'message':'The cart update could not be verified. Review the live cart.'}
     expected_quantity = (item.get('quantity', 0) + quantity if operation == 'add' else quantity)
     if updated.get('quantity') != expected_quantity:
         return {'status':'UNKNOWN', 'message':'The cart update could not be verified. Review the live cart.'}
-    return {'status':'OK', 'message':f"Updated {updated['name']} to {updated['quantity']} portions."}
+    return {'status':'OK', 'message':f"Updated {updated['name']} to {updated['quantity']} portions.",
+            '_reference_dish_id':updated['dish_id'],'_reference_cart_version':result['data'].get('cart_version'),
+            '_cart_event':confirmed_cart_event(result)}
 
 
 async def model_tool(mcp, name, raw_arguments, message, seen_mutations):
@@ -4183,6 +4260,9 @@ async def openai_turn(message, s, mcp):
                 if result.get('status') != 'OK': tool_failed = True
                 if name == 'add_to_cart' and result.get('status') == 'OK': cart_updated = True
                 yield ('tool_completed', {'label':LABELS.get(name,'Checking your request'), 'status':result.get('status','REJECTED')})
+                if name=='add_to_cart':
+                    updated=confirmed_cart_event(result)
+                    if updated is not None:yield ('cart',updated)
                 if name == 'search_restaurants' and result.get('status') == 'OK': yield ('recommendations', result['data'])
                 inputs.append({'type':'function_call_output','call_id':item['call_id'],'output':json.dumps(result, ensure_ascii=False)})
     raise RuntimeError('Tool call limit exceeded')
@@ -4794,6 +4874,9 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 completed = {'label': label, 'tool':name if name in names else 'unsupported', 'source':'model', 'status': status}
                 if diagnostic is not None: completed['diagnostic'] = diagnostic
                 yield ('tool_completed', completed)
+                if name=='add_to_cart':
+                    updated=confirmed_cart_event(result)
+                    if updated is not None:yield ('cart',updated)
                 if name == 'search_restaurants' and status == 'OK':
                     if type(s.get('uid')) is int and Path(DB).is_file():
                         try:
@@ -4829,6 +4912,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 yield event('error', {'message':'The last placement outcome is unknown. Check its status before continuing.'})
                 yield event('done', {})
                 return
+            s['_chat_turn']=s.get('_chat_turn',0)+1
             # Resolve compound cart requests before budget, spice, restriction,
             # or provider routing can apply just one part of the request.
             from backend import compound_cart
@@ -5136,7 +5220,9 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                         s['history'] = (s['history'] + [{'role':'user','content':body.message},
                                                        {'role':'assistant','content':text}])[-12:]
                     elif resolved is not None:
+                        remember_cart_reference(s,resolved)
                         yield event('tool_completed', {'label':'Updating your cart', 'status':resolved['status']})
+                        if resolved.get('_cart_event') is not None:yield event('cart',resolved['_cart_event'])
                         yield event('text', {'text':resolved['message']})
                         s['history'] = (s['history'] + [{'role':'user','content':body.message},
                                                        {'role':'assistant','content':resolved['message']}])[-12:]
@@ -5158,7 +5244,13 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                         if requested_edit is not None:
                             current = await call(mcp, 'view_cart', {})
                             items = current.get('data', {}).get('items', []) if current.get('status') == 'OK' else []
-                            matches = [item for item in items if requested_edit.target is None or requested_edit.target in item['name'].casefold()]
+                            from backend.search import literal_contains
+                            matches = [item for item in items if requested_edit.target is None or literal_contains(item['name'],requested_edit.target)]
+                            prior=s.get('_last_cart_reference')
+                            immediate=isinstance(prior,dict) and prior.get('turn')==s.get('_chat_turn',0)-1
+                            if requested_edit.reference and immediate and current.get('status')=='OK':
+                                referenced=current_cart_reference(s,current['data'])
+                                matches=[referenced] if referenced else []
                             if current.get('status') != 'OK':
                                 result = {'status':'REJECTED', 'message':'Could not verify the current cart.'}
                             elif len(matches) != 1:
@@ -5168,7 +5260,9 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             else:
                                 result = await apply_quantity_edit(mcp, {'quantity':requested_edit.quantity,
                                     'operation':requested_edit.operation, 'cart_version':current['data']['cart_version']}, matches[0])
+                            remember_cart_reference(s,result)
                             yield event('tool_completed', {'label': 'Checking your cart' if result['status'] == 'CLARIFY' else 'Updating your cart', 'status':result['status']})
+                            if result.get('_cart_event') is not None:yield event('cart',result['_cart_event'])
                             yield event('text', {'text':result['message']})
                             s['history'] = (s['history'] + [{'role':'user','content':body.message},
                                                            {'role':'assistant','content':result['message']}])[-12:]

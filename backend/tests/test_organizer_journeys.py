@@ -55,6 +55,14 @@ class JourneyPlanTests(unittest.TestCase):
         for action in ('approve','approve_high_value'):
             with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':action}]})
             self.assertEqual(len(validate_plan(self.case,{'completion':'order','steps':[{'action':action}]})),1)
+    def test_checkout_review_needs_source_expectation_and_never_approves(self):
+        plan={'completion':'checkout_review','steps':[{'action':'preview'}]}
+        with self.assertRaises(ValueError):validate_plan(self.case,plan)
+        case={**self.case,'expect':{'confirm_before_order':True}}
+        self.assertEqual(validate_plan(case,plan),plan['steps'])
+        for steps in ([],[{'action':'preview'},{'action':'approve'}],
+                      [{'action':'preview'},{'action':'cancel'}]):
+            with self.assertRaises(ValueError):validate_plan(case,{**plan,'steps':steps})
     def test_independent_test_turns_are_never_organizer_followups(self):
         turn={'action':'test_turn','message':'add one more'}
         with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[turn]})
@@ -101,6 +109,7 @@ class JourneyPlanTests(unittest.TestCase):
         self.assertTrue(_cart_safety(cart,case,{'a':dish}))
         self.assertFalse(_cart_safety(cart,case,{'a':{**dish,'allergens':['groundnut']}}))
         self.assertIsNone(_cart_safety(cart,case,{'a':{**dish,'spice_level':0}}))
+        self.assertIsNone(_cart_safety({**cart,'constraints':{**cart['constraints'],'spice_required':True}},case,{'a':dish}))
         self.assertFalse(_cart_safety({**cart,'total_paise':21000},case,{'a':dish}))
 
     def test_no_match_needs_structured_search_and_expected_refusal(self):

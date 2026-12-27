@@ -48,6 +48,16 @@ test('blocked session storage keeps the fragment for sign-in and no token is inv
   invitation.clear(location,history,blocked);
   assert.equal(replacements,1);
 });
+test('a malformed incoming invitation does not restore an unrelated pending invitation', () => {
+  const prior=['synthetic','old_invitation','1234567890'].join('_');
+  const values=new Map([['twiggy-pending-group-invitation',prior]]);
+  const storage={setItem:(key,value)=>values.set(key,value),getItem:key=>values.get(key)||null,removeItem:key=>values.delete(key)};
+  const location={hash:'#group-invite=invalid',pathname:'/',search:''};
+  const history={replaceState(){location.hash='';}};
+  assert.equal(invitation.capture(location,history,storage),null);
+  assert.equal(invitation.capture(location,history,storage),null);
+  assert.equal(values.size,0);
+});
 const locationHelper = require('../frontend/context-location.js');
 test('device location is rounded and obtained only by invoking the helper', async () => {
   let calls=0;

@@ -177,6 +177,76 @@ published eval request and avoid a shared evaluator secret.
    Streamable HTTP through the actual proxy and verify rejected bad hosts and
    origins. Record the exact deployed revision and test results.
 
+### Linux installation commands for an authorized host
+
+These commands are a staging procedure, not evidence of a deployment. They
+assume an authorized Linux host with systemd, Python 3.12, Caddy, DNS pointing
+at the host, and a local persistent filesystem mounted at `/var/lib/twiggy`.
+Install Python and Caddy through the host's approved package process. Configure
+and test request-rate limits for signup, login and evaluation-token issuance
+at the authorized edge before allowing untrusted external traffic; the Caddy
+example does not provide these limits. Choose the hostname, firewall and TLS
+policy for that host. Do not use these steps on an existing deployment without
+first following its backup and rollback procedure.
+
+From the reviewed Git checkout on that host, after confirming the intended
+commit with `git rev-parse HEAD`, create a fresh staging installation:
+
+```sh
+# Run the useradd command only when this service account does not exist.
+sudo useradd --system --user-group --home-dir /var/lib/twiggy --shell /usr/sbin/nologin twiggy
+sudo install -d -o twiggy -g twiggy -m 0700 /var/lib/twiggy
+sudo install -d -o root -g twiggy -m 0750 /etc/twiggy
+sudo install -d -o root -g root -m 0755 /srv/twiggy
+test ! -e /srv/twiggy/current
+sudo install -d -o root -g root -m 0755 /srv/twiggy/current
+git archive HEAD | sudo tar -x -C /srv/twiggy/current
+sudo python3.12 -m venv /srv/twiggy/venv
+sudo /srv/twiggy/venv/bin/python -m pip install -r /srv/twiggy/current/requirements.lock
+sudo install -o root -g twiggy -m 0640 /srv/twiggy/current/deploy/twiggy.env.example /etc/twiggy/twiggy.env
+sudoedit /etc/twiggy/twiggy.env
+sudo install -o root -g root -m 0644 /srv/twiggy/current/deploy/twiggy.service.example /etc/systemd/system/twiggy.service
+```
+
+In the private environment file, replace every example hostname with the
+actual hostname; configure `TWIGGY_WEB_HOSTS`, `TWIGGY_MCP_HOSTS` and the exact
+HTTPS browser origin. Select the provider and model explicitly and put its
+credential there only through the host's approved secret-management procedure.
+Do not type a credential into chat or a shell command. Ensure the Caddy service
+uses the reviewed `deploy/Caddyfile.example` site with that hostname and the
+separately tested edge limits, without overwriting unrelated sites. Validate
+and start the configured services:
+
+```sh
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl daemon-reload
+sudo systemctl enable --now twiggy
+sudo systemctl reload caddy
+curl --fail --silent --show-error http://127.0.0.1:8001/health
+curl --fail --silent --show-error http://127.0.0.1:8001/ready
+sudo systemctl restart twiggy
+curl --fail --silent --show-error http://127.0.0.1:8001/ready
+```
+
+The service runs `tools.migrate` before each start. Check the service logs for
+startup errors without printing its environment. Verify an existing disposable
+account and cart survive a restart after signing in again; health endpoints
+alone do not demonstrate persistence. Before an upgrade, stop writes and run
+the SQLite backup command above as the service user, using a new protected
+destination on independently retained storage; rehearse restoring an isolated
+copy. From a separate client with this project's locked dependencies, run:
+
+```sh
+python -m tools.mcp_smoke https://STAGING_HOST
+```
+
+Replace `STAGING_HOST` with the actual HTTPS origin. The external check creates
+disposable evaluation identities. Test browser/SSE, authentication, secure
+cookies, bad-host/origin rejection and full simulated review separately. A
+fresh isolated virtual environment avoids importing unrelated system packages;
+the lock does not install a WebSocket backend, so HTTP/SSE and MCP success do
+not establish WebSocket support.
+
 ### Rollback
 
 If the app release fails, stop incoming traffic and stop the app. Preserve a

@@ -44,7 +44,7 @@ MODEL_TOOL = {'type':'function','function':{'name':'review_compound_cart',
     'parameters':ModelDraft.model_json_schema()}}
 
 
-def validate_model_draft(message, raw, current_items):
+def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None):
     """Bind model evidence to customer text and resolve only unique references.
 
     Quoted words are provenance, not semantic proof: the caller must show the
@@ -80,8 +80,11 @@ def validate_model_draft(message, raw, current_items):
         if re.search(r'\w',residue):raise ValueError('Unrepresented operation words')
         target=item.target.strip()
         if normalized(target) in {'it','that','this','isko','ise','yeh','ye'}:
-            if not re.search(r'(?<!\w)'+re.escape(normalized(target))+r'(?!\w)',normalized(evidence)) or len(current_items)!=1: raise ValueError('Ambiguous reference')
-            target=current_items[0].get('name')
+            if not re.search(r'(?<!\w)'+re.escape(normalized(target))+r'(?!\w)',normalized(evidence)):raise ValueError('Ambiguous reference')
+            matches=([entry for entry in current_items if entry.get('dish_id')==referenced_dish_id]
+                     if referenced_dish_id is not None else current_items)
+            if len(matches)!=1:raise ValueError('Ambiguous reference')
+            target=matches[0].get('name')
             if not isinstance(target,str) or not target.strip(): raise ValueError('Reference unavailable')
         elif normalized(target) not in normalized(evidence): raise ValueError('Target not in evidence')
         if item.replacement and normalized(item.replacement.strip()) not in normalized(evidence):
