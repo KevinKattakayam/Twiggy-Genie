@@ -671,6 +671,8 @@ async def v20_order(action: str,body: genie_module.OrderAction,request: Request,
     return await genie_module.order(action,body,request,x_twiggy_request,twiggy_session)
 
 app.include_router(genie_router)
+from backend.group_tracking_stream import router as group_tracking_router
+app.include_router(group_tracking_router)
 app.mount('/assets', StaticFiles(directory=ROOT / 'frontend'), name='assets')
 
 @app.get('/')

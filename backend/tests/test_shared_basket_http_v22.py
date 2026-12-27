@@ -101,6 +101,20 @@ class SharedBasketHTTP(unittest.TestCase):
     self.assertEqual(cancelled.json()['status'],'OK',cancelled.text)
     self.assertEqual(remaining.get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').json()['order']['state'],'CANCELLED')
     self.assertEqual(departing.get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').status_code,409)
+    events=f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/events'
+    stream=remaining.get(events)
+    self.assertEqual(stream.status_code,200,stream.text)
+    self.assertIn('event: status',stream.text)
+    self.assertIn('"state": "CANCELLED"',stream.text)
+    self.assertNotIn('my_subtotal_paise',stream.text)
+    self.assertEqual(departing.get(events).status_code,409)
+    self.assertIn(httpx.get(url+events,timeout=5,trust_env=False).status_code,(401,410))
+    # Historical purchaser access remains valid even if current membership is
+    # later absent; streams use the same order-evidence rules as the receipt.
+    with sqlite3.connect(database) as db:
+     db.execute('DELETE FROM collaborative_members_v1 WHERE group_id=? AND role=?',(gid,'PARTICIPANT'))
+    self.assertEqual(remaining.get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').status_code,200)
+    self.assertIn('"state": "CANCELLED"',remaining.get(events).text)
    finally:
     for c in clients:c.close()
     proc.terminate()

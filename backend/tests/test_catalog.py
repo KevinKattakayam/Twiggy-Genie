@@ -14,6 +14,22 @@ ROOT = Path(__file__).parents[2]
 
 
 class CatalogBoundaryTest(unittest.TestCase):
+    def test_import_prices_require_exact_integral_paise(self):
+        mapping = {'price_unit':'rupees', 'entities':{
+            'restaurant':{'id':'id','name':'name','city':'city','cuisine':'cuisine','open':'open'},
+            'dish':{'id':'id','restaurant_id':'restaurant_id','name':'name','kind':'kind',
+                    'price_paise':'price','allergens':'allergens','available':'available'}}}
+        prices = ['1.01', '2.005', '0.000000000000000000000000000001', 'NaN', True, '3.50']
+        records = {'restaurants':[{'id':'v','name':'Venue','city':'Town','cuisine':'Food','open':True}],
+                   'dishes':[{'id':str(i),'restaurant_id':'v','name':'Dish','kind':'veg',
+                              'price':price,'allergens':[],'available':True} for i,price in enumerate(prices)]}
+        result, audit = validate_canonical(mapped_records(records,mapping),source='independent-test')
+        self.assertEqual([(dish['id'],dish['price_paise']) for dish in result['restaurants'][0]['dishes']],
+                         [('0',101),('5',350)])
+        self.assertEqual(audit['rejected']['dish_price_invalid'],4)
+        mapping['price_unit'] = 'unknown'
+        with self.assertRaises(ValueError): mapped_records(records,mapping)
+
     def test_independent_schema_maps_to_canonical_and_keeps_unknowns(self):
         base = ROOT / 'data/fixtures/independent_catalog'
         records = {'restaurants':json.loads((base/'restaurants.json').read_text()),

@@ -4,6 +4,7 @@ Adapters translate source vocabularies into the small commerce model. They do
 not infer missing safety, stock, location, spice, or timing facts.
 """
 from collections import Counter
+from decimal import Decimal, DecimalException, localcontext
 import re
 
 
@@ -122,6 +123,9 @@ def validate_canonical(restaurants, *, source, availability_policy='strict'):
 def mapped_records(records, mapping):
     """Map field names and enum values explicitly; absent keys remain unknown."""
     entities = mapping['entities']
+    unit = mapping.get('price_unit', 'paise')
+    if unit not in ('paise', 'rupees'):
+        raise ValueError('Invalid catalog price unit')
     def get(row, spec):
         if isinstance(spec, dict):
             value = row.get(spec.get('field'))
@@ -142,13 +146,19 @@ def mapped_records(records, mapping):
     dish_map = entities['dish']
     for row in records['dishes']:
         item = {target:get(row, source) for target,source in dish_map.items()}
-        unit = mapping.get('price_unit', 'paise')
         if item.get('price_paise') is not None:
             try:
-                price = float(item['price_paise'])
-                item['price_paise'] = round(price * 100) if unit == 'rupees' else (int(price) if price.is_integer() else item['price_paise'])
-            except (TypeError, ValueError, OverflowError):
-                pass
+                raw_price = item['price_paise']
+                if type(raw_price) not in (str, int, float) or len(str(raw_price)) > 64:
+                    raise ValueError('Invalid price')
+                with localcontext() as context:
+                    context.prec = 80  # More digits than the bounded input can contain.
+                    price = Decimal(str(raw_price)) * (100 if unit == 'rupees' else 1)
+                if not price.is_finite() or price < 0 or price > 9223372036854775807 or price != price.to_integral_value():
+                    raise ValueError('Price cannot be represented in paise')
+                item['price_paise'] = int(price)
+            except (DecimalException, TypeError, ValueError, OverflowError):
+                item['price_paise'] = None
         for field in ('rating','latitude','longitude','prep_minutes','spice_level'):
             value = item.get(field)
             if isinstance(value, str) and value.strip():

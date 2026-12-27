@@ -100,3 +100,23 @@ otherwise the runner retains indeterminate outcomes. Checkout remains gated on
 an explicit approval step and an independently verified cart. A run using this
 profile is not an official score. Without the parameter, a missing profile budget
 is reported as incomplete rather than inventing customer information.
+
+For a guarded live connected run, use the same verified private runtime as the
+synthetic Groq pilot and the `tools/operator_organizer_journeys.sh` wrapper. It
+checks the source and private runtime before and after execution, discovers the
+selected model for the account before inference, and writes private evidence
+outside the source tree. The account's quota and billing conditions must be
+checked separately. For example, after setting `GROQ_API_KEY`, `GROQ_MODEL`,
+`TWIGGY_GROQ_FREE_TIER_CONFIRMED=YES`, the three `TWIGGY_OPERATOR_*` paths and
+`TWIGGY_PRIVATE_EVIDENCE_DIR` as described in the operator instructions:
+
+```sh
+manifest="$(sha256sum source-manifest.sha256 | cut -d ' ' -f 1)"
+sh tools/operator_organizer_journeys.sh "$manifest" "$ORGANIZER_ARCHIVE" 25 30 "$EVALUATION_PROFILE_BUDGET_RUPEES" "$PRIVATE_PLAN"
+```
+
+The profile budget is an explicitly chosen independent test parameter. Supply
+an owner-only private plan grounded in the source for each claimed completed
+journey. A run without a plan is a diagnostic: cases lacking independently
+verified completion remain indeterminate and must not be counted as passes.
+The wrapper does not prove model quota, free billing, or official scoring.

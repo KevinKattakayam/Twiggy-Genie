@@ -9,9 +9,37 @@ from fastapi import HTTPException
 from backend import genie, approval_workflow_fences
 
 class GenieGuardTest(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_removal_is_bound_and_does_not_overremove(self):
+        item = {'dish_id':'fixture-dish', 'name':'Fixture dish', 'quantity':3}
+        pending = {'operation':'subtract', 'quantity':2, 'cart_version':9}
+        result = {'status':'OK', 'data':{'items':[{'dish_id':'fixture-dish', 'name':'Fixture dish', 'quantity':1}]}}
+        with patch.object(genie, 'execute_tool', new=AsyncMock(return_value=result)) as execute:
+            outcome = await genie.apply_quantity_edit(None, pending, item)
+            self.assertEqual(outcome['status'], 'OK')
+            self.assertEqual(execute.await_args.args[2], {'dish_id':'fixture-dish', 'quantity':1,
+                'operation':'set', 'expected_cart_version':9})
+            pending['quantity'] = 4
+            self.assertEqual((await genie.apply_quantity_edit(None, pending, item))['status'], 'CLARIFY')
+            self.assertEqual(execute.await_count, 1)
+
+    def test_cart_removal_interpretation_is_bounded(self):
+        for message, operation, target in [('remove two portions of millet', 'subtract', 'millet'),
+                                           ('remove millet from my cart', 'remove', 'millet')]:
+            intent = genie.quantity_edit_intent(message)
+            self.assertEqual((intent.operation, intent.target), (operation, target))
+        with self.assertRaises(genie.CompoundQuantityEdit):
+            genie.quantity_edit_intent('remove millet and noodles from my cart')
+        self.assertIsNone(genie.quantity_edit_intent('remove milk allergy'))
+        self.assertTrue(genie.compound_cart_edit('make millet two and remove noodles'))
+        self.assertTrue(genie.compound_cart_edit('remove millet and set budget under ₹400 total'))
+        self.assertFalse(genie.compound_cart_edit('remove peanut allergy for this order'))
+        self.assertFalse(genie.compound_cart_edit('set my budget to 400 and no peanuts'))
+        self.assertEqual(genie.quantity_edit_intent('ek aur').quantity, 1)
+        self.assertEqual(genie.quantity_edit_intent('do kam millet').operation, 'subtract')
+
     async def test_quantity_edit_binds_mutation_to_observed_cart(self):
         pending = {'quantity':2, 'operation':'add', 'cart_version':7}
-        item = {'dish_id':'fixture-dish', 'name':'Fixture dish'}
+        item = {'dish_id':'fixture-dish', 'name':'Fixture dish', 'quantity':1}
         result = {'status':'OK', 'data':{'items':[{'dish_id':'fixture-dish', 'name':'Fixture dish', 'quantity':3}]}}
         with patch.object(genie, 'execute_tool', new=AsyncMock(return_value=result)) as execute:
             outcome = await genie.apply_quantity_edit(None, pending, item)

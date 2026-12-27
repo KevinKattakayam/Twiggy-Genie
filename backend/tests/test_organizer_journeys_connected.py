@@ -73,6 +73,42 @@ class ConnectedJourneyTests(unittest.TestCase):
                 import hashlib
                 self.assertEqual(journey['cart']['items'][0]['dish_id_sha256'],hashlib.sha256(b'ck-105').hexdigest())
                 self.assertEqual(journey['orders_observed'],0)
+                # Exercise customer-authored partial and whole-item removals
+                # through the real Genie HTTP -> MCP -> SQLite path.
+                with httpx.Client(base_url=base, headers={'X-Twiggy-Request':'1'}, trust_env=False, timeout=20) as customer:
+                    session=customer.post('/api/genie/session',json={'city':'Mysuru','diet':'veg','allergens':['peanut'],'budget':1000})
+                    self.assertEqual(session.status_code,200,session.text)
+                    for dish,quantity in [('ck-103',3),('ck-105',1)]:
+                        response=customer.post('/api/genie/cart',json={'dish_id':dish,'quantity':quantity})
+                        self.assertEqual(response.json()['result']['status'],'OK',response.text)
+                    before=customer.get('/api/genie/state').json()['cart']
+                    reply=customer.post('/api/genie/chat',json={'message':'remove two portions of Golden Lentil Millet'})
+                    self.assertIn('Updated',reply.text)
+                    after=customer.get('/api/genie/state').json()['cart']
+                    self.assertEqual({x['dish_id']:x['quantity'] for x in after['items']},{'ck-103':1,'ck-105':1})
+                    self.assertEqual(after['constraints'],before['constraints'])
+                    reply=customer.post('/api/genie/chat',json={'message':'ek aur Golden Lentil Millet'})
+                    self.assertIn('Updated',reply.text)
+                    reply=customer.post('/api/genie/chat',json={'message':'ek kam Golden Lentil Millet'})
+                    self.assertIn('Updated',reply.text)
+                    after=customer.get('/api/genie/state').json()['cart']
+                    self.assertEqual({x['dish_id']:x['quantity'] for x in after['items']},{'ck-103':1,'ck-105':1})
+                    reply=customer.post('/api/genie/chat',json={'message':'make Golden Lentil Millet two and remove Garden Millet Bowl'})
+                    self.assertIn('each cart change separately',reply.text)
+                    self.assertEqual(customer.get('/api/genie/state').json()['cart']['items'],after['items'])
+                    reply=customer.post('/api/genie/chat',json={'message':'remove Golden Lentil Millet and set budget under ₹400 total'})
+                    self.assertIn('each cart change separately',reply.text)
+                    self.assertNotIn('event: budget_review',reply.text)
+                    self.assertEqual(customer.get('/api/genie/state').json()['cart'],after)
+                    reply=customer.post('/api/genie/chat',json={'message':'remove two portions of Golden Lentil Millet'})
+                    self.assertIn('more than the current quantity',reply.text)
+                    self.assertEqual(customer.get('/api/genie/state').json()['cart']['items'],after['items'])
+                    reply=customer.post('/api/genie/chat',json={'message':'remove Golden Lentil Millet from my cart'})
+                    self.assertIn('Removed',reply.text)
+                    state=customer.get('/api/genie/state').json()
+                    self.assertEqual({x['dish_id']:x['quantity'] for x in state['cart']['items']},{'ck-105':1})
+                    self.assertEqual(state['cart']['constraints'],before['constraints'])
+                    self.assertIsNone(state['order_id'])
             finally:
                 process.terminate()
                 try:process.wait(timeout=10)

@@ -2690,7 +2690,34 @@ function providerLabel(provider) {
   }
   $('group-create').onclick=async()=>{try{const g=await post('groups',{});await showGroup(g.group_id);$('group-status').textContent='Group created. Save the group reference to return.';}catch(_){$('group-status').textContent='Sign in to create a group.';}};
   $('group-load').onclick=async()=>{try{await showGroup($('group-id').value.trim());$('group-status').textContent='Group opened.';}catch(error){$('group-status').textContent=error.message;}};
-  $('group-orders').onclick=async()=>{const root=$('group-order-results');root.replaceChildren();try{
+  let groupTrackingStream=null, groupTrackingTimer=null, groupTrackingGeneration=0, groupTrackingStatus=null;
+  function stopGroupTracking(){
+    groupTrackingGeneration++; if(groupTrackingStream)groupTrackingStream.close();groupTrackingStream=null;
+    clearTimeout(groupTrackingTimer);groupTrackingTimer=null;
+    groupTrackingStatus=null;
+  }
+  function watchGroupOrder(url, status, scope, extract, onStatus=()=>{}){
+    if(groupTrackingStatus && groupTrackingStatus!==status && groupTrackingStatus.isConnected)
+      groupTrackingStatus.textContent='Tracking paused. Select Track this order to resume.';
+    stopGroupTracking();groupTrackingStatus=status;const generation=groupTrackingGeneration;
+    const active=()=>generation===groupTrackingGeneration && scope===currentCartScope && status.isConnected;
+    const update=value=>{if(!active() || typeof value!=='string')return;
+      status.textContent=`Simulated order: ${value}. No payment or delivery.`;onStatus(value);
+      if(['CANCELLED','DELIVERED'].includes(value))stopGroupTracking();};
+    const poll=async()=>{if(!active())return;try{const response=await fetch(url,{cache:'no-store'});
+      if(!response.ok)throw Error();update(extract(await response.json()));
+    }catch(_){if(active())status.textContent='Group status unavailable. Checking again shortly.';}
+      if(active())groupTrackingTimer=setTimeout(poll,10000);};
+    if(typeof EventSource==='undefined'){poll();return;}
+    groupTrackingStream=new EventSource(url+'/events');
+    groupTrackingStream.addEventListener('status',event=>{if(!active()){if(generation===groupTrackingGeneration)stopGroupTracking();return;}try{
+      const value=JSON.parse(event.data);clearTimeout(groupTrackingTimer);groupTrackingTimer=null;update(value.state);
+    }catch(_){if(active())status.textContent='Group status unavailable.';}});
+    groupTrackingStream.onerror=()=>{if(!active()){if(generation===groupTrackingGeneration)stopGroupTracking();return;}
+      if(!groupTrackingTimer){status.textContent='Live updates unavailable. Checking status automatically.';poll();}};
+  }
+  window.addEventListener('pagehide',stopGroupTracking);
+  $('group-orders').onclick=async()=>{stopGroupTracking();const root=$('group-order-results');root.replaceChildren();try{
     let groupId=$('group-id').value.trim(),marker=null;
     try{marker=JSON.parse(localStorage.getItem('twiggy-group-checkout:'+currentCartScope)||'null');}catch(_){}
     if(!groupId && marker)groupId=marker.group_id;
@@ -2701,11 +2728,12 @@ function providerLabel(provider) {
     const response=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders`,{cache:'no-store'});if(!response.ok)throw Error('Group orders unavailable.');
     const data=await response.json();if(!data.orders.length)root.append(node('p','No committed group order is available.','fine'));
     for(const entry of data.orders){if(entry.status!=='COMMITTED'){root.append(node('p','An order needs reconciliation.','fine'));continue;}
-      const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const tracked=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();const localEvent={pending:'Local order history update pending.',recorded:'Local order history recorded.',intervention_required:'Local order history needs attention.',unknown:'Local order history unavailable.'}[info.local_lifecycle_event]||'Local order history unavailable.';root.append(node('p',`Simulated order: ${info.state}. ${localEvent} No payment or delivery.`));for(const part of (info.restaurant_orders||[]))root.append(node('p',`Restaurant ${part.restaurant_id}: ${part.state}, subtotal ${money(part.subtotal_paise)}. Simulated.`, 'fine'));}catch(_){announce('Group order status unavailable.');}};root.append(button);}
+      const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const scope=currentCartScope,url=`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`;const tracked=await fetch(url,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();if(scope!==currentCartScope)return;const localEvent={pending:'Local order history update pending.',recorded:'Local order history recorded.',intervention_required:'Local order history needs attention.',unknown:'Local order history unavailable.'}[info.local_lifecycle_event]||'Local order history unavailable.';const panel=node('div'),status=node('p',`Simulated order: ${info.state}. No payment or delivery.`);status.setAttribute('role','status');panel.append(status,node('p',localEvent,'fine'));const partRows=[];for(const part of (info.restaurant_orders||[])){const row=node('p',`Restaurant ${part.restaurant_id}: ${part.state}, subtotal ${money(part.subtotal_paise)}. Simulated.`, 'fine');panel.append(row);partRows.push({row,part});}root.append(panel);watchGroupOrder(url,status,scope,value=>value.state,state=>{for(const {row,part} of partRows)row.textContent=`Restaurant ${part.restaurant_id}: ${state}, subtotal ${money(part.subtotal_paise)}. Simulated.`;});}catch(_){announce('Group order status unavailable.');}};root.append(button);}
   }catch(error){announce(error.message||'Group order status unavailable.');}};
   const fractionalOrders=node('button','Check shared orders','secondary');fractionalOrders.type='button';
   $('group-orders').insertAdjacentElement('afterend',fractionalOrders);
   fractionalOrders.onclick=async()=>{
+    stopGroupTracking();
     const root=$('group-order-results'),scope=currentCartScope,groupId=$('group-id').value.trim();
     if(!scope||!groupId){announce('Sign in and enter a group reference.');return;}
     fractionalOrders.disabled=true;root.replaceChildren();
@@ -2715,7 +2743,11 @@ function providerLabel(provider) {
     async function show(id){
       const response=await fetch('/api/genie/'+base+'/'+encodeURIComponent(id),{cache:'no-store'});if(!response.ok)throw Error();
       const value=await response.json();if(scope!==currentCartScope)return;
-      root.append(node('p',`Simulated shared order: ${value.order.state}. Historical receipt is unsigned; current menu facts are not checked.`,'fine'));
+      const status=node('p',`Simulated order: ${value.order.state}. No payment or delivery.`,'fine');status.setAttribute('role','status');
+      root.append(status,node('p','Historical receipt is unsigned; current menu facts are not checked.','fine'));
+      const track=node('button','Track this order','secondary');track.type='button';
+      track.onclick=()=>watchGroupOrder('/api/genie/'+base+'/'+encodeURIComponent(id),status,scope,result=>result.order.state);
+      root.append(track);track.onclick();
       for(const item of (value.my_items||[]))root.append(node('p',`${item.quantity} × ${groupDishLabel(item.dish_id)} · ${money(item.subtotal_paise)}`,'fine'));
       for(const share of (value.my_shared_shares||[]))root.append(node('p',`${groupDishLabel(share.dish_id)} · ${share.purchased_quantity} purchased · your declared shared weight ${share.weight} of ${share.total_weight}; cost ${money(share.cost_paise)}${share.locked_by_me?' · locked by you':''}. Not a nutritional serving size.`,'fine'));
       root.append(node('p',`Your captured subtotal ${money(value.my_subtotal_paise)}.`,'fine'));
@@ -2752,7 +2784,7 @@ function providerLabel(provider) {
       }
     }catch(_){announce('Shared orders are unavailable.');}finally{fractionalOrders.disabled=false;}
   };
-  $('group-receipts').onclick=async()=>{const root=$('group-order-results'),scope=currentCartScope,groupId=$('group-id').value.trim();root.replaceChildren();
+  $('group-receipts').onclick=async()=>{stopGroupTracking();const root=$('group-order-results'),scope=currentCartScope,groupId=$('group-id').value.trim();root.replaceChildren();
     if(!scope || !groupId){announce('Sign in and enter a group reference.');return;}
     try{const response=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/receipts`,{cache:'no-store'});
       if(!response.ok)throw Error('Group evidence is unavailable.');const data=await response.json();if(scope!==currentCartScope)return;

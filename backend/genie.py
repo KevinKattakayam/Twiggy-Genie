@@ -3679,9 +3679,25 @@ async def demo_turn(message, mcp):
     yield ('text', {'text':'What would you like to find? You can ask me to show sample dishes.'})
 
 class QuantityEditIntent(BaseModel):
-    operation: Literal['add', 'set']
+    operation: Literal['add', 'set', 'subtract', 'remove']
     quantity: int = Field(ge=1, le=20)
     target: str | None = None
+
+
+class CompoundQuantityEdit(ValueError):
+    """A literal single-item grammar included another requested change."""
+
+
+def compound_cart_edit(message):
+    """Keep unsupported multi-part cart edits away from provider mutation tools."""
+    cart_action = re.search(r'(?i)\b(?:add|put|swap|replace)\b', message)
+    removal = re.search(r'(?i)\b(?:remove|take)\b', message)
+    restriction = re.search(r'(?i)\b(?:allerg(?:y|ies|en|ens)|restrictions?|diets?)\b', message)
+    if removal and (not restriction or re.search(r'(?i)\b(?:and|or|then|also|but|except|instead)\b', message)):
+        cart_action = removal
+    quantity_action = re.search(r'(?i)\b(?:make|set|change)\s+(?!(?:(?:my|the|this)\s+)?(?:budget|spice|diet|allerg\w*|restriction)\b).{1,100}\b(?:to\s+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b', message)
+    extra_requirement = re.search(r'(?i)\b(?:and|or|then|also|but|except|instead|without|avoid|allerg\w*|budget|under|below|within|spic\w*|diet\w*)\b|₹', message)
+    return bool((cart_action or quantity_action) and extra_requirement)
 
 
 def quantity_edit_intent(message):
@@ -3696,19 +3712,44 @@ def quantity_edit_intent(message):
         rf'(?:please\s+)?(?:make|set|change)\s+(.+?)\s+(?:to\s+)?({number})(?:\s+please)?[.!]?',
         text,
     )
-    if not incremental and not absolute:
+    subtract = re.fullmatch(
+        rf'(?:please\s+)?(?:remove|take)\s+({number})\s+(?:portions?\s+)?(?:of\s+|from\s+)?(?:the\s+)?(.+?)(?:\s+from\s+(?:my|the)\s+cart|\s+off)?(?:\s+please)?[.!]?',
+        text,
+    )
+    remove = re.fullmatch(
+        r'(?:please\s+)?(?:remove|take)\s+(?:the\s+)?(.+?)\s+(?:from|out of|off)\s+(?:my|the)\s+cart(?:\s+please)?[.!]?',
+        text,
+    )
+    hinglish = re.fullmatch(
+        r'(?:please\s+)?(ek|do|teen|char|chaar|paanch)\s+(aur|kam)(?:\s+(?:of\s+)?(?:the\s+)?(.+?))?(?:\s+please)?[.!]?',
+        text,
+    )
+    if not incremental and not absolute and not subtract and not remove and not hinglish:
         return None
-    word, target = (incremental.group(1), incremental.group(2)) if incremental else (absolute.group(2), absolute.group(1))
+    if incremental:
+        word, target, operation = incremental.group(1), incremental.group(2), 'add'
+    elif absolute:
+        word, target, operation = absolute.group(2), absolute.group(1), 'set'
+    elif subtract:
+        word, target, operation = subtract.group(1), subtract.group(2), 'subtract'
+    elif remove:
+        word, target, operation = 'one', remove.group(1), 'remove'
+    else:
+        word, target, operation = hinglish.group(1), hinglish.group(3), 'add' if hinglish.group(2) == 'aur' else 'subtract'
     values = {'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
-              'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10}
+              'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
+              'ek': 1, 'do': 2, 'teen': 3, 'char': 4, 'chaar': 4, 'paanch': 5}
     count = values[word] if word in values else int(word)
     if not 1 <= count <= 20:
         raise ValueError('Quantity must be between one and twenty.')
-    if target in {'it', 'that', 'the quantity', 'quantity', 'the total', 'total'}:
+    if target in {'it', 'that', 'off it', 'off that', 'the quantity', 'quantity', 'the total', 'total'}:
         target = None
     elif target:
         target = target.removeprefix('the ').strip()
-    return QuantityEditIntent(operation='add' if incremental else 'set', quantity=count, target=target)
+    # Compound requests must not be partially executed as a single cart edit.
+    if target and re.search(r'(?i)\b(?:and|or|but|then|also|except|without|instead)\b', target):
+        raise CompoundQuantityEdit('Please request each cart change separately so I can preserve the rest of your basket.')
+    return QuantityEditIntent(operation=operation, quantity=count, target=target)
 
 
 async def validate_quantity_edit(mcp, intent, args):
@@ -3787,17 +3828,32 @@ async def resolve_pending_quantity(mcp, pending, message):
 
 async def apply_quantity_edit(mcp, pending, item):
     """Apply user-authored quantity evidence against the observed cart version."""
+    operation, quantity = pending['operation'], pending['quantity']
+    if operation == 'subtract':
+        if type(item.get('quantity')) is not int or quantity > item['quantity']:
+            return {'status':'CLARIFY', 'message':'That is more than the current quantity. How many portions should remain?'}
+        quantity = item['quantity'] - quantity
+        operation = 'set'
+    elif operation == 'remove':
+        operation = 'remove'
     try:
         result = await execute_tool(mcp, 'add_to_cart', {
-            'dish_id': item['dish_id'], 'quantity': pending['quantity'],
-            'operation': pending['operation'], 'expected_cart_version': pending['cart_version'],
+            'dish_id': item['dish_id'], 'quantity': quantity,
+            'operation': operation, 'expected_cart_version': pending['cart_version'],
         })
     except CartUpdateUnconfirmed:
         return {'status':'UNKNOWN', 'message':'The cart update could not be confirmed. Review the live cart before retrying.'}
     if result.get('status') != 'OK':
         return {'status':'REJECTED', 'message':result.get('message', 'The cart could not be updated.')}
     updated = next((entry for entry in result['data']['items'] if entry['dish_id'] == item['dish_id']), None)
+    if operation == 'remove' or (operation == 'set' and quantity == 0):
+        if updated is None:
+            return {'status':'OK', 'message':f"Removed {item['name']} from the cart."}
+        return {'status':'UNKNOWN', 'message':'The cart update could not be verified. Review the live cart.'}
     if updated is None:
+        return {'status':'UNKNOWN', 'message':'The cart update could not be verified. Review the live cart.'}
+    expected_quantity = (item.get('quantity', 0) + quantity if operation == 'add' else quantity)
+    if updated.get('quantity') != expected_quantity:
         return {'status':'UNKNOWN', 'message':'The cart update could not be verified. Review the live cart.'}
     return {'status':'OK', 'message':f"Updated {updated['name']} to {updated['quantity']} portions."}
 
@@ -4659,6 +4715,12 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 yield event('error', {'message':'The last placement outcome is unknown. Check its status before continuing.'})
                 yield event('done', {})
                 return
+            # Resolve compound cart requests before budget, spice, restriction,
+            # or provider routing can apply just one part of the request.
+            if compound_cart_edit(body.message):
+                yield event('text', {'text':'Please request each cart change separately so I can preserve the rest of your basket.'})
+                yield event('done', {'provider':'deterministic','mcp_calls':0})
+                return
             # A numeric answer to the pending qualitative-spice question is a
             # continuation, not a new request. It creates a review only; the
             # earlier food intent is used after explicit approval.
@@ -4933,8 +4995,14 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                         # answer is checked against the same cart version.
                         try:
                             requested_edit = quantity_edit_intent(body.message)
+                        except CompoundQuantityEdit as error:
+                            yield event('text', {'text':str(error)})
+                            yield event('done', {'provider':'deterministic','mcp_calls':metrics['mcp_calls']})
+                            return
                         except ValueError:
-                            requested_edit = None
+                            yield event('text', {'text':'Quantity must be between one and twenty.'})
+                            yield event('done', {'provider':'deterministic','mcp_calls':metrics['mcp_calls']})
+                            return
                         handled = False
                         if requested_edit is not None:
                             current = await call(mcp, 'view_cart', {})
@@ -4949,7 +5017,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             else:
                                 result = await apply_quantity_edit(mcp, {'quantity':requested_edit.quantity,
                                     'operation':requested_edit.operation, 'cart_version':current['data']['cart_version']}, matches[0])
-                            yield event('tool_completed', {'label':'Updating your cart', 'status':result['status']})
+                            yield event('tool_completed', {'label': 'Checking your cart' if result['status'] == 'CLARIFY' else 'Updating your cart', 'status':result['status']})
                             yield event('text', {'text':result['message']})
                             s['history'] = (s['history'] + [{'role':'user','content':body.message},
                                                            {'role':'assistant','content':result['message']}])[-12:]
