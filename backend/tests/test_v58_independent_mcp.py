@@ -65,3 +65,53 @@ class IndependentMCPCases(unittest.TestCase):
                         with sqlite3.connect(self.db) as db:
                             db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1', (original,))
         asyncio.run(run())
+
+    def test_independent_confirmation_and_isolation(self):
+        from hashlib import sha256
+        import time
+
+        def token():
+            response = httpx.post(self.base+'/api/eval/token', json={
+                'diet':'jain','allergens':['peanut'],'city':'Pune','budget':5000})
+            self.assertEqual(response.status_code, 201)
+            return response.json()['token']
+
+        async def run():
+            owner, stranger = token(), token()
+            async with self.client(owner) as a, self.client(stranger) as b:
+                async def call(client, name, args):
+                    result = await client.call_tool(name, args)
+                    self.assertFalse(result.isError)
+                    return result.structuredContent
+                self.assertEqual((await call(a,'add_to_cart',{'dish_id':'d4'}))['status'],'OK')
+                self.assertEqual((await call(b,'view_cart',{}))['data']['items'],[])
+                preview = (await call(a,'preview_order',{}))['data']['confirmation_id']
+                self.assertEqual((await call(b,'place_order',{'confirmation_id':preview}))['status'],'REJECTED')
+                with sqlite3.connect(self.db) as db:
+                    db.execute('UPDATE confirmations SET expires_at=? WHERE token_hash=?',
+                               (time.time()-1,sha256(preview.encode()).hexdigest()))
+                self.assertEqual((await call(a,'place_order',{'confirmation_id':preview}))['status'],'REJECTED')
+                stale = (await call(a,'preview_order',{}))['data']['confirmation_id']
+                self.assertEqual((await call(a,'add_to_cart',{'dish_id':'d4'}))['status'],'OK')
+                self.assertEqual((await call(a,'place_order',{'confirmation_id':stale}))['status'],'REJECTED')
+                valid = (await call(a,'preview_order',{}))['data']['confirmation_id']
+                placed = await call(a,'place_order',{'confirmation_id':valid})
+                self.assertEqual(placed['status'],'OK')
+                oid = placed['data']['order_id']
+                self.assertEqual((await call(b,'track_order',{'order_id':oid}))['status'],'REJECTED')
+                self.assertEqual((await call(b,'cancel_order',{'order_id':oid}))['status'],'REJECTED')
+                replay = await call(a,'place_order',{'confirmation_id':valid})
+                self.assertTrue(replay['data']['retry'])
+                self.assertEqual(replay['data']['order_id'],oid)
+                with sqlite3.connect(self.db) as db:
+                    self.assertEqual(db.execute('SELECT count(*) FROM orders WHERE id=?',(oid,)).fetchone()[0],1)
+                self.assertEqual((await call(a,'add_to_cart',{'dish_id':'d4','quantity':11}))['status'],'OK')
+                high = (await call(a,'preview_order',{}))['data']
+                self.assertTrue(high['high_value_acknowledgement_required'])
+                confirmation = high['confirmation_id']
+                self.assertEqual((await call(a,'place_order',{'confirmation_id':confirmation}))['status'],'REJECTED')
+                approved = await call(a,'place_order',{'confirmation_id':confirmation,'high_value_acknowledged_total_paise':220000})
+                self.assertEqual(approved['status'],'OK')
+                with sqlite3.connect(self.db) as db:
+                    self.assertEqual(db.execute('SELECT count(*) FROM orders WHERE id=?',(approved['data']['order_id'],)).fetchone()[0],1)
+        asyncio.run(run())
