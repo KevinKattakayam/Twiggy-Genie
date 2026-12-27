@@ -33,13 +33,13 @@ class CombinedRequestTest(unittest.TestCase):
         self.assertTrue(has_qualitative_spice('something spicy'))
         self.assertIsNone(extract('paneer under ₹300 total spice level between 5 and 2'))
 
-    def test_organizer_style_unmarked_inr_budget_keeps_other_constraints(self):
+    def test_unmarked_inr_budget_keeps_other_constraints(self):
         parsed = extract('vegetarian dinner under 420 without egg')
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.budget_text, 'under 420')
         self.assertEqual(parsed.food.requested_diet, 'veg')
         self.assertEqual(parsed.food.request_allergens, ['egg'])
         self.assertEqual((parsed.food.food_query, parsed.food.catalog_context), ('', 'dinner'))
-        dessert = extract('a dessert under 150')
-        self.assertEqual((dessert.food.food_query, dessert.food.catalog_context, dessert.budget_text), ('', 'dessert', 'under 150'))
+        dessert = extract('a dessert under 175')
+        self.assertEqual((dessert.food.food_query, dessert.food.catalog_context, dessert.budget_text), ('', 'dessert', 'under 175'))
         self.assertIsNone(extract('something that arrives under 30 minutes'))
