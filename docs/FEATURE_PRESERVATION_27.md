@@ -1098,3 +1098,46 @@ before model-proposed discovery or mutation. This is a conservative guard for
 recognized wording, not proof of complete multilingual intent recognition.
 Controlled-provider local HTTP and MCP tests do not establish live-model
 accuracy or replace the independent checkout constraint checks.
+
+## V36 — Context explanations and connected consent
+
+Recommendation explanations identify the customer's active meal-period or
+provider-reported-rain cuisine rule rather than only saying that a context
+rule matched. A local HTTP-to-MCP journey with controlled rain verifies the
+ranking change, exclusion enforcement, consent withdrawal and unchanged cart.
+An opt-in connected journey at a synthetic coordinate also retrieved fresh
+Open-Meteo conditions with no precipitation and verified that the rain rule
+did not change recommendation ordering. It does not establish a live
+rain-driven ranking change or browser acceptance.
+
+## V36 — Reviewed single-owner conversion
+
+When a departing participant leaves one owner of a shared selection, a mixed
+review can convert that selection to the remaining owner's personal basket if
+another shared selection remains. The review binds the original selection and
+shares, preserves quantity, rejects protected locks and rechecks obligations,
+constraints and budgets. All participants still approve before atomic apply;
+departure and the remaining members' checkout review are separate actions.
+Local database and multi-account HTTP journeys cover this path. Converting the
+final shared selection and selective approval across changed reviews remain open.
+An exactly identical pending review reuses its original approval and revocation
+identity; this does not carry consent to a changed proposal.
+
+## V36 — Evaluator-authored continuations
+
+The connected evaluator labels independent organizer-seeded continuations
+separately from organizer-source-only and synthetic journeys. It retains the
+original constraints and checks intermediate recommendation/cart safety and
+read-only side effects. These continuations are evaluator-authored, not
+organizer-provided answers or official scores. Controlled-provider results do
+not establish live-provider acceptance.
+
+## V36 — Opt-in Groq response streaming
+
+The Groq adapter can consume provider SSE incrementally when explicitly
+enabled. Provisional text is identified as a draft; structured tool calls are
+assembled and validated before use, and no new tool is dispatched after text
+has been shown in that response. The stream has bounded frames, cancellation
+and no automatic provider fallback. Local controlled-provider checks do not
+establish actual Groq support, real-browser behavior or complete multilingual
+interpretation. Buffered behavior remains available by default.

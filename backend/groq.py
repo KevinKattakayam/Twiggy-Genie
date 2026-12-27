@@ -1,5 +1,7 @@
 """Groq Chat Completions transport for application-executed tools."""
 import asyncio
+import codecs
+import json
 
 import httpx
 from backend import diagnostics
@@ -17,6 +19,113 @@ class GroqError(Exception):
     def __init__(self,message,*,classification='unknown_provider_failure',http_status=None,code=None,retry_after_seconds=None):
         super().__init__(message)
         self.classification=classification;self.http_status=http_status;self.code=code;self.retry_after_seconds=retry_after_seconds
+
+
+async def _bounded_stream_lines(response):
+    if response.headers.get('content-encoding','identity').casefold() not in ('','identity'):
+        raise ValueError('Unsupported content encoding')
+    decoder=codecs.getincrementaldecoder('utf-8')('strict');buffer=''
+    async for chunk in response.aiter_raw():
+        if len(chunk)>262144:raise ValueError('Stream frame too large')
+        buffer+=decoder.decode(chunk)
+        while '\n' in buffer:
+            line,buffer=buffer.split('\n',1)
+            if len(line)>262144:raise ValueError('Stream frame too large')
+            yield line.rstrip('\r')
+        if len(buffer)>262144:raise ValueError('Stream frame too large')
+    buffer+=decoder.decode(b'',final=True)
+    if buffer:yield buffer.rstrip('\r')
+
+
+async def complete_stream(http, key, model, messages, tools, on_text):
+    """Consume actual provider SSE; tool calls are returned only when complete.
+
+    The callback receives untrusted provisional text. The caller decides
+    whether any text may be shown and never executes a partial tool call.
+    """
+    global authentication_failed
+    if authentication_failed:
+        raise GroqError('Groq rejected the configured credential. Check GROQ_API_KEY and restart Genie.',classification='authentication_failure')
+    from backend import workflow_context
+    execution=workflow_context.CURRENT.get()
+    output_limit=execution.provider_output_limit(MAX_COMPLETION_TOKENS) if execution is not None else MAX_COMPLETION_TOKENS
+    text_parts=[]; calls={}; usage={}; reason=None; done=False; size=0
+    try:
+        async with asyncio.timeout(REQUEST_DEADLINE_SECONDS):
+            async with http.stream('POST',COMPLETIONS_URL,headers={'Authorization':'Bearer '+key,'Accept-Encoding':'identity'},json={
+                'model':model,'messages':messages,'tools':tools,'tool_choice':'auto',
+                'parallel_tool_calls':False,'max_completion_tokens':output_limit,
+                'stream':True,'stream_options':{'include_usage':True}}) as response:
+                if response.status_code!=200:
+                    # Classify by status and headers only: never buffer an
+                    # unbounded or sensitive upstream error body.
+                    safe=httpx.Response(response.status_code,headers=response.headers,content=b'')
+                    category,code,retry=provider_error_details(safe)
+                    if response.status_code==401:authentication_failed=True
+                    raise GroqError('Groq could not complete the request. Check the cart before retrying.',
+                                    classification=category,http_status=response.status_code,code=code,retry_after_seconds=retry)
+                async for line in _bounded_stream_lines(response):
+                    if not line or line.startswith(':'):continue
+                    if not line.startswith('data:'):raise ValueError('Invalid stream frame')
+                    raw=line[5:].strip()
+                    if raw=='[DONE]':done=True;break
+                    size+=len(raw)
+                    if size>262144:raise ValueError('Stream too large')
+                    payload=json.loads(raw)
+                    if not isinstance(payload,dict):raise ValueError('Invalid payload')
+                    if isinstance(payload.get('usage'),dict):usage=payload['usage']
+                    if isinstance(payload.get('x_groq'),dict) and isinstance(payload['x_groq'].get('usage'),dict):usage=payload['x_groq']['usage']
+                    choices=payload.get('choices',[])
+                    if not isinstance(choices,list) or len(choices)>1:raise ValueError('Invalid choices')
+                    if not choices:continue
+                    choice=choices[0]
+                    if not isinstance(choice,dict) or choice.get('index',0)!=0:raise ValueError('Invalid choice')
+                    delta=choice.get('delta') or {}
+                    if not isinstance(delta,dict) or delta.get('role','assistant') not in (None,'assistant'):raise ValueError('Invalid delta')
+                    fragment=delta.get('content')
+                    if fragment is not None:
+                        if not isinstance(fragment,str):raise ValueError('Invalid text')
+                        text_parts.append(fragment)
+                        await on_text(fragment)
+                    fragments=delta.get('tool_calls') or []
+                    if not isinstance(fragments,list):raise ValueError('Invalid tool calls')
+                    for part in fragments:
+                        if not isinstance(part,dict) or type(part.get('index')) is not int or not 0<=part['index']<MAX_TOOL_CALLS:raise ValueError('Invalid tool index')
+                        item=calls.setdefault(part['index'],{'id':'','type':None,'name':'','arguments':''})
+                        if part.get('id') is not None:
+                            if not isinstance(part['id'],str):raise ValueError('Invalid tool ID')
+                            item['id']+=part['id']
+                        if part.get('type') is not None:
+                            if part['type']!='function' or item['type'] not in (None,'function'):raise ValueError('Invalid tool type')
+                            item['type']='function'
+                        fn=part.get('function') or {}
+                        if not isinstance(fn,dict):raise ValueError('Invalid function')
+                        for field in ('name','arguments'):
+                            if fn.get(field) is not None:
+                                if not isinstance(fn[field],str):raise ValueError('Invalid function fragment')
+                                item[field]+=fn[field]
+                    if choice.get('finish_reason') is not None:
+                        if reason is not None:raise ValueError('Duplicate finish')
+                        reason=choice['finish_reason']
+        if not done or reason not in ('stop','tool_calls'):raise ValueError('Incomplete stream')
+        if bool(calls)!=(reason=='tool_calls') or sorted(calls)!=list(range(len(calls))):raise ValueError('Invalid finish')
+        normalized=[];seen=set()
+        for item in calls.values():
+            args=json.loads(item['arguments'])
+            if (not item['id'] or item['id'] in seen or item['type']!='function' or not item['name'] or not isinstance(args,dict)):
+                raise ValueError('Incomplete tool call')
+            seen.add(item['id'])
+            normalized.append({'id':item['id'],'type':'function','function':{'name':item['name'],'arguments':item['arguments']}})
+        assistant={'role':'assistant','content':''.join(text_parts) or None}
+        if normalized:assistant['tool_calls']=normalized
+        return assistant,usage
+    except GroqError:raise
+    except (httpx.TimeoutException,TimeoutError):
+        raise GroqError('Groq timed out. Check the cart before retrying.',classification='timeout') from None
+    except httpx.RequestError:
+        raise GroqError('Genie could not reach Groq. Check the connection and try again.',classification='connection_failure') from None
+    except (ValueError,TypeError,KeyError,AttributeError):
+        raise GroqError('The provider response was incomplete. Review the cart before continuing.',classification='malformed_response') from None
 
 
 def provider_error_details(response):

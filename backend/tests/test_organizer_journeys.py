@@ -71,6 +71,22 @@ class JourneyPlanTests(unittest.TestCase):
         self.assertEqual(validate_plan(independent,{'steps':[turn]}),[turn])
         with self.assertRaises(ValueError): validate_plan({**independent,'_organizer_profile':self.case['profile']},{'steps':[turn]})
         with self.assertRaises(ValueError): validate_plan(independent,{'steps':[{**turn,'message':'invented'}]})
+    def test_evaluator_authored_organizer_turn_requires_explicit_separate_category(self):
+        turn={'action':'independent_turn','message':'Please show another cuisine','origin':'evaluator_authored'}
+        plan={'evaluation_category':'organizer_seeded_independent','steps':[turn]}
+        self.assertEqual(validate_plan(self.case,plan),[turn])
+        for bad in ({'steps':[turn]}, {'evaluation_category':'organizer_seeded_independent','steps':[]},
+                    {'evaluation_category':'organizer_seeded_independent','steps':[{**turn,'origin':'organizer'}]}):
+            with self.assertRaises(ValueError):validate_plan(self.case,bad)
+        with self.assertRaises(ValueError):validate_plan({**self.case,'_scenario_origin':'independent_synthetic'},plan)
+
+    def test_metrics_keep_source_and_independent_continuations_separate(self):
+        rows=[{'status':'success','task_completed':True,'latency_seconds':1,'evaluation_category':'organizer_seeded_independent'},
+              {'status':'indeterminate','task_completed':False,'latency_seconds':2,'evaluation_category':'organizer_source_only'}]
+        result=summarize(rows,2)['evaluation_categories']
+        self.assertEqual(result['organizer_seeded_independent']['successful'],1)
+        self.assertEqual(result['organizer_source_only']['indeterminate'],1)
+        self.assertEqual(result['organizer_source_only']['successful'],0)
     def test_reject_extra_and_unbounded_actions(self):
         with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':'approve','review_id':'forged'}],'completion':'order'})
         with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':'preview'}]*13})

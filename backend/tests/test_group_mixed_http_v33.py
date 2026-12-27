@@ -8,7 +8,9 @@ class MixedBasketHTTPTest(unittest.TestCase):
   self._journey(False)
  def test_automatic_mixed_repair_apply_and_checkout(self):
   self._journey(True)
- def _journey(self,automatic):
+ def test_reviewed_conversion_after_automatic_repair(self):
+  self._journey(True,conversion=True)
+ def _journey(self,automatic,conversion=False):
   with tempfile.TemporaryDirectory() as folder:
    database=str(Path(folder)/'catalog.sqlite3')
    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -37,7 +39,11 @@ class MixedBasketHTTPTest(unittest.TestCase):
     state=host.get(f'/api/genie/groups/{gid}').json();response=host.post(f'/api/genie/groups/{gid}/selections',json={'expected_revision':revision,'expected_selection_revision':state['selection_revision'],'items':[{'dish_id':'d4','quantity':1,'locked':False}]});self.assertEqual(response.status_code,200,response.text)
     state=host.get(f'/api/genie/groups/{gid}').json();members=state['members'];identities=[m['member_id'] for m in members]
     shared={'selection_id':None,'dish_id':'shared-old','quantity':1,'shares':[{'member_id':member,'weight':1} for member in (identities if automatic else identities[:2])]}
-    response=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews',json={'expected_revision':state['revision'],'items':[shared]});self.assertEqual(response.status_code,200,response.text);rid=response.json()['review_id']
+    initial=[shared]
+    if conversion:
+     owners=[client.get(f'/api/genie/groups/{gid}').json()['member_id'] for client in others]
+     initial.append({'selection_id':None,'dish_id':'d1','quantity':2,'shares':[{'member_id':member,'weight':1} for member in owners]})
+    response=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews',json={'expected_revision':state['revision'],'items':initial});self.assertEqual(response.status_code,200,response.text);rid=response.json()['review_id']
     for client in clients:self.assertEqual(client.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{rid}/approve').status_code,200)
     applied=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{rid}/apply');self.assertEqual(applied.status_code,200,applied.text);revision=applied.json()['group_revision']
     active=host.get(f'/api/genie/groups/{gid}/shared-basket').json();selection=active['items'][0]['selection_id']
@@ -79,6 +85,10 @@ class MixedBasketHTTPTest(unittest.TestCase):
      found=departing.post(f'/api/genie/groups/{gid}/mixed-basket/departure-repair',json={'expected_revision':revision})
      self.assertEqual(found.status_code,200,found.text);self.assertEqual(found.json()['status'],'PREPARED',found.text)
      departure=found.json()['alternatives'][0]['review_id']
+     if conversion:
+      review=others[1].get(url+'/'+departure).json()
+      self.assertEqual([(item['dish_id'],item['quantity']) for item in review['conversions']],[('d1',2)])
+      self.assertEqual(sum(client.get(url+'/'+departure).json()['my_after_paise'] for client in clients),review['total_paise'])
      self.assertEqual(departing.post(f'/api/genie/groups/{gid}/leave',json={'expected_revision':revision}).status_code,409)
      for client in clients:self.assertEqual(client.post(url+'/'+departure+'/approve').status_code,200)
      changed=host.post(url+'/'+departure+'/apply');self.assertEqual(changed.status_code,200,changed.text);revision=changed.json()['group_revision']

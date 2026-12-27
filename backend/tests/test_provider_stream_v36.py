@@ -1,0 +1,135 @@
+"""Controlled SSE tests; these do not call a live provider."""
+import asyncio
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from backend import genie, groq
+
+
+def frame(delta, finish=None):
+    return ('data: '+json.dumps({'choices':[{'index':0,'delta':delta,'finish_reason':finish}]})+'\n\n').encode()
+
+class Pieces(httpx.AsyncByteStream):
+    def __init__(self, pieces, release=None):
+        self.pieces=pieces;self.release=release;self.closed=False
+    async def __aiter__(self):
+        for index,piece in enumerate(self.pieces):
+            if index==1 and self.release is not None:await self.release.wait()
+            yield piece
+    async def aclose(self):self.closed=True
+
+class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
+    async def test_actual_text_arrives_before_provider_finishes(self):
+        release=asyncio.Event();stream=Pieces([
+            frame({'content':'Please consider these independently described choices. '*5}),
+            frame({'content':'You can ask for further details.'},'stop'),b'data: [DONE]\n\n'],release)
+        requests=[]
+        def handler(request):
+            requests.append(json.loads(request.content));return httpx.Response(200,stream=stream)
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
+        session={'history':[],'token':'fixture'}
+        with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}), \
+             patch.object(genie.httpx,'AsyncClient',return_value=client):
+            turn=genie.groq_turn('Suggest something',session,mcp)
+            first=await asyncio.wait_for(anext(turn),3)
+            self.assertEqual(first[0],'provider_draft');self.assertFalse(release.is_set())
+            release.set();events=[item async for item in turn]
+        self.assertTrue(requests[0]['stream'])
+        self.assertIn('provider_draft_clear',[kind for kind,_ in events])
+        self.assertIn('further details',''.join(data.get('text','') for kind,data in events if kind=='text'))
+        self.assertTrue(stream.closed)
+
+    async def test_fragmented_tool_arguments_are_assembled_before_return(self):
+        pieces=[frame({'tool_calls':[{'index':0,'id':'call-a','type':'function','function':{'name':'view_','arguments':'{\"a\":'}}]}),
+                frame({'tool_calls':[{'index':0,'function':{'name':'cart','arguments':'1}'}}]},'tool_calls'),b'data: [DONE]\n\n']
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=Pieces(pieces)))) as client:
+            assistant,_=await groq.complete_stream(client,'fixture','fixture',[],[],AsyncMock())
+        fn=assistant['tool_calls'][0]['function']
+        self.assertEqual((fn['name'],json.loads(fn['arguments'])),('view_cart',{'a':1}))
+
+    async def test_interrupted_tool_arguments_never_return_a_call(self):
+        pieces=[frame({'tool_calls':[{'index':0,'id':'call-a','type':'function','function':{'name':'add_to_cart','arguments':'{\"dish_id\":'}}]})]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=Pieces(pieces)))) as client:
+            with self.assertRaises(groq.GroqError):await groq.complete_stream(client,'fixture','fixture',[],[],AsyncMock())
+
+    async def test_stopping_after_draft_cancels_upstream(self):
+        release=asyncio.Event();stream=Pieces([frame({'content':'A tentative suggestion with useful context. '*8}),frame({},'stop'),b'data: [DONE]\n\n'],release)
+        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=stream)))
+        mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
+        with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}),patch.object(genie.httpx,'AsyncClient',return_value=client):
+            turn=genie.groq_turn('Suggest something',{'history':[],'token':'fixture'},mcp)
+            self.assertEqual((await asyncio.wait_for(anext(turn),3))[0],'provider_draft')
+            await turn.aclose()
+        self.assertTrue(stream.closed)
+
+    async def test_tool_after_visible_draft_is_not_dispatched(self):
+        pieces=[frame({'content':'These are tentative considerations for your request. '*6}),
+                frame({'tool_calls':[{'index':0,'id':'call-a','type':'function','function':{'name':'add_to_cart','arguments':'{"dish_id":"x"}'}}]},'tool_calls'),b'data: [DONE]\n\n']
+        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=Pieces(pieces))))
+        mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[SimpleNamespace(name='add_to_cart',description='',inputSchema={'type':'object'})])))
+        calls=AsyncMock()
+        with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}),patch.object(genie.httpx,'AsyncClient',return_value=client),patch.object(genie,'call',calls):
+            events=[event async for event in genie.groq_turn('Suggest something',{'history':[],'token':'fixture'},mcp)]
+        self.assertIn('provider_draft',[kind for kind,_ in events]);self.assertIn('error',[kind for kind,_ in events])
+        calls.assert_not_awaited()
+
+    async def test_incomplete_stream_clears_draft_and_reports_error(self):
+        stream=Pieces([frame({'content':'These are tentative considerations for your request. '*6})])
+        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=stream)))
+        mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
+        with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}),patch.object(genie.httpx,'AsyncClient',return_value=client):
+            events=[event async for event in genie.groq_turn('Suggest something',{'history':[],'token':'fixture'},mcp)]
+        kinds=[kind for kind,_ in events]
+        self.assertLess(kinds.index('provider_draft'),kinds.index('provider_draft_clear'))
+        self.assertIn('error',kinds)
+
+if __name__=='__main__':unittest.main()
+
+class ProviderStreamHTTPTest(unittest.TestCase):
+    def test_customer_receives_provider_draft_before_controlled_provider_finishes(self):
+        import os
+        from pathlib import Path
+        import socket
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        root=Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as folder:
+            tmp=Path(folder); release=tmp/'release'; database=tmp/'app.sqlite3'
+            with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+            base=f'http://127.0.0.1:{port}'; bootstrap=tmp/'server.py'
+            bootstrap.write_text('''import asyncio,json,os,uvicorn\nfrom pathlib import Path\nfrom fastapi.responses import StreamingResponse\nfrom backend.app import app\nfrom backend import groq\ngroq.COMPLETIONS_URL=os.environ['TEST_BASE']+'/test/provider'\n@app.post('/test/provider')\nasync def provider():\n async def chunks():\n  obj={'choices':[{'index':0,'delta':{'content':'Here is a tentative idea for your consideration. '*6},'finish_reason':None}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\n'\n  for _ in range(200):\n   if Path(os.environ['TEST_RELEASE']).exists():break\n   await asyncio.sleep(.05)\n  obj={'choices':[{'index':0,'delta':{'content':'Please tell me more.'},'finish_reason':'stop'}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\ndata: [DONE]\\n\\n'\n return StreamingResponse(chunks(),media_type='text/event-stream')\napp.router.routes.insert(0,app.router.routes.pop())\nuvicorn.run(app,host='127.0.0.1',port=%d,ws='none',access_log=False)\n'''%port)
+            env={**os.environ,'TWIGGY_DEV_DB':str(database),'TWIGGY_MCP_URL':base+'/mcp',
+                 'TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture-only','GROQ_MODEL':'fixture-only',
+                 'TWIGGY_GROQ_STREAMING':'1','NO_PROXY':'127.0.0.1,localhost','TEST_BASE':base,'TEST_RELEASE':str(release)}
+            env['PYTHONPATH']=str(root)+os.pathsep+env.get('PYTHONPATH','')
+            process=subprocess.Popen([sys.executable,str(bootstrap)],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                with httpx.Client(base_url=base,headers={'X-Twiggy-Request':'1'},trust_env=False,timeout=15) as client:
+                    for _ in range(100):
+                        if process.poll() is not None:self.fail('App exited')
+                        try:
+                            if client.get('/ready').status_code==200:break
+                        except httpx.HTTPError:pass
+                        time.sleep(.1)
+                    else:self.fail('App not ready')
+                    self.assertEqual(client.post('/api/genie/session',json={'city':'Pune','diet':'veg','allergens':[],'budget':500}).status_code,200)
+                    events=[];frames=[]
+                    with client.stream('POST','/api/genie/chat',json={'message':'Hello there'}) as response:
+                        response.raise_for_status()
+                        for line in response.iter_lines():
+                            if line.startswith('data: '):frames.append(line)
+                            if line.startswith('event: '):
+                                kind=line[7:];events.append(kind)
+                                if kind=='provider_draft' and not release.exists():release.touch()
+                    self.assertIn('provider_draft_clear',events,frames);self.assertIn('done',events)
+                    self.assertLess(events.index('provider_draft'),events.index('provider_draft_clear'))
+            finally:
+                process.terminate()
+                try:process.wait(timeout=10)
+                except subprocess.TimeoutExpired:process.kill();process.wait()

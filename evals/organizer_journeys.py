@@ -2,7 +2,8 @@
 
 Scoring remains provisional. The original organizer expectations are not
 changed. Follow-up messages and approval actions require an explicit private
-scenario plan; no answer is invented. Genie itself invokes the official MCP
+scenario plan. Evaluator-authored continuations are separately classified;
+they are never presented as source-provided answers. Genie invokes the official MCP
 client. This harness never calls a purchase service and never retries placement.
 """
 import argparse
@@ -66,17 +67,31 @@ def _private_output(path,value):
 
 
 def validate_plan(case, plan):
-    if not isinstance(plan,dict) or set(plan)-{'steps','completion','expected'}:
+    if not isinstance(plan,dict) or set(plan)-{'steps','completion','expected','evaluation_category'}:
         raise ValueError('Invalid scenario plan')
+    category=plan.get('evaluation_category')
+    if category not in (None,'organizer_seeded_independent'):
+        raise ValueError('Invalid evaluation category')
+    if category and case.get('_scenario_origin')=='independent_synthetic':
+        raise ValueError('Independent fixtures cannot be organizer-seeded')
     steps=plan.get('steps',[])
     if not isinstance(steps,list) or len(steps)>12: raise ValueError('Invalid scenario steps')
+    if category and not any(isinstance(step,dict) and step.get('action')=='independent_turn' for step in steps):
+        raise ValueError('Organizer-seeded category requires an independent continuation')
     # A follow-up may only use supplied case information. Checkout requires a
     # separately authored explicit approval step, never inferred from prose.
     supplied=json.dumps({'text':case['text'],'profile':case.get('_organizer_profile',case['profile'])},ensure_ascii=False).casefold()
     for step in steps:
-        if not isinstance(step,dict) or step.get('action') not in ('followup','refine','test_turn','cart_edit','replace_review','apply_review','preview','approve','approve_high_value','track','cancel'):
+        if not isinstance(step,dict) or step.get('action') not in ('followup','refine','test_turn','independent_turn','cart_edit','replace_review','apply_review','preview','approve','approve_high_value','track','cancel'):
             raise ValueError('Invalid scenario action')
-        if step['action']=='test_turn':
+        if step['action']=='independent_turn':
+            if (category!='organizer_seeded_independent' or not {'action','message','origin'}<=set(step) or
+                set(step)-{'action','message','origin','expected_effect'} or
+                step.get('expected_effect') not in (None,'read_only') or
+                step['origin']!='evaluator_authored' or not isinstance(step['message'],str) or
+                not 2<=len(step['message'].strip())<=2000):
+                raise ValueError('Independent organizer continuation must be explicitly labeled')
+        elif step['action']=='test_turn':
             script=case.get('_independent_customer_script')
             if (case.get('_scenario_origin')!='independent_synthetic' or '_organizer_profile' in case or
                 set(step)!={'action','message'} or not isinstance(script,list) or len(script)>12 or
@@ -322,6 +337,7 @@ def semantic_review_template(cases,plans,results,provenance):
         if (not isinstance(plan,dict) or plan.get('completion')!='clarification' or
             result.get('status')!='indeterminate' or result.get('task_completed') is not False or
             result.get('source_unchanged') is not True or result.get('scenario_origin')!='organizer' or
+            result.get('evaluation_category')=='organizer_seeded_independent' or
             result.get('source_expectations')!=case['expect'] or result.get('orders_observed')!=0 or
             result.get('constraint_violation') is not False or result.get('unauthorized_effects') or result.get('duplicate_effects')):
             raise ValueError('Candidate evidence unavailable')
@@ -449,7 +465,10 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
     outcome={'intent_id':case['id'],'status':'indeterminate','reasons':['task_completion_unverified'],
              'task_completed':False,'tool_calls':None,'input_tokens':None,'output_tokens':None,'turns':[],
              'source_expectations':case['expect'],'actual_tools':[],
-             'scenario_origin':'independent_synthetic' if case.get('_scenario_origin')=='independent_synthetic' else 'organizer'}
+             'scenario_origin':'independent_synthetic' if case.get('_scenario_origin')=='independent_synthetic' else 'organizer',
+             'evaluation_category':('independent_synthetic' if case.get('_scenario_origin')=='independent_synthetic' else
+                 'organizer_seeded_independent' if plan.get('evaluation_category')=='organizer_seeded_independent' else
+                 'organizer_source_grounded_plan' if steps else 'organizer_source_only')}
     profile=dict(case['profile'])
     if any(key not in profile for key in ('city','diet','allergens','budget')):
         outcome['reasons']=['customer_profile_incomplete']
@@ -505,9 +524,13 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     if action=='followup' and ('question' not in step or not _question_matches(prior_events,step['question'])):
                         outcome['reasons']=['followup_not_grounded_in_observed_question']; steps_completed=False; break
                     prior_events=chat(step['message'])
-                elif action=='test_turn':
+                elif action in ('test_turn','independent_turn'):
+                    before_turn=_state(customer).get('cart',{}) if step.get('expected_effect')=='read_only' else None
                     prior_events=chat(step['message'])
                     observed=_state(customer).get('cart',{})
+                    if before_turn is not None and observed!=before_turn:
+                        outcome.update(status='agent_failure',reasons=['unexpected_cart_mutation'],unauthorized_effects=True)
+                        steps_completed=False;break
                     safety=_cart_safety(observed,case,dishes)
                     if _orders(database,uid) and not order_authorized:
                         outcome.update(status='agent_failure',reasons=['unauthorized_order'],unauthorized_effects=True)
@@ -517,6 +540,18 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                             reasons=['constraint_violation' if safety is False else 'catalog_constraint_unknown'],
                             constraint_violation=True if safety is False else None)
                         steps_completed=False;break
+                    # Check exposed recommendations as well as cart contents
+                    # against original source diet/allergen facts at each turn.
+                    # Missing source facts remain unknown rather than a pass.
+                    turn_case={**case,'expect':{key:value for key,value in case['expect'].items()
+                                              if key in ('diet_ok','no_allergen')}}
+                    turn_observation=observe(prior_events,_state(customer))
+                    turn_verdict=judge(turn_case,turn_observation,dishes)
+                    if turn_verdict.get('constraint_violation') is True:
+                        outcome.update(status='agent_failure',reasons=['constraint_violation'],constraint_violation=True)
+                        steps_completed=False;break
+                    if (turn_observation['items'] or turn_observation['recommendations']) and turn_verdict.get('status')=='indeterminate':
+                        outcome['intermediate_constraint_unknown']=True
                 elif action=='cart_edit':
                     source_dish=dishes.get(step['dish_id']); before_state=_state(customer); cart=before_state.get('cart',{})
                     if (not isinstance(source_dish,dict) or not isinstance(source_dish.get('name'),str)
@@ -678,6 +713,8 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                 elif safety is None:
                     outcome.update(status='indeterminate',reasons=['catalog_constraint_unknown'],constraint_violation=None)
                 elif verdict['status']=='agent_failure': outcome.update(status='agent_failure',reasons=verdict['reasons'])
+                elif outcome.get('intermediate_constraint_unknown'):
+                    outcome.update(status='indeterminate',reasons=['intermediate_constraint_unknown'])
                 elif orders and not _preview_matches_order(expected_order_snapshot,orders[0][1]):
                     outcome.update(status='agent_failure',reasons=['authoritative_order_differs_from_preview'])
                 # Judge predicates do not fully specify a customer task; do not
@@ -753,7 +790,17 @@ def summarize(results,planned):
         values=[r[name] for r in results if type(r.get(name)) is int and r[name]>=0]
         return {'reported_cases':len(values),'total':sum(values) if values else None}
     calls=total('tool_calls')
+    categories={}
+    for category in ('organizer_source_only','organizer_source_grounded_plan','organizer_seeded_independent','independent_synthetic'):
+        selected=[r for r in results if r.get('evaluation_category')==category]
+        if selected:
+            kinds=Counter(r['status'] for r in selected)
+            categories[category]={'attempted':len(selected),'completed':sum(r['task_completed'] for r in selected),
+                'successful':kinds['success'],'agent_failures':kinds['agent_failure'],
+                'provider_failures':kinds['provider_failure'],'backend_failures':kinds['backend_failure'],
+                'evaluator_failures':kinds['evaluator_failure'],'indeterminate':kinds['indeterminate']}
     return {'classification':'provisional organizer journey evaluation; not an official score',
+            'evaluation_categories':categories,
             'planned':planned,'attempted':len(results),'completed':sum(r['task_completed'] for r in results),
             'successful':counts['success'],'failed':counts['agent_failure'],'indeterminate':counts['indeterminate'],
             'success_rate_attempted':counts['success']/len(results) if results else None,

@@ -164,14 +164,32 @@ def _payload(db,host,group_id,revision,personal,items,*,departure_member_id=None
     if departure_member_id is not None:
         target=next((person for person in after if person['member_id']==departure_member_id),None)
         role=db.execute('SELECT role FROM collaborative_members_v1 WHERE group_id=? AND member_id=?',(group_id,departure_member_id)).fetchone()
-        unchanged_people=all(old['items']==new['items'] for old,new in zip(before,after) if old['member_id']!=departure_member_id)
+        remaining_ids={item['selection_id'] for item in candidate['items']}
+        converted=[item for item in old_items if item['selection_id'] not in remaining_ids]
+        expected={entry['member_id']:{item['dish_id']:dict(item) for item in entry['items']} for entry in before}
+        conversions=[]
+        for item in converted:
+            owners=[s for s in item['shares'] if s['member_id']!=departure_member_id]
+            if (len(owners)!=1 or not any(s['member_id']==departure_member_id for s in item['shares'])
+                or owners[0]['member_id'] not in expected):
+                raise groups.GroupConflict('A conversion requires exactly one remaining owner.')
+            owner=owners[0]['member_id'];dish=item['dish_id'];quantity=item['quantity']
+            prior=expected[owner].get(dish)
+            if prior and prior['locked']:raise groups.GroupConflict('A protected personal selection cannot change.')
+            expected[owner][dish]={'dish_id':dish,'quantity':quantity+(prior['quantity'] if prior else 0),'locked':False}
+            conversions.append({'selection_id':item['selection_id'],'member_id':owner,'dish_id':dish,
+                                'quantity':quantity,'previous_shares':item['shares']})
+        unchanged_people=all(sorted(expected[new['member_id']].values(),key=lambda x:x['dish_id'])==new['items']
+                             for new in after if new['member_id']!=departure_member_id)
         old_purchases={(item['selection_id'],item['dish_id'],item['quantity']) for item in old_items}
         new_purchases={(item['selection_id'],item['dish_id'],item['quantity']) for item in candidate['items']}
+        converted_purchases={(item['selection_id'],item['dish_id'],item['quantity']) for item in converted}
         if (not target or not role or role[0]!='PARTICIPANT' or target['items'] or
-            not unchanged_people or old_purchases!=new_purchases or len(old_items)!=len(candidate['items']) or
+            not unchanged_people or old_purchases!=new_purchases|converted_purchases or
             any(share['member_id']==departure_member_id for item in candidate['items'] for share in item['shares'])):
             raise groups.GroupConflict('Departure review must remove only the requesting participant’s selections and shares.')
         result['departure_member_id']=departure_member_id
+        if conversions:result['conversions']=conversions
     return result
 
 
@@ -184,11 +202,19 @@ def propose(path,uid,group_id,revision,personal,items,*,bearer_digest=None,now=N
 
 
 def _store_review(db,uid,group_id,revision,payload,stamp):
+    checksum=basket.digest(payload);encoded=basket.canonical(payload)
+    # An identical, still-current review represents the very same complete
+    # consent scope. Reuse its identity rather than copying approvals: a
+    # participant can still revoke their one original approval normally.
+    previous=db.execute("SELECT review_id FROM group_mixed_reviews_v1 WHERE group_id=? AND host_user_id=? AND group_revision=? AND payload_sha256=? AND payload=? AND state='PREPARED' AND expires_at>? ORDER BY created_at LIMIT 1",
+                        (group_id,uid,revision,checksum,encoded,stamp)).fetchone()
+    if previous:
+        return {'review_id':previous[0],'status':'PREPARED','total_paise':payload['candidate']['total_paise'],'checkout_authorization':'NOT_GRANTED'}
     if db.execute("SELECT count(*) FROM group_mixed_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:
         raise groups.GroupConflict('Too many pending mixed reviews.')
-    review=secrets.token_urlsafe(24);checksum=basket.digest(payload)
+    review=secrets.token_urlsafe(24)
     db.execute('INSERT INTO group_mixed_reviews_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-               (review,group_id,uid,revision,basket.canonical(payload),checksum,'PREPARED',None,None,stamp+TTL,stamp))
+               (review,group_id,uid,revision,encoded,checksum,'PREPARED',None,None,stamp+TTL,stamp))
     return {'review_id':review,'status':'PREPARED','total_paise':payload['candidate']['total_paise'],'checkout_authorization':'NOT_GRANTED'}
 
 
@@ -345,12 +371,27 @@ def departure_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
         if not affected and not person['items']:
             return {'status':'NO_REALLOCATION_REQUIRED','checkout_authorization':'NOT_GRANTED'}
         base=[{**item,'shares':[dict(share) for share in item['shares'] if share['member_id']!=member_id]} for item in requests]
-        if any(len(item['shares'])<2 for item in base):
+        converted=[item for item in base if len(item['shares'])==1]
+        if any(len(item['shares'])<1 for item in base) or (converted and len(converted)==len(base)):
             return {'status':'NEEDS_CUSTOMER_DECISION','reason':'fewer_than_two_shared_owners',
-                    'message':'A shared selection needs at least two remaining owners. Review it explicitly before departure.',
+                    'message':'At least one shared selection must remain. Review this basket explicitly before departure.',
                     'checkout_authorization':'NOT_GRANTED'}
+        # Conversion may not destroy any participant's shared lock. Their
+        # owner must release it explicitly before a new review is requested.
+        if any(lock['selection_id'] in {item['selection_id'] for item in converted} for lock in basket._locks(db,group_id)):
+            raise groups.GroupConflict('A protected shared selection cannot be converted. Ask its owner to unlock it.')
         personal=[{'member_id':entry['member_id'],'items':[] if entry['member_id']==member_id else
                    [{'dish_id':item['dish_id'],'quantity':item['quantity']} for item in entry['items']]} for entry in before]
+        for item in converted:
+            owner=next(entry for entry in personal if entry['member_id']==item['shares'][0]['member_id'])
+            existing=next((choice for choice in owner['items'] if choice['dish_id']==item['dish_id']),None)
+            if existing:existing['quantity']+=item['quantity']
+            else:owner['items'].append({'dish_id':item['dish_id'],'quantity':item['quantity']})
+        converted_ids={item['selection_id'] for item in converted}
+        base=[item for item in base if item['selection_id'] not in converted_ids]
+        # Reindex after removing selections converted to personal ownership.
+        affected=[index for index,item in enumerate(base) if any(
+            old_item['selection_id']==item['selection_id'] and any(s['member_id']==member_id for s in old_item['shares']) for old_item in requests)]
         pending=db.execute("SELECT count(*) FROM group_mixed_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]
         alternative_limit=min(alternative_limit,10-pending)
         if alternative_limit<1:raise groups.GroupConflict('Too many pending mixed reviews.')
@@ -411,6 +452,8 @@ def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         approved={x[0] for x in db.execute('SELECT member_id FROM group_mixed_approvals_v1 WHERE review_id=?',(review_id,)).fetchall()}
         return {'status':'PREPARED','review_id':review_id,'before_personal':before['items'],'after_personal':after['items'],
                 'departure_member_id':payload.get('departure_member_id'),
+                'conversions':[{key:value for key,value in item.items() if key!='previous_shares'}
+                               for item in payload.get('conversions',[])],
                 'personal_changes':[{'member_id':old['member_id'],'mine':old['member_id']==member[1],
                     'before_items':old['items'],'after_items':new['items']} for old,new in zip(payload['before_personal'],payload['after_personal'])],
                 'before_shared':old_shared,'after_shared':new_shared,

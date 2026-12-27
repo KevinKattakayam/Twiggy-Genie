@@ -1923,7 +1923,7 @@ function providerLabel(provider) {
     $('message').value='';$('recommendations').replaceChildren();announce('Processing your request.');
     bubble(message,'user');const reply=bubble('','genie');$('proposal').hidden=true;$('preview').hidden=true;approval=null;
     busy=true;$('composer').setAttribute('aria-busy','true');$('composer').querySelector('button').disabled=true;$('review').disabled=true;
-    let finished=false;
+    let finished=false, streamingDraft=false;
     const controller=new AbortController();
     let stopStatus=null;
     const cancellation=window.createTwiggyChatCancellation(async id=>{
@@ -1942,6 +1942,11 @@ function providerLabel(provider) {
       const result=await window.readTwiggyChatStream(response.body,async(type,data)=>{
         if (scope!==currentCartScope) throw Error('Session changed');
         if(type==='workflow_status')cancellation.register(data);
+        if(type==='provider_draft'){
+          if(!streamingDraft){reply.textContent='Draft response (not an order confirmation): ';streamingDraft=true;}
+          if(typeof data.text==='string')reply.textContent+=data.text;
+        }
+        if(type==='provider_draft_clear' && streamingDraft){reply.textContent='';streamingDraft=false;}
         if(type==='text')reply.textContent+=data.text;
         if(type==='tool_started'){$('trace').append(node('li',data.label+'…'));announce(data.label+'…');}
         if(type==='tool_completed')$('trace').append(node('li',data.label+': '+(data.status==='OK'?'done':data.status==='UNKNOWN'?'outcome unconfirmed':'not completed')));
@@ -2619,6 +2624,10 @@ function providerLabel(provider) {
           const index=state.members.findIndex(member=>member.member_id===change.member_id);
           const describe=items=>items.length?items.map(item=>`${groupDishLabel(item.dish_id)} × ${item.quantity}${item.locked?' (locked)':''}`).join(', '):'none';
           mixedArea.append(node('p',`Participant ${index+1}: ${describe(change.before_items)} → ${describe(change.after_items)}.`,'fine'));
+        }
+        for(const conversion of (review.conversions||[])){
+          const index=state.members.findIndex(member=>member.member_id===conversion.member_id);
+          mixedArea.append(node('p',`Shared selection ${groupDishLabel(conversion.dish_id)} × ${conversion.quantity} becomes participant ${index+1}'s individual selection. Review the revised costs before approval.`,'fine'));
         }
         for(const [label,items] of [['Previous shared',review.before_shared],['Proposed shared',review.after_shared]])for(const item of items)
           mixedArea.append(node('p',`${label}: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise)+' · your weight '+item.my_share.weight+' of '+item.total_weight:''}`,'fine'));

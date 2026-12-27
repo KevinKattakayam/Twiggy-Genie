@@ -4397,6 +4397,27 @@ async def resilient_groq_complete(http, key, model, messages, tools):
     return result
 
 
+async def resilient_groq_stream(http, key, model, messages, tools, on_text, exposed):
+    """Preserve circuit accounting while consuming a streamed provider response."""
+    from backend import provider_resilience
+    try:
+        circuit=provider_resilience.circuit_for('groq',model);lease=circuit.acquire()
+    except provider_resilience.CircuitOpen:
+        raise groq.GroqError('The provider is temporarily unavailable. Review the cart before trying again.',classification='circuit_open') from None
+    try:
+        result=await groq.complete_stream(http,key,model,messages,tools,on_text)
+    except groq.GroqError as error:
+        circuit.failure(lease,error.classification,error.retry_after_seconds)
+        # Never fall back after a provisional response was visible.
+        if exposed[0]:
+            raise groq.GroqError('The response was interrupted. Review the cart before continuing.',classification='stream_interrupted') from None
+        raise
+    except BaseException:
+        circuit.abandon(lease);raise
+    circuit.success(lease)
+    return result
+
+
 async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=frozenset(), workflow_revision=None, workflow_cart_version=None):
     key, model = os.environ.get('GROQ_API_KEY'), os.environ.get('GROQ_MODEL')
     if workflow_action is None and (not key or not model):
@@ -4553,12 +4574,32 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                      bool(os.environ.get('OPENAI_API_KEY')) and bool(os.environ.get('OPENAI_MODEL')))
     async with httpx.AsyncClient(timeout=httpx.Timeout(15, connect=5), follow_redirects=False) as http:
         for _ in range(groq.MAX_TOOL_CALLS + 1):
+            exposed=[False]
             try:
                 if workflow_action is None:
                     from backend import provider_orchestration as orchestration
                     from backend import provider_openai_normalized
+                    # Streaming is opt-in until account-specific Groq streaming
+                    # support has been verified. Structured calls remain whole.
+                    streaming=(os.environ.get('TWIGGY_GROQ_STREAMING')=='1' and active_provider=='groq'
+                               and not tool_failed and not cart_updated and quantity_request is None
+                               and not (execution is not None and execution.observed_token_limit is not None))
+                    queue=asyncio.Queue(maxsize=4);draft=[''];suppress=[False]
+                    async def on_stream_text(part):
+                        if not streaming or suppress[0]:return
+                        draft[0]+=part
+                        # Hold a trailing window to avoid releasing a fragment
+                        # of a consequential claim across chunk boundaries.
+                        if re.search(r'(?i)\b(?:order|purchase|checkout|paid|payment|placed|confirmed|successful|cancelled|canceled|added|removed|updated|changed|completed)\b',draft[0]):
+                            suppress[0]=True;return
+                        if len(draft[0])>160:
+                            chunk=draft[0][:-160];draft[0]=draft[0][-160:]
+                            if chunk:
+                                exposed[0]=True
+                                await queue.put(chunk)
                     primary=orchestration.Adapter('groq',model,frozenset({'structured_tools'}),
-                        lambda:resilient_groq_complete(http,key,model,messages,tools))
+                        lambda:(resilient_groq_stream(http,key,model,messages,tools,on_stream_text,exposed) if streaming else
+                                resilient_groq_complete(http,key,model,messages,tools)))
                     openai_model=os.environ.get('OPENAI_MODEL','')
                     fallback=orchestration.Adapter('openai',openai_model,frozenset({'structured_tools'}),
                         lambda:provider_openai_normalized.complete(http,os.environ.get('OPENAI_API_KEY',''),openai_model,messages,tools))
@@ -4574,12 +4615,35 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                               [primary,fallback] if fallback_openai and (not unsafe_tool_dispatched or reconciled_commit) else [primary])
                     try:
                         if execution is not None:execution.admit_provider_request({'messages':messages,'tools':tools},groq.MAX_COMPLETION_TOKENS)
-                        selected,_,(assistant,usage)=await orchestration.choose(adapters,frozenset({'structured_tools'}),
+                        choice=orchestration.choose(adapters,frozenset({'structured_tools'}),
                             (orchestration.ExecutionState.CONFIRMED_COMMITTED if reconciled_commit else
                              orchestration.ExecutionState.READ_ONLY if total_calls else orchestration.ExecutionState.PRE_MUTATION),
                             provider_budget,tool_dispatched=unsafe_tool_dispatched,reconciled_committed=reconciled_commit,
-                            fallback_errors=(frozenset({'circuit_open'}) if execution is not None and (execution.observed_token_limit is not None or execution.estimated_token_limit is not None) else
+                            fallback_errors=(frozenset() if streaming else frozenset({'circuit_open'}) if execution is not None and (execution.observed_token_limit is not None or execution.estimated_token_limit is not None) else
                                 frozenset({'timeout','connection_failure','provider_server_failure','rate_limit','rate_limit_or_quota','circuit_open'})))
+                        if streaming:
+                            task=asyncio.create_task(choice)
+                            try:
+                                while not task.done() or not queue.empty():
+                                    get=asyncio.create_task(queue.get())
+                                    done,_=await asyncio.wait((task,get),return_when=asyncio.FIRST_COMPLETED)
+                                    if get in done:yield ('provider_draft',{'text':get.result()})
+                                    else:
+                                        get.cancel()
+                                        try:await get
+                                        except asyncio.CancelledError:pass
+                                selected,_,(assistant,usage)=await task
+                            finally:
+                                if not task.done():
+                                    task.cancel()
+                                    try:await task
+                                    except asyncio.CancelledError:pass
+                            if exposed[0]:
+                                yield ('provider_draft_clear',{})
+                                if assistant.get('tool_calls'):
+                                    raise groq.GroqError('The response changed while streaming. No new tool action was started; please try again.',classification='stream_interrupted')
+                        else:
+                            selected,_,(assistant,usage)=await choice
                         if selected=='openai' and reconciled_commit:fallback_after_commit=True
                         active_provider=selected
                     except (orchestration.Exhausted,orchestration.Incompatible,asyncio.TimeoutError):
@@ -4589,6 +4653,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                         'type':'function','function':{'name':'review_meal_basket','arguments':json.dumps({'action':workflow_action})}}]}
                     usage={}
             except groq.GroqError as error:
+                if exposed[0]:yield ('provider_draft_clear',{})
                 diagnostics.emit({'event':'provider_failure','provider':'groq','classification':error.classification,
                                   'http_status':error.http_status,'code':error.code,'retry_after_seconds':error.retry_after_seconds,
                                   'configured_model':diagnostics.model_id(model)})

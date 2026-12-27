@@ -87,7 +87,7 @@ class ContextRecommendationTest(unittest.TestCase):
         rows=assurance.verify(self.db,session,{'context_id':ref['context_id'],'candidate_ids':ref['candidate_ids']},now=now+1)['candidates']
         self.assertEqual(rows[0]['candidate_id'],'synthetic-dish-24')
         self.assertEqual(rows[0]['status'],'VERIFIED')
-        self.assertIn('active context rule',rows[0]['ranking_reason'])
+        self.assertIn('cuisine preference',rows[0]['ranking_reason'])
 
     def test_rain_changes_ranking_only_when_fresh_and_saved_preference_wins(self):
         from backend import recommendation_assurance as assurance, customer_preferences
@@ -104,6 +104,7 @@ class ContextRecommendationTest(unittest.TestCase):
         session['context_ranking_rules']=[{'trigger':'rain','cuisine':'Noodles'}]
         rainy=assurance.verify(self.db,session,proposal,now=now+1)['candidates']
         self.assertEqual(rainy[0]['candidate_id'],'synthetic-dish-24')
+        self.assertIn('provider-reported rain',rainy[0]['ranking_reason'])
         self.assertEqual({x['candidate_id']:x['status'] for x in baseline},
                          {x['candidate_id']:x['status'] for x in rainy})
         customer_preferences.save(self.db,1,{'expected_revision':0,'enabled':True,'cuisines':['South Indian']})

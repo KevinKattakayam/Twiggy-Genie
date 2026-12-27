@@ -73,6 +73,21 @@ class MixedBasketTests(unittest.TestCase):
         with self.assertRaises(groups.GroupConflict):mixed.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
         self.assertTrue(mixed.inspect(self.db,2,self.gid,review,bearer_digest=self.digests[2])['approval_required'])
 
+    def test_identical_review_reuses_existing_approval_and_revocation(self):
+        revision,personal,shared=self.start()
+        first=mixed.propose(self.db,1,self.gid,revision,personal,shared,bearer_digest=self.digests[1])['review_id']
+        mixed.approve(self.db,2,self.gid,first,bearer_digest=self.digests[2])
+        second=mixed.propose(self.db,1,self.gid,revision,personal,shared,bearer_digest=self.digests[1])['review_id']
+        self.assertEqual(first,second)
+        self.assertFalse(mixed.inspect(self.db,2,self.gid,second,bearer_digest=self.digests[2])['approval_required'])
+        mixed.revoke_approval(self.db,2,self.gid,second,bearer_digest=self.digests[2])
+        self.assertTrue(mixed.inspect(self.db,2,self.gid,first,bearer_digest=self.digests[2])['approval_required'])
+        altered=[{**entry,'shares':[dict(share) for share in entry['shares']]} for entry in shared]
+        altered[0]['shares'][0]['weight']=2
+        changed=mixed.propose(self.db,1,self.gid,revision,personal,altered,bearer_digest=self.digests[1])['review_id']
+        self.assertNotEqual(first,changed)
+        self.assertTrue(mixed.inspect(self.db,2,self.gid,changed,bearer_digest=self.digests[2])['approval_required'])
+
     def test_changed_catalog_or_group_stales_review(self):
         revision,personal,shared=self.start()
         review=mixed.propose(self.db,1,self.gid,revision,personal,shared,bearer_digest=self.digests[1])['review_id']

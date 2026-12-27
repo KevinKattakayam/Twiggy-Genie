@@ -342,8 +342,11 @@ def verify(db_path, session, proposal, *, now=None):
                 price=row.get('cart_total_if_added_paise')
                 if preferences['preferred_budget_paise'] is not None and type(price) is int and price<=preferences['preferred_budget_paise']:
                     reasons.append('resulting food subtotal fits your saved preferred budget')
-                if active_context and isinstance(cuisine,str) and any(normalized(cuisine)==normalized(rule['cuisine']) for rule in active_context):
-                    reasons.append('matches an active context rule')
+                if active_context and isinstance(cuisine,str):
+                    matching={rule['trigger'] for rule in active_context if normalized(cuisine)==normalized(rule['cuisine'])}
+                    labels={'breakfast':'breakfast','lunch':'lunch','afternoon':'afternoon',
+                            'dinner':'dinner','late_night':'late-night','rain':'provider-reported rain'}
+                    reasons.extend('matches your '+labels[trigger]+' cuisine preference' for trigger in sorted(matching))
                 if inferred_cuisines and isinstance(cuisine,str) and normalized(cuisine) in inferred_cuisines:
                     reasons.append('matches a cuisine from your eligible order history')
                 if inferred_spice is not None and type(spice) is int and spice==inferred_spice:
