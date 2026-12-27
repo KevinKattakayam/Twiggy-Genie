@@ -257,6 +257,37 @@ def cart(uid,digest,operation_id=None):
         except commerce.Rejected as e:return commerce.cart_for_review(user,conf,items,catalog,e)
 
 
+def fence_cart(uid,digest,operation_id=None):
+    """Fence earlier version-bound edits and optionally tombstone one identity.
+
+    The cart row serializes the check with every writer. A committed operation
+    stays committed; an absent identity becomes permanently non-dispatchable.
+    """
+    if operation_id is not None and (not isinstance(operation_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id)):
+        raise Rejected('Invalid operation identity.')
+    dsn,epoch=_settings()
+    with connection(dsn) as db,transaction(db):
+        _guard(db,epoch);user=_auth(db,uid,digest);_,_,_,catalog=_catalog(db)
+        row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        if not row:raise Rejected('Cart unavailable.')
+        version=int(row[0][0]); status=None
+        if operation_id is not None:
+            old=db.params('SELECT recovery_epoch FROM twiggy_app_v1.cart_operations WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
+            if old:
+                status='COMMITTED' if int(old[0][0])==epoch else 'UNKNOWN'
+            else:
+                prior=db.params('SELECT recovery_epoch FROM twiggy_app_v1.cart_operation_fences_v1 WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
+                if prior and int(prior[0][0])!=epoch:status='UNKNOWN'
+                else:
+                    db.params('INSERT INTO twiggy_app_v1.cart_operation_fences_v1 VALUES($1,$2,$3) ON CONFLICT DO NOTHING',(uid,operation_id,epoch))
+                    status='NOT_COMMITTED'
+        db.params('UPDATE twiggy_app_v1.carts SET version=$2 WHERE user_id=$1',(uid,version+1))
+        conf=_conf(version+1,row[0][1]);items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
+        try:snapshot=commerce.snapshot(user,conf,items,catalog,require_items=False)
+        except commerce.Rejected as error:snapshot=commerce.cart_for_review(user,conf,items,catalog,error)
+        return {'status':status,'cart':snapshot}
+
+
 def add(uid,digest,dish,quantity,operation_id,expected):
     identified=operation_id is not None
     if ((identified and (not isinstance(operation_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id) or type(expected) is not int))
@@ -276,6 +307,8 @@ def add(uid,digest,dish,quantity,operation_id,expected):
             if int(old[0][2])!=epoch:raise Rejected('Operation requires recovery reconciliation.')
             if old[0][0]!=request_hash:raise Rejected('Operation identity conflicts with a prior request.')
             result=json.loads(old[0][1]);result['operation']['replayed']=True;return result
+        fenced=db.params('SELECT recovery_epoch FROM twiggy_app_v1.cart_operation_fences_v1 WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
+        if fenced:raise Rejected('Operation was fenced; start a new reviewed edit.')
         if version!=expected:raise Rejected('Cart version changed.')
         items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
         items[dish]=items.get(dish,0)+quantity
@@ -309,6 +342,8 @@ def edit(uid,digest,dish,quantity,operation,operation_id,expected):
             if int(old[0][2])!=epoch:raise Rejected('Operation requires recovery reconciliation.')
             if old[0][0]!=request_hash:raise Rejected('Operation identity conflicts with a prior request.')
             result=json.loads(old[0][1]);result['operation']['replayed']=True;return result
+        fenced=db.params('SELECT recovery_epoch FROM twiggy_app_v1.cart_operation_fences_v1 WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
+        if fenced:raise Rejected('Operation was fenced; start a new reviewed edit.')
         if version!=expected:raise Rejected('Cart version changed.')
         items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
         if dish not in items:raise Rejected('Dish is not in the cart.')

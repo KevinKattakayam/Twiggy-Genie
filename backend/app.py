@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager, closing
 from hashlib import sha256
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import sqlite3
@@ -272,6 +273,16 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
     """Edit your cart, fence prior versioned edits, or apply an owned reviewed proposal."""
     if postgres_enabled():
         from backend import postgres_app_storage
+        if operation=='fence':
+            if (dish_id or quantity!=1 or operation_id is not None or workflow_id is not None or proposal_id is not None
+                or replace_dish_id is not None or budget_paise is not None or request_allergens is not None or max_eta_minutes is not None
+                or reset_constraints or per_item_budget_paise is not None or clear_per_item_budget or request_diet is not None
+                or spice_required or clear_spice or min_spice_level is not None or max_spice_level is not None):
+                return Result(status='REJECTED',message='Invalid cart fence.')
+            try:
+                fenced=postgres_app_storage.fence_cart(user_for(ctx)['id'],authority_for(ctx))
+                return Result(status='OK',message='Cart fenced against earlier versioned edits.',data=fenced['cart'])
+            except commerce.Rejected as error:return Result(status='REJECTED',message=str(error))
         if operation=='restrict':
             if (dish_id or quantity!=1 or workflow_id is not None or operation_id is not None or proposal_id is not None
                 or replace_dish_id is not None or budget_paise is not None or reset_constraints
@@ -412,7 +423,8 @@ class PrivateAPIResponses:
 
     async def __call__(self, scope, receive, send):
         if (postgres_enabled() and scope['type']=='http' and scope['path'].startswith('/api/genie/')
-                and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout','/api/genie/profile','/api/genie/state')):
+                and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout','/api/genie/profile','/api/genie/state','/api/genie/chat','/api/genie/cart','/api/genie/cart/settle')
+                and not re.fullmatch(r'/api/genie/cart/operations/[A-Za-z0-9_-]{16,80}/reconcile',scope['path'])):
             return await JSONResponse({'detail':'This customer capability is not yet available for PostgreSQL.'},status_code=503)(scope,receive,send)
         if scope['type'] != 'http' or not scope['path'].startswith(('/api/', '/mcp')):
             await self.app(scope, receive, send)
@@ -523,6 +535,39 @@ def postgres_local_order_event(order_id: str, authorization: str | None = Header
         raise HTTPException(status_code=401, detail='Unauthorized') from None
     except ValueError:
         raise HTTPException(status_code=400, detail='Invalid order identity') from None
+
+# Route only supported PostgreSQL customer operations to their dedicated adapter;
+# SQLite continues through its original handlers with unchanged semantics.
+from fastapi import Cookie
+from backend import genie as genie_module
+
+@app.post('/api/genie/chat')
+async def v19_chat(body: genie_module.Chat, request: Request, x_twiggy_request: str | None=Header(default=None), twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.chat(body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.chat(body,request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/cart')
+async def v19_cart(body: genie_module.CartEdit, request: Request, x_twiggy_request: str | None=Header(default=None), twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.edit(body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.edit_cart(body,request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/cart/settle')
+async def v19_settle(body: genie_module.CartSettlement, request: Request, x_twiggy_request: str | None=Header(default=None), twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.settle(body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.settle_cart(body,request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/cart/operations/{operation_id}/reconcile')
+async def v19_reconcile(operation_id: str, request: Request, x_twiggy_request: str | None=Header(default=None), twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.reconcile(operation_id,request,x_twiggy_request,twiggy_session)
+    return await genie_module.reconcile_cart_operation(operation_id,request,x_twiggy_request,twiggy_session)
 
 app.include_router(genie_router)
 app.mount('/assets', StaticFiles(directory=ROOT / 'frontend'), name='assets')
