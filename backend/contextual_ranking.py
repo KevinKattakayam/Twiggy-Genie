@@ -30,7 +30,7 @@ def active_rules(context, rules, *, now=None):
     ``context`` must originate in describe_context, not provider/model output.
     Malformed, stale, revoked or conflicting inputs produce no ranking signal.
     """
-    from backend.contextual_intelligence import _meal_period, MAX_WEATHER_AGE_SECONDS
+    from backend.contextual_intelligence import _meal_period, MAX_WEATHER_AGE_SECONDS, MAX_FUTURE_SKEW_SECONDS
     now=time.time() if now is None else now
     if type(now) not in (int,float) or not math.isfinite(now) or not isinstance(context,dict):return []
     try:
@@ -48,7 +48,7 @@ def active_rules(context, rules, *, now=None):
             valid=datetime.fromisoformat(weather['valid_at'])
             if valid.tzinfo is not None and valid.utcoffset() is not None:
                 weather_age=now-valid.timestamp(); precipitation=weather.get('precipitation_mm'); code=weather.get('weather_code')
-                rain=(0<=weather_age<=MAX_WEATHER_AGE_SECONDS and type(precipitation) in (int,float)
+                rain=(-MAX_FUTURE_SKEW_SECONDS<=weather_age<=MAX_WEATHER_AGE_SECONDS and type(precipitation) in (int,float)
                       and math.isfinite(precipitation) and 0<precipitation<=1000 and type(code) is int and code in RAIN_CODES)
         return [{'trigger':rule.trigger,'cuisine':rule.cuisine.casefold()} for rule in submitted
                 if rule.trigger==current or (rule.trigger=='rain' and rain)]

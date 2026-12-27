@@ -76,7 +76,11 @@ def infer_in_transaction(db,uid,*,now=None):
         ranked=spices.most_common()
         if ranked[0][1]>=2 and (len(ranked)==1 or ranked[0][1]>ranked[1][1]):result['preferred_spice']=ranked[0][0]
     if len(totals)>=2:
-        totals.sort();result['median_food_subtotal_paise']=totals[(len(totals)-1)//2]
+        totals.sort();middle=len(totals)//2
+        # Subtotals are integer paise. For an even sample, round a possible
+        # half-paisa midpoint down rather than invent fractional currency.
+        result['median_food_subtotal_paise']=(totals[middle] if len(totals)%2 else
+                                             (totals[middle-1]+totals[middle])//2)
     return result
 
 

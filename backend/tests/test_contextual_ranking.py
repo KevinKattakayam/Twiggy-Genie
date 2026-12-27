@@ -17,6 +17,18 @@ class ContextRankingTest(unittest.IsolatedAsyncioTestCase):
         data['weather']['weather_code']=61
         data['weather']['status']='STALE'
         self.assertEqual(ranking.active_rules(data,[{'trigger':'rain','cuisine':'Coastal'}],now=now.timestamp()),[])
+
+    async def test_accepted_provider_clock_skew_is_consistent_with_ranking(self):
+        from datetime import timedelta
+        now=datetime(2026,1,2,13,tzinfo=timezone.utc)
+        data=await context.describe_context(timezone_name='UTC',now=now)
+        data['weather']={'status':'FRESH','usable_for_context':True,
+            'valid_at':(now+timedelta(seconds=context.MAX_FUTURE_SKEW_SECONDS)).isoformat(),
+            'precipitation_mm':0.5,'weather_code':61}
+        rules=[{'trigger':'rain','cuisine':'Coastal'}]
+        self.assertEqual(len(ranking.active_rules(data,rules,now=now.timestamp())),1)
+        data['weather']['valid_at']=(now+timedelta(seconds=context.MAX_FUTURE_SKEW_SECONDS+1)).isoformat()
+        self.assertEqual(ranking.active_rules(data,rules,now=now.timestamp()),[])
     async def test_invalid_and_conflicting_context_falls_back(self):
         now=datetime(2026,1,2,13,tzinfo=timezone.utc);data=await context.describe_context(timezone_name='UTC',now=now)
         self.assertEqual(ranking.active_rules(data,[{'trigger':'lunch','cuisine':'Coastal','unexpected':'x'}],now=now.timestamp()),[])

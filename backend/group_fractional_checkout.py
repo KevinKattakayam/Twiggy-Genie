@@ -25,7 +25,7 @@ def _snapshot(catalog,participants,selection):
     quantities=Counter()
     for member in participants:
         for item in member['items']:quantities[item['dish_id']]+=item['quantity']
-    quantities[selection['dish_id']]+=selection['quantity']
+    if selection is not None:quantities[selection['dish_id']]+=selection['quantity']
     if not quantities or any(counts[d]!=1 for d in quantities):raise ValueError('Unknown catalog item')
     items=[]
     for identifier,quantity in sorted(quantities.items()):
@@ -38,7 +38,7 @@ def _snapshot(catalog,participants,selection):
         items.append(item)
     total=sum(i['quantity']*i['unit_price_paise'] for i in items)
     result={'items':items,'total_paise':total,'subtotal_paise':total,'fees':'not modelled',
-            'simulated':True,'group_order':True,'fractional_shared':True}
+            'simulated':True,'group_order':True,'fractional_shared':selection is not None}
     restaurants=sorted({i['restaurant_id'] for i in items})
     if len(restaurants)>1:
         partitions=[]

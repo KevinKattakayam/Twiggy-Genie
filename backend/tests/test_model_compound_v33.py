@@ -31,6 +31,14 @@ class ModelDraftTest(unittest.TestCase):
         wrong={'operations':[{**self.draft['operations'][0],'quantity':3},self.draft['operations'][1]]}
         with self.assertRaises(ValueError):compound_cart.validate_model_draft(self.message,wrong,self.items)
 
+    def test_targetless_portions_budget_cannot_hide_other_requirements(self):
+        from backend import genie
+        self.assertTrue(genie.targetless_portions_with_budget('add 2 portions, keeping the whole order under ₹500'))
+        for message in ('add 2 portions, keeping the whole order under ₹500 but avoid sesame',
+                        'add 2 portions, keeping the whole order under ₹500 vegan',
+                        'add 2 bowls of noodles, keeping the whole order under ₹500'):
+            self.assertFalse(genie.targetless_portions_with_budget(message))
+
     def test_contradictory_actions_and_unrepresented_words_are_rejected(self):
         text='remove Garden Millet Bowl and add one Golden Lentil Millet'
         wrong={'operations':[{'operation':'add','target':'Garden Millet Bowl','quantity':1,'evidence':'remove Garden Millet Bowl'},
@@ -55,6 +63,121 @@ class ModelDraftTest(unittest.TestCase):
 
 
 class ModelCompoundHTTPTest(unittest.TestCase):
+    def test_groq_can_propose_a_complete_review_without_compound_routing_keywords(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory);database=str(path/'catalog.sqlite3')
+            subprocess.run([sys.executable,'-m','tools.import_catalog','--format','json',
+                '--mapping','data/fixtures/independent_catalog/mapping.json',
+                '--restaurants','data/fixtures/independent_catalog/restaurants.json',
+                '--dishes','data/fixtures/independent_catalog/dishes.json',
+                '--source','independent-synthetic-v1','--availability','strict',
+                '--database',database,'--audit',str(path/'audit.json')],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
+            with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+            url=f'http://127.0.0.1:{port}';bootstrap=path/'controlled.py'
+            bootstrap.write_text('''import json,uvicorn\nfrom backend import genie\nasync def fake(http,key,model,messages,tools):\n data={"operations":[{"operation":"add","target":"Golden Lentil Millet","quantity":1,"evidence":"add one Golden Lentil Millet"},{"operation":"add","target":"Garden Millet Bowl","quantity":1,"evidence":"add one Garden Millet Bowl"}]}\n return ({"role":"assistant","content":None,"tool_calls":[{"id":"fixture","type":"function","function":{"name":"review_compound_cart","arguments":json.dumps(data)}}]}, {})\ngenie.resilient_groq_complete=fake\nuvicorn.run("backend.app:app",host="127.0.0.1",port=%d,ws="none",access_log=False)\n'''%port)
+            env={**os.environ,'TWIGGY_DEV_DB':database,'TWIGGY_CATALOG_SOURCE':'independent-synthetic-v1',
+                 'TWIGGY_MCP_URL':url+'/mcp','TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture-only',
+                 'GROQ_MODEL':'fixture-only','NO_PROXY':'127.0.0.1,localhost','PYTHONDONTWRITEBYTECODE':'1'}
+            env['PYTHONPATH']=str(ROOT)+os.pathsep+env.get('PYTHONPATH','')
+            process=subprocess.Popen([sys.executable,str(bootstrap)],cwd=ROOT,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                with httpx.Client(base_url=url,headers={'X-Twiggy-Request':'1'},trust_env=False,timeout=20) as client:
+                    for _ in range(100):
+                        if process.poll() is not None:self.fail('Synthetic server exited')
+                        try:
+                            if client.get('/ready').status_code==200:break
+                        except httpx.HTTPError:pass
+                        time.sleep(.1)
+                    else:self.fail('Synthetic server unavailable')
+                    self.assertEqual(client.post('/api/genie/session',json={'city':'Mysuru','diet':'veg','allergens':['peanut'],'budget':1000}).status_code,200)
+                    before=client.get('/api/genie/state').json()['cart']
+                    message='add one Golden Lentil Millet aur add one Garden Millet Bowl'
+                    response=client.post('/api/genie/chat',json={'message':message})
+                    block=next(x for x in response.text.split('\n\n') if 'event: compound_cart_review' in x)
+                    proposal=json.loads(next(line[6:] for line in block.splitlines() if line.startswith('data: ')))['proposals'][0]
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],before)
+                    self.assertEqual(client.post('/api/genie/proposals/apply',json={'proposal_id':proposal['proposal_id']}).json()['status'],'OK')
+                    state=client.get('/api/genie/state').json()
+                    self.assertEqual({i['dish_id']:i['quantity'] for i in state['cart']['items']},{'ck-103':1,'ck-105':1})
+                    self.assertIsNone(state['order_id'])
+                    rejected=client.post('/api/genie/chat',json={'message':message+' aur add one Golden Lentil Millet'})
+                    self.assertNotIn('event: compound_cart_review',rejected.text)
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],state['cart'])
+                    rejected=client.post('/api/genie/chat',json={'message':message+' without sesame'})
+                    self.assertNotIn('event: compound_cart_review',rejected.text)
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],state['cart'])
+                    self.assertIn('whole order or for each dish',client.post('/api/genie/chat',json={'message':'Under ₹500'}).text)
+                    fenced=client.post('/api/genie/chat',json={'message':message})
+                    self.assertIn('earlier budget',fenced.text);self.assertNotIn('event: compound_cart_review',fenced.text)
+                    self.assertIn('event: budget_review',client.post('/api/genie/chat',json={'message':'total'}).text)
+            finally:
+                process.terminate()
+                try:process.wait(timeout=10)
+                except subprocess.TimeoutExpired:process.kill();process.wait()
+
+    def test_openai_interpretation_reaches_review_and_explicit_apply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory);database=str(path/'catalog.sqlite3')
+            subprocess.run([sys.executable,'-m','tools.import_catalog','--format','json',
+                '--mapping','data/fixtures/independent_catalog/mapping.json',
+                '--restaurants','data/fixtures/independent_catalog/restaurants.json',
+                '--dishes','data/fixtures/independent_catalog/dishes.json',
+                '--source','independent-synthetic-v1','--availability','strict',
+                '--database',database,'--audit',str(path/'audit.json')],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
+            with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+            url=f'http://127.0.0.1:{port}';bootstrap=path/'controlled.py'
+            bootstrap.write_text('''import json,uvicorn\nfrom backend import provider_openai_normalized,genie\nfrom backend.app import app\nasync def fake(http,key,model,messages,tools):\n data={"operations":[{"operation":"set","target":"Golden Lentil Millet","quantity":2,"evidence":"Golden Lentil Millet two set karo"},{"operation":"add","target":"Garden Millet Bowl","quantity":1,"evidence":"add one Garden Millet Bowl"}]}\n return ({"role":"assistant","content":None,"tool_calls":[{"id":"fixture","type":"function","function":{"name":"review_compound_cart","arguments":json.dumps(data)}}]}, {})\nprovider_openai_normalized.complete=fake\n@app.post('/test/expire')\nasync def expire():\n for session in genie.SESSIONS.values():\n  if session.get('pending_budget'):session['pending_budget']['expires_at']=0\n return {}\napp.router.routes.insert(0,app.router.routes.pop())\nuvicorn.run(app,host="127.0.0.1",port=%d,ws="none",access_log=False)\n'''%port)
+            env={**os.environ,'TWIGGY_DEV_DB':database,'TWIGGY_CATALOG_SOURCE':'independent-synthetic-v1',
+                 'TWIGGY_MCP_URL':url+'/mcp','TWIGGY_PROVIDER':'openai','OPENAI_API_KEY':'fixture-only',
+                 'OPENAI_MODEL':'fixture-only','NO_PROXY':'127.0.0.1,localhost','PYTHONDONTWRITEBYTECODE':'1'}
+            env['PYTHONPATH']=str(ROOT)+os.pathsep+env.get('PYTHONPATH','')
+            process=subprocess.Popen([sys.executable,str(bootstrap)],cwd=ROOT,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                with httpx.Client(base_url=url,headers={'X-Twiggy-Request':'1'},trust_env=False,timeout=20) as client:
+                    for _ in range(100):
+                        if process.poll() is not None:self.fail('Synthetic server exited')
+                        try:
+                            if client.get('/ready').status_code==200:break
+                        except httpx.HTTPError:pass
+                        time.sleep(.1)
+                    else:self.fail('Synthetic server unavailable')
+                    self.assertEqual(client.post('/api/genie/session',json={'city':'Mysuru','diet':'veg','allergens':['peanut'],'budget':1000}).status_code,200)
+                    self.assertEqual(client.post('/api/genie/cart',json={'dish_id':'ck-103','quantity':1}).json()['result']['status'],'OK')
+                    before=client.get('/api/genie/state').json()['cart']
+                    message='Golden Lentil Millet two set karo aur add one Garden Millet Bowl'
+                    response=client.post('/api/genie/chat',json={'message':message})
+                    block=next(x for x in response.text.split('\n\n') if 'event: compound_cart_review' in x)
+                    data=json.loads(next(line[6:] for line in block.splitlines() if line.startswith('data: ')))
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],before)
+                    proposal=data['proposals'][0]
+                    self.assertEqual({i['dish_id']:i['quantity'] for i in proposal['review']['snapshot']['items']},{'ck-103':2,'ck-105':1})
+                    result=client.post('/api/genie/proposals/apply',json={'proposal_id':proposal['proposal_id']}).json()
+                    self.assertEqual(result['status'],'OK')
+                    state=client.get('/api/genie/state').json()
+                    self.assertEqual({i['dish_id']:i['quantity'] for i in state['cart']['items']},{'ck-103':2,'ck-105':1})
+                    self.assertIsNone(state['order_id'])
+                    omitted=client.post('/api/genie/chat',json={'message':message+' aur add one Golden Lentil Millet'})
+                    self.assertNotIn('event: compound_cart_review',omitted.text)
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],state['cart'])
+                    omitted=client.post('/api/genie/chat',json={'message':message+' and avoid sesame'})
+                    self.assertNotIn('event: compound_cart_review',omitted.text)
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],state['cart'])
+                    with httpx.Client(base_url=url,headers={'X-Twiggy-Request':'1'},trust_env=False,timeout=20) as other:
+                        self.assertEqual(other.post('/api/genie/session',json={'city':'Mysuru','diet':'veg','allergens':['peanut'],'budget':1000}).status_code,200)
+                        self.assertIn('whole order or for each dish',other.post('/api/genie/chat',json={'message':'Under ₹300'}).text)
+                        fenced=other.post('/api/genie/chat',json={'message':message})
+                        self.assertIn('earlier budget',fenced.text);self.assertNotIn('event: compound_cart_review',fenced.text)
+                        self.assertIn('event: budget_review',other.post('/api/genie/chat',json={'message':'total'}).text)
+                        other.post('/api/genie/chat',json={'message':'Under ₹300'})
+                        other.post('/test/expire')
+                        expired=other.post('/api/genie/chat',json={'message':message})
+                        self.assertIn('expired or the cart changed',expired.text)
+                        self.assertNotIn('event: compound_cart_review',expired.text)
+            finally:
+                process.terminate()
+                try:process.wait(timeout=10)
+                except subprocess.TimeoutExpired:process.kill();process.wait()
+
     def test_review_then_apply_with_unfamiliar_catalog(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory); database=str(path/'catalog.sqlite3')
@@ -86,6 +209,14 @@ class ModelCompoundHTTPTest(unittest.TestCase):
                     self.assertEqual(client.post('/api/genie/cart',json={'dish_id':'ck-103','quantity':1}).json()['result']['status'],'OK')
                     before=client.get('/api/genie/state').json()['cart']
                     text='make it two and add one Garden Millet Bowl'
+                    # A sole cart item alone does not establish what "it"
+                    # refers to. A verified, explicitly named prior turn does.
+                    unbound=client.post('/api/genie/chat',json={'message':text})
+                    self.assertNotIn('event: compound_cart_review',unbound.text)
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],before)
+                    named=client.post('/api/genie/chat',json={'message':'make Golden Lentil Millet one'})
+                    self.assertIn('Updated',named.text)
+                    before=client.get('/api/genie/state').json()['cart']
                     response=client.post('/api/genie/chat',json={'message':text})
                     block=next(x for x in response.text.split('\n\n') if 'event: compound_cart_review' in x)
                     data=json.loads(next(line[6:] for line in block.splitlines() if line.startswith('data: ')))

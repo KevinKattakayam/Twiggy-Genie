@@ -102,13 +102,13 @@ def _change_personal(db,group_id,before,after):
                       (group_id,old['user_id'],old['selection_revision'])).rowcount!=1:raise groups.GroupConflict('Participant changed.')
 
 
-def _shared_items(previous, requested):
+def _shared_items(previous, requested,*,allow_empty=False):
     if not previous:raise groups.GroupConflict('An active shared basket is required.')
     try:
         saved=json.loads(previous[1]); old=saved['items'] if saved.get('schema')==basket.SCHEMA else [{**saved,'selection_id':previous[0]}]
         old_ids={item['selection_id'] for item in old}
     except (KeyError,TypeError,ValueError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
-    if not isinstance(requested,list) or not 1<=len(requested)<=20:raise groups.GroupConflict('Invalid shared selections.')
+    if not isinstance(requested,list) or len(requested)>20 or (not requested and not allow_empty):raise groups.GroupConflict('Invalid shared selections.')
     result=[]
     for item in requested:
         if not isinstance(item,dict) or not isinstance(item.get('selection_id'),str) or item['selection_id'] not in old_ids:
@@ -127,7 +127,7 @@ def _candidate(db,host,group_id,revision,before,after,items,previous):
     db.execute('SAVEPOINT mixed_candidate')
     try:
         _change_personal(db,group_id,before,after)
-        result=basket._compute(db,host,group_id,revision,items)
+        result=basket._compute(db,host,group_id,revision,items,allow_empty=not items)
         # Run the separate checkout verifier against the complete hypothetical
         # candidate inside this savepoint. These placeholder approvals exist
         # only for validation and are rolled back with the candidate state.
@@ -151,7 +151,7 @@ def _candidate(db,host,group_id,revision,before,after,items,previous):
 def _payload(db,host,group_id,revision,personal,items,*,departure_member_id=None):
     groups._group(db,host,group_id,revision,host=True)
     members=_members(db,group_id);before=_personal(db,group_id,members);after=_desired(before,personal)
-    previous=basket._active(db,group_id);items=_shared_items(previous,items)
+    previous=basket._active(db,group_id);items=_shared_items(previous,items,allow_empty=departure_member_id is not None)
     candidate=_candidate(db,host,group_id,revision,before,after,items,previous)
     try: old=json.loads(previous[1]);old_items=old['items'] if old.get('schema')==basket.SCHEMA else [{**old,'selection_id':previous[0]}]
     except (ValueError,KeyError,TypeError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
@@ -372,9 +372,9 @@ def departure_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             return {'status':'NO_REALLOCATION_REQUIRED','checkout_authorization':'NOT_GRANTED'}
         base=[{**item,'shares':[dict(share) for share in item['shares'] if share['member_id']!=member_id]} for item in requests]
         converted=[item for item in base if len(item['shares'])==1]
-        if any(len(item['shares'])<1 for item in base) or (converted and len(converted)==len(base)):
+        if any(len(item['shares'])<1 for item in base):
             return {'status':'NEEDS_CUSTOMER_DECISION','reason':'fewer_than_two_shared_owners',
-                    'message':'At least one shared selection must remain. Review this basket explicitly before departure.',
+                    'message':'A shared selection has no remaining owner. Review this basket explicitly before departure.',
                     'checkout_authorization':'NOT_GRANTED'}
         # Conversion may not destroy any participant's shared lock. Their
         # owner must release it explicitly before a new review is requested.
@@ -505,7 +505,7 @@ def apply(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         wanted={(x['member_id'],x['user_id'],x['selection_revision'],row[3]) for x in payload['before_personal']}
         if set(approved)!=wanted:raise groups.GroupConflict('Every participant must approve the exact mixed basket.')
         _change_personal(db,group_id,payload['before_personal'],payload['after_personal'])
-        candidate=basket._compute(db,uid,group_id,row[1],basket._request_items(payload['candidate']['items']))
+        candidate=basket._compute(db,uid,group_id,row[1],basket._request_items(payload['candidate']['items']),allow_empty=payload['candidate'].get('individual_only') is True)
         if candidate!=payload['candidate']:raise groups.GroupConflict('Candidate changed. Review again.')
         old=basket._active(db,group_id)
         if not old or old[0]!=payload['previous']['selection_id'] or sha256(old[1].encode()).hexdigest()!=payload['previous']['digest']:
@@ -522,8 +522,8 @@ def apply(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         db.execute('UPDATE group_fractional_selections_v1 SET active=0 WHERE selection_id=? AND group_id=? AND active=1',(old[0],group_id))
         if db.execute("UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=? AND revision=? AND state='ACTIVE'",(group_id,row[1])).rowcount!=1:
             raise groups.GroupConflict('Group changed.')
-        newrev=row[1]+1;computed=basket._compute(db,uid,group_id,newrev,basket._request_items(candidate['items']))
-        if any(computed.get(k)!=candidate.get(k) for k in ('items','personal_items','personal_subtotal_paise','total_paise','locks')):
+        newrev=row[1]+1;computed=basket._compute(db,uid,group_id,newrev,basket._request_items(candidate['items']),allow_empty=candidate.get('individual_only') is True)
+        if any(computed.get(k)!=candidate.get(k) for k in ('items','personal_items','personal_subtotal_paise','total_paise','locks','individual_only')):
             raise groups.GroupConflict('Basket changed. Review again.')
         bid=secrets.token_urlsafe(24)
         db.execute('INSERT INTO group_fractional_selections_v1(selection_id,group_id,review_id,group_revision,quote_json,created_at) VALUES(?,?,?,?,?,?)',
@@ -555,7 +555,7 @@ def verify_committed(db,group_id,basket_id,review_id,quote):
         if (payload['schema']!=SCHEMA or payload['group_id']!=group_id or basket.digest(payload)!=row[2] or row[3]!='COMMITTED'
             or row[4]!=payload['group_revision']+1 or len(before)!=len(after)):
             return False
-        if any(payload['candidate'].get(key)!=quote.get(key) for key in ('items','personal_items','personal_subtotal_paise','total_paise','locks')):return False
+        if any(payload['candidate'].get(key)!=quote.get(key) for key in ('items','personal_items','personal_subtotal_paise','total_paise','locks','individual_only')):return False
         expected={(entry['member_id'],entry['user_id'],entry['selection_revision'],row[2]) for entry in before}
         actual=set(db.execute('SELECT member_id,user_id,selection_revision,payload_sha256 FROM group_mixed_approvals_v1 WHERE review_id=?',(row[0],)).fetchall())
         if actual!=expected:return False

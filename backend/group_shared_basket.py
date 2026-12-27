@@ -35,9 +35,9 @@ def _locks_match(locks,items,members):
             or share['weight']!=lock['weight'] or share['cost_paise']!=lock['cost_paise']):return False
     return True
 
-def _compute(db,uid,group_id,revision,items):
+def _compute(db,uid,group_id,revision,items,*,allow_empty=False):
     group=groups._group(db,uid,group_id,revision,host=True)
-    if not isinstance(items,list) or not 1<=len(items)<=20:raise groups.GroupConflict('Choose one to twenty shared selections.')
+    if not isinstance(items,list) or len(items)>20 or (not items and not allow_empty):raise groups.GroupConflict('Choose one to twenty shared selections.')
     normalized=[];ids=set();members=db.execute('SELECT user_id,member_id,budget_paise FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall()
     totals=Counter();restaurants=set();bindings=None;personal_total=0;personal_counts=Counter()
     for item in items:
@@ -53,11 +53,11 @@ def _compute(db,uid,group_id,revision,items):
             'unit_price_paise':quote['unit_price_paise'],'subtotal_paise':quote['subtotal_paise'],'shares':quote['shares']})
         for cost in quote['shares']:totals[cost['member_id']]+=cost['cost_paise']
     catalog=commerce.catalog(db);counts=Counter(d['id'] for r in catalog for d in r['dishes']);index={d['id']:(r,d) for r in catalog for d in r['dishes']}
-    total=personal_total+sum(i['subtotal_paise'] for i in normalized)
     physical=sum(i['quantity'] for i in normalized)
     for user_id,member_id,member_budget in members:
         selected=db.execute('SELECT dish_id,quantity FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,user_id)).fetchall()
         if any(counts[did]!=1 for did,_ in selected):raise groups.GroupConflict('Catalog facts unavailable.')
+        if any(type(index[d][1].get('price_paise')) is not int or index[d][1]['price_paise']<0 for d,_ in selected):raise groups.GroupConflict('Catalog prices unavailable.')
         physical+=sum(q for _,q in selected);own_cost=sum(index[d][1]['price_paise']*q for d,q in selected)
         personal_counts.update(dict(selected))
         restaurants.update(index[d][0]['id'] for d,_ in selected)
@@ -65,10 +65,20 @@ def _compute(db,uid,group_id,revision,items):
         if own['revision']:
             state,_=groups._validated_requirements(own['values'],own['revision']);effective=request_intelligence.compose(user,conf,state)
             if effective['status']!='READY' or effective['quantity'] is not None:raise groups.GroupConflict('Participant requirements need review.')
+            levels={'nonveg':0,'eggetarian':1,'veg':2,'jain':3}
+            if effective['diet_requirements']:conf['request_diet']=max(effective['diet_requirements'],key=lambda x:levels[x])
+            conf['request_allergens']=effective['allergens']
             for field in ('budget_paise','per_item_budget_paise','min_spice_level','max_spice_level','max_eta_minutes'):conf[field]=effective[field]
         budget=conf['budget_paise'] if conf['budget_paise'] is not None else user['budget']*100
         if member_budget is not None:budget=min(budget,member_budget)
         if own_cost+totals[member_id]>budget:raise groups.GroupConflict('A participant budget would be exceeded.')
+        if not normalized:
+            from backend import allocation_verifier
+            if selected and allocation_verifier.verify(user,{**conf,'budget_paise':10**15},catalog,
+                [{'quantity':q,'requirements':{}} for _,q in selected],[d for d,_ in selected],
+                allow_multiple_restaurants=groups.multiple_restaurants(db,group_id))['status']!='VERIFIED':
+                raise groups.GroupConflict('Personal selections need current verification.')
+            personal_total+=own_cost
     for item in normalized:
         if counts[item['dish_id']]!=1:raise groups.GroupConflict('Catalog facts unavailable.')
         restaurants.add(index[item['dish_id']][0]['id'])
@@ -76,12 +86,19 @@ def _compute(db,uid,group_id,revision,items):
     if not _locks_match(locks,normalized,members):raise groups.GroupConflict('A locked shared selection or cost would change. Ask its owner to unlock it.')
     if physical>20:raise groups.GroupConflict('The basket exceeds the twenty purchased-unit limit.')
     if len(restaurants)>1 and not groups.multiple_restaurants(db,group_id):raise groups.GroupConflict('Multiple restaurants are not enabled.')
+    if not normalized and physical==0:raise groups.GroupConflict('A basket needs at least one selection.')
+    total=personal_total+sum(i['subtotal_paise'] for i in normalized)
     if group[2] is not None and total>group[2]:raise groups.GroupConflict('The shared budget would be exceeded.')
     personal_items=[{'dish_id':dish,'quantity':qty,'subtotal_paise':index[dish][1]['price_paise']*qty}
                     for dish,qty in sorted(personal_counts.items())]
     if sum(item['subtotal_paise'] for item in personal_items)!=personal_total:raise groups.GroupConflict('Personal items changed.')
     result={'schema':SCHEMA,'items':sorted(normalized,key=lambda x:x['selection_id']),'bindings':bindings,
             'personal_items':personal_items,'personal_subtotal_paise':personal_total,'total_paise':total}
+    if not normalized:
+        from backend import group_allocation_verifier,group_proposals
+        result['bindings']={**group_allocation_verifier.current_bindings(db,uid,group_id,revision),
+                            'account_fingerprint':group_proposals._fingerprint(db,group_id)}
+        result['individual_only']=True
     if locks:result['locks']=locks
     return result
 
@@ -145,7 +162,7 @@ def rereview_current(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             items=_request_items(saved['items'])
             current={member for member, in db.execute('SELECT member_id FROM collaborative_members_v1 WHERE group_id=?',(group_id,))}
             if any(share['member_id'] not in current for item in items for share in item['shares']):raise ValueError()
-            computed=_compute(db,uid,group_id,revision,items)
+            computed=_compute(db,uid,group_id,revision,items,allow_empty=saved.get('individual_only') is True)
         except (ValueError,TypeError,KeyError,groups.GroupConflict):
             raise groups.GroupConflict('The saved basket needs explicit repair before review.') from None
         return _create_review(db,uid,group_id,revision,previous,computed,stamp)
@@ -269,7 +286,7 @@ def _review(db,uid,group_id,review_id,now,host=False):
         prior=_active(db,group_id)
         expected={'selection_id':prior[0],'digest':sha256(prior[1].encode()).hexdigest()} if prior else None
         if payload['previous']!=expected:raise ValueError()
-        calculated=_compute(db,row[0],group_id,row[1],_request_items(payload['basket']['items']))
+        calculated=_compute(db,row[0],group_id,row[1],_request_items(payload['basket']['items']),allow_empty=payload['basket'].get('individual_only') is True)
         if calculated!=payload['basket']:raise ValueError()
         return member,row,payload
     except (TypeError,ValueError,KeyError,groups.GroupConflict):raise groups.GroupConflict('Basket review is stale.') from None
@@ -328,8 +345,8 @@ def apply(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         prior=_active(db,group_id)
         if prior:db.execute('UPDATE group_fractional_selections_v1 SET active=0 WHERE selection_id=? AND group_id=? AND active=1',(prior[0],group_id))
         if db.execute("UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=? AND revision=? AND state='ACTIVE'",(group_id,row[1])).rowcount!=1:raise groups.GroupConflict('Group changed.')
-        newrev=row[1]+1;computed=_compute(db,uid,group_id,newrev,_request_items(payload['basket']['items']))
-        for key in ('items','personal_items','personal_subtotal_paise','total_paise','locks'):
+        newrev=row[1]+1;computed=_compute(db,uid,group_id,newrev,_request_items(payload['basket']['items']),allow_empty=payload['basket'].get('individual_only') is True)
+        for key in ('items','personal_items','personal_subtotal_paise','total_paise','locks','individual_only'):
             if computed.get(key)!=payload['basket'].get(key):raise groups.GroupConflict('Basket changed. Review again.')
         basket_id=secrets.token_urlsafe(24)
         db.execute('INSERT INTO group_fractional_selections_v1(selection_id,group_id,review_id,group_revision,quote_json,created_at) VALUES(?,?,?,?,?,?)',(basket_id,group_id,review_id,newrev,canonical(computed),stamp))
@@ -353,8 +370,8 @@ def capture(db,uid,group_id,revision,row,quote,now):
     try:
         payload=json.loads(review[1])
         if payload['schema']!=SCHEMA or digest(payload)!=review[0]:raise ValueError()
-        if any(payload['basket'].get(k)!=quote.get(k) for k in ('items','personal_items','personal_subtotal_paise','total_paise','locks')):raise ValueError()
-        if _compute(db,uid,group_id,revision,_request_items(quote['items']))!=quote:raise ValueError()
+        if any(payload['basket'].get(k)!=quote.get(k) for k in ('items','personal_items','personal_subtotal_paise','total_paise','locks','individual_only')):raise ValueError()
+        if _compute(db,uid,group_id,revision,_request_items(quote['items']),allow_empty=quote.get('individual_only') is True)!=quote:raise ValueError()
         prior=payload['previous']
         if prior:
             old=db.execute('SELECT quote_json FROM group_fractional_selections_v1 WHERE group_id=? AND selection_id=? AND active=0',(group_id,prior['selection_id'])).fetchone()
@@ -385,6 +402,7 @@ def capture(db,uid,group_id,revision,row,quote,now):
     evidence={'version':2,'group_id':group_id,'selection_id':row[0],'group_revision':revision,'bindings':quote['bindings'],
         'shared_budget_paise':group[2],'allow_multiple_restaurants':groups.multiple_restaurants(db,group_id),
         'participants':members,'catalog':catalog,'selections':quote['items'],'approvals':approvals}
+    if quote.get('individual_only') is True:evidence['individual_only']=True
     if quote.get('locks'):evidence['locks']=quote['locks']
     evidence['snapshot']=snapshot(catalog,members,quote['items'])
     if evidence['snapshot']['total_paise']!=quote['total_paise'] or not verify(evidence):raise groups.GroupConflict('Combined basket could not be verified.')
@@ -394,6 +412,7 @@ def snapshot(catalog,participants,selections):
     from backend import group_fractional_checkout as checkout
     # The existing snapshot derives authoritative dish facts and restaurant
     # partitions; represent all shared quantities as synthetic personal items.
+    if not selections:return checkout._snapshot(catalog,participants,None)
     synthetic={'items':[{'dish_id':i['dish_id'],'quantity':i['quantity']} for i in selections[1:]]}
     return checkout._snapshot(catalog,[*participants,synthetic],selections[0])
 
@@ -402,7 +421,7 @@ def verify(e):
     try:
         if e['version']!=2 or type(e['allow_multiple_restaurants']) is not bool:return False
         people=e['participants'];selections=e['selections'];catalog=e['catalog']
-        if not 1<=len(people)<=20 or not 1<=len(selections)<=20:return False
+        if not 1<=len(people)<=20 or len(selections)>20 or (not selections and e.get('individual_only') is not True):return False
         if len({m['member_id'] for m in people})!=len(people) or len({m['user_id'] for m in people})!=len(people):return False
         locks=e.get('locks',[])
         if (not isinstance(locks,list) or len({(x['selection_id'],x['member_id']) for x in locks})!=len(locks)
@@ -474,6 +493,7 @@ def inspect_active(path,uid,group_id,*,bearer_digest=None,now=None):
             items.append({'selection_id':item['selection_id'],'dish_id':item['dish_id'],'quantity':item['quantity'],'subtotal_paise':item['subtotal_paise'],'my_share':own,
                           'my_lock':any(lock['member_id']==member[0] for lock in relevant),'lock_count':len(relevant)})
         return {'status':'ACTIVE' if valid else 'STALE','basket_id':row[0],'group_revision':row[2],'items':items,'total_paise':quote['total_paise'],
+                'individual_only':quote.get('individual_only') is True,
                 'facts':'CURRENTLY_VERIFIED' if valid else 'HISTORICAL_REVIEW_REQUIRED'}
 
 

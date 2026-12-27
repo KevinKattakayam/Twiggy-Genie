@@ -30,7 +30,7 @@ class ContextHTTPTest(unittest.TestCase):
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
             base=f'http://127.0.0.1:{port}'
-            weather_patch='' if live else '''from datetime import datetime,timezone\nfrom backend import contextual_intelligence as c\nasync def fake(self,latitude,longitude):\n return c.WeatherEvidence("controlled-provider",datetime.now(timezone.utc),18.,1.,61)\nc.OpenMeteoWeather.current=fake\n'''
+            weather_patch='' if live else '''from datetime import datetime,timedelta,timezone\nfrom backend import contextual_intelligence as c\nasync def fake(self,latitude,longitude):\n return c.WeatherEvidence("controlled-provider",datetime.now(timezone.utc)+timedelta(seconds=30),18.,1.,61)\nc.OpenMeteoWeather.current=fake\n'''
             bootstrap.write_text('import uvicorn\n'+weather_patch+'uvicorn.run("backend.app:app",host="127.0.0.1",port=%d,ws="none",access_log=False)\n'%port)
             env={**os.environ,'TWIGGY_DEV_DB':database,'TWIGGY_PROVIDER':'demo','TWIGGY_MCP_URL':base+'/mcp',
                  'TWIGGY_WEATHER_OPEN_METEO_ENABLED':'1','NO_PROXY':'127.0.0.1,localhost'}

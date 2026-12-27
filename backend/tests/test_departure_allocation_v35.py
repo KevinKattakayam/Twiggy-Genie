@@ -43,14 +43,46 @@ class DepartureAllocationTest(unittest.TestCase):
         mixed.approve(self.db,3,self.gid,rid,bearer_digest=self.digests[3])
         self.assertEqual(mixed.apply(self.db,1,self.gid,rid,bearer_digest=self.digests[1])['status'],'APPLIED')
 
-    def test_departure_does_not_silently_drop_single_remaining_owner(self):
+    def test_departure_converts_final_shared_selection_only_after_unanimous_review(self):
         revision,selection=self._activate((2,3))
         before=basket.inspect_active(self.db,1,self.gid,bearer_digest=self.digests[1])
         result=mixed.departure_repair(self.db,2,self.gid,revision,bearer_digest=self.digests[2])
-        self.assertEqual((result['status'],result['reason']),('NEEDS_CUSTOMER_DECISION','fewer_than_two_shared_owners'))
+        self.assertEqual(result['status'],'PREPARED',result)
         current=basket.inspect_active(self.db,1,self.gid,bearer_digest=self.digests[1])
         self.assertEqual(current['items'][0]['selection_id'],selection)
         self.assertEqual(current,before)
+        rid=result['alternatives'][0]['review_id']
+        views=[mixed.inspect(self.db,uid,self.gid,rid,bearer_digest=self.digests[uid]) for uid in (1,2,3)]
+        self.assertEqual(views[2]['conversions'][0]['selection_id'],selection)
+        self.assertEqual(views[2]['after_personal'],[{'dish_id':'d1','quantity':1,'locked':False}])
+        self.assertEqual(sum(v['my_after_paise'] for v in views),views[0]['total_paise'])
+        with self.assertRaises(groups.GroupConflict):groups.leave_reviewed(self.db,2,self.gid,revision,bearer_digest=self.digests[2])
+        for uid in (1,2):mixed.approve(self.db,uid,self.gid,rid,bearer_digest=self.digests[uid])
+        with self.assertRaises(groups.GroupConflict):mixed.apply(self.db,1,self.gid,rid,bearer_digest=self.digests[1])
+        mixed.approve(self.db,3,self.gid,rid,bearer_digest=self.digests[3])
+        revision=mixed.apply(self.db,1,self.gid,rid,bearer_digest=self.digests[1])['group_revision']
+        revision=groups.leave_reviewed(self.db,2,self.gid,revision,bearer_digest=self.digests[2])['group_revision']
+        fresh=basket.rereview_current(self.db,1,self.gid,revision,bearer_digest=self.digests[1])['review_id']
+        for uid in (1,3):basket.approve(self.db,uid,self.gid,fresh,bearer_digest=self.digests[uid])
+        revision=basket.apply(self.db,1,self.gid,fresh,bearer_digest=self.digests[1])['group_revision']
+        from backend import group_fractional_checkout as checkout
+        from backend.tests import test_group_checkout_v7 as checkout_fixture
+        draft=checkout.preview(self.db,1,checkout_fixture.TOKENS[1],checkout_fixture.SESSION,self.gid,revision)
+        self.assertEqual(draft['snapshot']['items'][0]['quantity'],1)
+        self.assertFalse(draft['snapshot']['fractional_shared'])
+        self.assertEqual(checkout.approve(self.db,1,checkout_fixture.TOKENS[1],checkout_fixture.SESSION,
+                                          self.gid,draft['checkout_id'],'order')['status'],'COMMITTED')
+
+    def test_final_conversion_respects_lock_and_remaining_owner_budget(self):
+        revision,selection=self._activate((2,3))
+        revision=basket.set_lock(self.db,3,self.gid,revision,selection,True,bearer_digest=self.digests[3])['group_revision']
+        with self.assertRaises(groups.GroupConflict):mixed.departure_repair(self.db,2,self.gid,revision,bearer_digest=self.digests[2])
+        revision=basket.set_lock(self.db,3,self.gid,revision,selection,False,bearer_digest=self.digests[3])['group_revision']
+        revision=groups.set_budget(self.db,3,self.gid,revision,100,bearer_digest=self.digests[3])['revision']
+        result=mixed.departure_repair(self.db,2,self.gid,revision,bearer_digest=self.digests[2])
+        self.assertEqual(result['status'],'NEEDS_CUSTOMER_DECISION')
+        self.assertEqual(result['alternatives'],[])
+        self.assertEqual(basket.inspect_active(self.db,3,self.gid,bearer_digest=self.digests[3])['items'][0]['selection_id'],selection)
 
     def test_departing_owner_must_release_own_lock(self):
         revision,selection=self._activate((1,2,3))

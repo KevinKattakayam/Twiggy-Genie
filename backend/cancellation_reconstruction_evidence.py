@@ -83,15 +83,20 @@ def capture(db,uid,operation,workflow,order,before,cancelled_at):
         gap={'schema_version':1,'user_id':uid,'operation_id':operation,
              'coverage':'ORDER_ABSENT_FROM_BACKUP','before':{'binding':binding,'backup_sha256':policy[1]}}
         _validate_gap(gap)
-        db.execute('INSERT INTO cancel_reconstruction_evidence_v1(user_id,operation_id,payload,payload_sha256) VALUES(?,?,?,?)',
-                   (uid,operation,_canonical(gap),_digest(gap)))
+        cursor=db.execute('INSERT INTO cancel_reconstruction_evidence_v1(user_id,operation_id,payload,payload_sha256) VALUES(?,?,?,?)',
+                          (uid,operation,_canonical(gap),_digest(gap)))
+        from backend import ordered_reconstruction
+        ordered_reconstruction.capture(db,'cancellation',cursor.lastrowid,_id(uid,operation),_digest(gap),gap['before'],True)
         return
     body={'schema_version':1,'user_id':uid,'operation_id':operation,'workflow':workflow,'order_id':order,
           'request_hash':order_cancel_journal._fingerprint(workflow,order),'event_id':event[0],
           'before':{'binding':binding,'backup_sha256':policy[1],'placed_at':before[2]},'cancelled_at':cancelled_at}
     _validate(body)
-    db.execute('INSERT INTO cancel_reconstruction_evidence_v1(user_id,operation_id,payload,payload_sha256) VALUES(?,?,?,?)',
-               (uid,operation,_canonical(body),_digest(body)))
+    cursor=db.execute('INSERT INTO cancel_reconstruction_evidence_v1(user_id,operation_id,payload,payload_sha256) VALUES(?,?,?,?)',
+                      (uid,operation,_canonical(body),_digest(body)))
+    from backend import ordered_reconstruction
+    ordered_reconstruction.capture(db,'cancellation',cursor.lastrowid,_id(uid,operation),_digest(body),
+                                   {'binding':binding,'backup_sha256':policy[1]},False)
 
 
 def _validate_gap(body):

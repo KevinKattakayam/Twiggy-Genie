@@ -36,10 +36,26 @@ class LearnedPreferencesTest(unittest.TestCase):
         with closing(connect(self.db)) as db: result=learn.infer_in_transaction(db,1,now=400)
         self.assertEqual(result['frequent_cuisines'],[{'cuisine':'south indian','order_count':2}])
         self.assertEqual(result['preferred_spice'],2)
-        self.assertEqual(result['median_food_subtotal_paise'],15000)
+        self.assertEqual(result['median_food_subtotal_paise'],18000)
         learn.change(self.db,1,1,False,now=410)
         with closing(connect(self.db)) as db: result=learn.infer_in_transaction(db,1,now=420)
         self.assertEqual((result['frequent_cuisines'],result['preferred_spice'],result['median_food_subtotal_paise']),([],None,None))
+
+    def test_even_history_median_changes_verified_recommendation_order(self):
+        import time
+        now=time.time();learn.change(self.db,1,0,True,now=now-400)
+        self.order(1,'budget-a','ck-103',now-300,total=15000)
+        self.order(1,'budget-b','ck-105',now-290,total=21000)
+        results={'restaurants':[{'id':'v-21','matching_dishes':[{'id':x} for x in ('ck-103','ck-105')]}]}
+        session={'uid':1};ref=assurance.issue(self.db,session,results,now=now)
+        request={'context_id':ref['context_id'],'candidate_ids':ref['candidate_ids']}
+        ranked=assurance.verify(self.db,session,request,now=now+1)['candidates']
+        self.assertEqual(ranked[0]['candidate_id'],'ck-105')
+        self.assertIn('historical median',ranked[0]['ranking_reason'])
+        self.assertTrue(all(row['status']=='VERIFIED' for row in ranked))
+        learn.change(self.db,1,1,False,now=now+2)
+        withdrawn=assurance.verify(self.db,session,request,now=now+3)['candidates']
+        self.assertEqual(withdrawn[0]['candidate_id'],'ck-103')
 
     def test_conflicting_spice_evidence_remains_unknown(self):
         learn.change(self.db,1,0,True,now=100)

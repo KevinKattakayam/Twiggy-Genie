@@ -2518,6 +2518,7 @@ function providerLabel(provider) {
       if(scope!==currentCartScope)return;basketArea.replaceChildren();
       if(!['ACTIVE','STALE'].includes(value.status)||!Array.isArray(value.items)){basketArea.append(node('p',value.status==='STALE'?'Shared basket needs a new review.':'No combined shared basket is active.','fine'));return;}
       basketArea.append(node('p',`${value.status==='STALE'?'Historical total; current facts need review: ':'Combined basket total '}${money(value.total_paise)}.`));
+      if(value.individual_only)basketArea.append(node('p','All remaining selections are individual. Review the revised group basket before checkout.','fine'));
       for(const item of value.items){basketArea.append(node('p',`${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}${item.lock_count?' · '+item.lock_count+' participant lock(s)':''}`,'fine'));
         if(item.my_share){const lock=node('button',`${item.my_lock?'Unlock':'Lock'} my share of ${groupDishLabel(item.dish_id)}`,'secondary');lock.type='button';
           lock.disabled=!item.my_lock&&value.status!=='ACTIVE';lock.onclick=async()=>{lock.disabled=true;try{
@@ -2542,8 +2543,8 @@ function providerLabel(provider) {
               if(target)target.click();else announce('This review is no longer available.');};choices.append(choice);});basketArea.append(choices);
             announce('Repair choices are ready for review.');
           }else announce(result.message||'No verified repair found.');
-        }catch(_){announce('Repair could not be checked. Refresh the group and review its requirements.');}finally{repair.disabled=false;}};basketArea.append(repair);
-        const remove=node('button','Remove combined shared basket','secondary');remove.type='button';remove.onclick=async()=>{try{
+        }catch(_){announce('Repair could not be checked. Refresh the group and review its requirements.');}finally{repair.disabled=false;}};if(!value.individual_only)basketArea.append(repair);
+        const remove=node('button',value.individual_only?'Retire this basket review':'Remove combined shared basket','secondary');remove.type='button';remove.onclick=async()=>{try{
           await post(`groups/${encodeURIComponent(state.group_id)}/shared-dish/selection/${encodeURIComponent(value.basket_id)}/remove`,{expected_revision:groupState.revision});await showGroup(state.group_id);
         }catch(_){announce('Could not remove the basket. Refresh and review.');}};basketArea.append(remove);
         const preview=node('button','Review combined simulated checkout','secondary');preview.type='button';preview.disabled=value.status!=='ACTIVE';preview.onclick=async()=>{try{
