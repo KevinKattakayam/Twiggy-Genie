@@ -870,6 +870,39 @@ function providerLabel(provider) {
       catch(_){announce('The review could not be declined. Check the order.');}finally{decline.disabled=false;}};
     card.append(accept,decline,saveCartReviewButton(proposal,'conversational_requirements',scope));root.append(card);accept.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
   }
+  function showCompoundCartReview(result) {
+    const proposal=result?.proposals?.[0],review=proposal?.review;
+    if(!proposal || !Array.isArray(review?.before?.items) || !Array.isArray(review?.snapshot?.items)) {announce('The cart changes could not be reviewed.');return;}
+    const scope=currentCartScope,root=$('proposal'),card=node('article',undefined,'card');
+    root.replaceChildren(node('h2','Review all cart changes'));root.hidden=false;
+    const before=new Map(review.before.items.map(item=>[item.dish_id,item])),after=new Map(review.snapshot.items.map(item=>[item.dish_id,item]));
+    for(const id of new Set([...before.keys(),...after.keys()])) {
+      const old=before.get(id),next=after.get(id),a=old?.quantity||0,b=next?.quantity||0;
+      if(a!==b)card.append(node('p',`${(next||old).name}: ${a} → ${b} portions.`));
+    }
+    for(const [label,items] of [['Current cart',review.before.items],['Proposed cart',review.snapshot.items]]) {
+      const section=node('section');section.append(node('strong',label));
+      if(!items.length)section.append(node('p','Empty','fine'));
+      for(const item of items)section.append(node('p',`${item.quantity} × ${item.name}${item.restaurant_name?' · '+item.restaurant_name:''}`,'fine'));
+      card.append(section);
+    }
+    const oldLimits=review.before.constraints||{},newLimits=review.snapshot.constraints||{};
+    const limits=[['budget_paise','Whole-order food budget',money],['per_item_budget_paise','Per-item budget',money],
+      ['request_diet','Order diet',String],['request_allergens','Order exclusions',value=>(value||[]).join(', ')||'none'],
+      ['max_eta_minutes','Maximum ETA (minutes)',String],['spice_required','Qualitative spice requirement',value=>value?'yes':'no'],['min_spice_level','Minimum spice',String],['max_spice_level','Maximum spice',String]];
+    for(const [field,label,format] of limits){const before=oldLimits[field],after=newLimits[field];
+      if(JSON.stringify(before)!==JSON.stringify(after))card.append(node('p',`${label}: ${before==null?'not set':format(before)} → ${after==null?'not set':format(after)}.`,'fine'));
+      else if(after!=null)card.append(node('p',`${label}: ${format(after)} (unchanged).`,'fine'));}
+    card.append(node('p',`Proposed food subtotal ${money(review.snapshot.total_paise)}. Profile restrictions remain in force. No checkout is authorized.`,'fine'));
+    const accept=node('button','Apply all changes','primary'),decline=node('button','Keep cart unchanged','secondary');
+    accept.type=decline.type='button';accept.onclick=async()=>{accept.disabled=true;try{
+      if(scope!==currentCartScope)return;const applied=await post('proposals/apply',{proposal_id:proposal.proposal_id});root.hidden=true;
+      if(applied.cart)renderCart(applied.cart);if(applied.status==='UNKNOWN')showContractRecovery();
+      announce(applied.message || (applied.status==='OK'?'Cart updated.':'The changes were not confirmed.'));
+    }catch(_){root.hidden=true;showContractRecovery();announce('The outcome could not be confirmed. Check the cart before retrying.');}finally{accept.disabled=false;}};
+    decline.onclick=async()=>{decline.disabled=true;try{const response=await post('proposals/decline',{proposal_id:proposal.proposal_id});root.hidden=true;announce(response.message);}catch(_){announce('The review could not be declined.');}finally{decline.disabled=false;}};
+    card.append(accept,decline);root.append(card);accept.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
+  }
   function showConversationalCartEdit(result) {
     const proposal=result?.proposals?.[0],review=proposal?.review,change=review?.cart_change;
     if (!proposal || !change || !Array.isArray(review.before?.items) || !Array.isArray(review.snapshot?.items)) {
@@ -1923,6 +1956,7 @@ function providerLabel(provider) {
         if(type==='meal_basket_review')await requestProposal(data.kind,null,null,Boolean(data.choices_truncated),{},data);
         if(type==='replacement_review')await requestProposal('repair',null,null,false,{},data);
         if(type==='cart_edit_review')showConversationalCartEdit(data);
+        if(type==='compound_cart_review')showCompoundCartReview(data);
         if(type==='order_requirements_review')showConversationalRequirements(data);
         if(type==='restriction_review')showRestrictionReview(data,data.kind,data.target);
         if(type==='cart')renderCart(data);
@@ -2489,7 +2523,7 @@ function providerLabel(provider) {
           const result=await post(basketBase+'/repair',{expected_revision:groupState.revision});
           if(result.status==='PREPARED'&&Array.isArray(result.alternatives)){
             const choices=node('div');choices.append(node('p','Choose a repair to inspect. Every participant must approve the selected basket.','fine'));
-            result.alternatives.forEach((alternative,index)=>{const choice=node('button',`Inspect repair ${index+1} · ${money(alternative.total_paise)} · ${alternative.changed_selections} changed`,'secondary');choice.type='button';choice.onclick=async()=>{
+            result.alternatives.forEach((alternative,index)=>{const choice=node('button',`Inspect repair ${index+1} · ${money(alternative.total_paise)} · ${alternative.changed_selections} dishes changed · ${alternative.changed_allocations||0} cost allocations changed`,'secondary');choice.type='button';choice.onclick=async()=>{
               await listBasket.onclick();const target=[...basketReviews.querySelectorAll('button')].find(button=>button.dataset.reviewId===alternative.review_id);
               if(target)target.click();else announce('This review is no longer available.');};choices.append(choice);});basketArea.append(choices);
             announce('Repair choices are ready for review.');
@@ -2541,8 +2575,8 @@ function providerLabel(provider) {
       for(const id of data.review_ids){const open=node('button','Inspect combined basket review','secondary');open.type='button';open.dataset.reviewId=id;open.onclick=async()=>{try{
         const r=await fetch('/api/genie/'+basketBase+'/reviews/'+encodeURIComponent(id),{cache:'no-store'});if(!r.ok)throw Error();const value=await r.json();basketReviews.replaceChildren(node('p',`Combined total ${money(value.total_paise)}; this review does not authorize checkout.`));
         for(const item of (value.personal_items||[]))basketReviews.append(node('p',`Individual selections: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}`,'fine'));
-        for(const item of (value.previous_items||[]))basketReviews.append(node('p',`Before: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}`,'fine'));
-        for(const item of value.items)basketReviews.append(node('p',`Proposed: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}${item.my_lock?' · locked by you':''}`,'fine'));
+        for(const item of (value.previous_items||[]))basketReviews.append(node('p',`Before: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise)+' · your weight '+item.my_share.weight+' of '+item.total_weight:''}`,'fine'));
+        for(const item of value.items)basketReviews.append(node('p',`Proposed: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise)+' · your weight '+item.my_share.weight+' of '+item.total_weight:''}${item.my_lock?' · locked by you':''}`,'fine'));
         if(value.approval_required){const yes=node('button','Approve combined basket','secondary');yes.type='button';yes.onclick=async()=>{try{await post(basketBase+'/reviews/'+encodeURIComponent(id)+'/approve');announce('Basket approval recorded.');}catch(_){announce('Approval needs a fresh review.');}};basketReviews.append(yes);}
         if(state.role==='HOST'&&value.all_approved){const apply=node('button','Apply approved basket','secondary');apply.type='button';apply.onclick=async()=>{try{await post(basketBase+'/reviews/'+encodeURIComponent(id)+'/apply');await showGroup(state.group_id);announce('Basket applied. Review checkout separately.');}catch(_){announce('Basket changed; review again.');}};basketReviews.append(apply);}
       }catch(_){announce('Basket review unavailable.');}};basketReviews.append(open);}

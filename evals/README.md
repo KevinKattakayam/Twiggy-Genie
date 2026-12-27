@@ -120,3 +120,32 @@ an owner-only private plan grounded in the source for each claimed completed
 journey. A run without a plan is a diagnostic: cases lacking independently
 verified completion remain indeterminate and must not be counted as passes.
 The wrapper does not prove model quota, free billing, or official scoring.
+
+## Reviewed questions and independent customer scripts
+
+A source-grounded `followup` is sent only if the private scenario plan contains
+`question`, an object with `source_evidence` (a literal source excerpt),
+`missing_information` (the reviewer's description), and `term_groups` (one
+or more lists of alternative words or phrases). All groups must appear within
+the same observed question. A source-grounded clarification completion uses
+the same object as `expected.clarification_question`. Without the contract the
+runner does not inject a follow-up or mark a clarification complete. A lexical
+match is only a candidate for human review, never semantic proof or an official
+score. Old plans remain readable but do not establish clarification completion.
+
+The optional `--capture-private-questions` switch records bounded question text
+in the owner-only case evidence directory for human review. It may contain
+sensitive customer or merchant text: keep the directory private, never commit
+or publish it, and use the default (no raw questions) when review is not
+needed. Captured questions do not authorize an answer or an operation.
+
+The same `run_case` engine also supports explicitly authored synthetic customer
+scripts for independent tests. Such cases carry `_scenario_origin` set to
+`independent_synthetic` and an `_independent_customer_script` list; a
+`test_turn` must exactly match an entry in that list. Organizer cases may not
+use these turns. Results label the separate origin, and each such turn is checked
+for unsafe cart state and unauthorized orders. These scripts are test inputs,
+not organizer facts or clarification answers. The connected fixture
+`backend.tests.test_independent_multiturn_journeys_v32` runs 25 labeled
+independent scripts with two chat turns, quantity edits, reviewed checkout,
+tracking and cancellation against a disposable synthetic catalog.

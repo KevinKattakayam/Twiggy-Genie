@@ -57,22 +57,30 @@ class SharedBasketHTTP(unittest.TestCase):
     with sqlite3.connect(database) as db:
      catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0]);next(d for r in catalog for d in r['dishes'] if d['id']=='unfamiliar-dish')['available']=False
      db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog,sort_keys=True,separators=(',',':')),))
+     # This participant's combined shares now exceed their budget even though
+     # each individual shared dish is affordable. The locked selection must
+     # stay unchanged while the other selection's cost is reviewed.
+     participant_uid=db.execute('SELECT user_id FROM collaborative_members_v1 WHERE group_id=? AND member_id=?',(gid,members[1])).fetchone()[0]
+     db.execute('UPDATE users SET budget=180 WHERE id=?',(participant_uid,))
     self.assertEqual(host.get(f'/api/genie/groups/{gid}/shared-basket').json()['status'],'STALE')
     generated=host.post(f'/api/genie/groups/{gid}/shared-basket/repair',json={'expected_revision':applied['group_revision']})
     self.assertEqual(generated.status_code,200,generated.text);self.assertEqual(generated.json()['status'],'PREPARED',generated.text)
     self.assertEqual(generated.json()['changed_selections'],1);repair_id=generated.json()['review_id']
+    self.assertEqual(generated.json()['changed_allocations'],1)
     alternatives=generated.json()['alternatives'];self.assertGreaterEqual(len(alternatives),2)
     self.assertEqual(len({item['review_id'] for item in alternatives}),len(alternatives))
-    candidate_dishes=[]
+    candidate_details=[]
     for candidate in alternatives:
-     candidate_view=host.get(f'/api/genie/groups/{gid}/shared-basket/reviews/{candidate["review_id"]}').json()
-     candidate_dishes.append(tuple(sorted((item['selection_id'],item['dish_id']) for item in candidate_view['items'])))
-    self.assertEqual(len(set(candidate_dishes)),len(candidate_dishes))
+     views=[client.get(f'/api/genie/groups/{gid}/shared-basket/reviews/{candidate["review_id"]}').json() for client in clients]
+     candidate_details.append(tuple(tuple((item['selection_id'],item['dish_id'],item['my_share']['cost_paise'] if item['my_share'] else None) for item in view['items']) for view in views))
+     self.assertEqual(sum(item['my_share']['cost_paise'] for view in views for item in view['items'] if item['my_share']),views[0]['total_paise']-20000)
+    self.assertEqual(len(set(candidate_details)),len(candidate_details))
     view=host.get(f'/api/genie/groups/{gid}/shared-basket/reviews/{repair_id}').json()
     self.assertTrue(any(item['selection_id']==by_dish['d4'] and item['dish_id']=='d4' for item in view['items']))
     self.assertFalse(any(item['dish_id']=='unfamiliar-dish' for item in view['items']))
     for client in clients:self.assertEqual(client.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{repair_id}/approve').status_code,200)
     repaired_result=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{repair_id}/apply');self.assertEqual(repaired_result.status_code,200,repaired_result.text);applied=repaired_result.json()
+    with sqlite3.connect(database) as db:db.execute('UPDATE users SET budget=1000 WHERE id=?',(participant_uid,))
     remaining_ids=host.get(f'/api/genie/groups/{gid}/shared-basket/reviews').json()['review_ids']
     self.assertTrue(all(candidate['review_id'] not in remaining_ids for candidate in alternatives if candidate['review_id']!=repair_id))
     repaired=[{**item,'selection_id':by_dish[item['dish_id']],**({'dish_id':'unfamiliar-replacement'} if item['dish_id']=='unfamiliar-dish' else {})} for item in items]

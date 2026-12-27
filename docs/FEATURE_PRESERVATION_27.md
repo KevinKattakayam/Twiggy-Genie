@@ -968,3 +968,22 @@ explicitly conditional. This changes explanations only; ordering and hard
 eligibility rules remain unchanged. Withdrawal or expiration excludes the
 corresponding signals. Live provider, browser and external acceptance remain
 outstanding, as do the implementation gaps above.
+
+## V32 — Reviewed compound and shared-cost changes
+
+Explicit bounded compound cart changes can be reviewed together, checked
+against current catalog and order restrictions, and applied in a single
+transaction after customer approval. Supported explicit requirement changes
+only tighten the current order. Broader contextual or unsupported wording still
+requires clarification; checkout approval remains separate. The new compound
+proposal kind records a reconstruction coverage gap when proposal evidence is
+enrolled; it is not reconstructable through the current recovery handler.
+
+Shared-basket repair can propose bounded participant weight changes alongside
+shared dish changes, retaining purchased quantities and locks. All members
+must approve the exact reviewed basket before application. Search limits are
+explicit and incomplete search is not proof of infeasibility. Simultaneous
+invalid individual and shared selection repair, active-selection departure
+repair, selective approval preservation and authenticated group-mutation
+reconstruction remain open. The earlier A–M roadmap and preservation entries
+remain in scope.

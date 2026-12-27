@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import subprocess
@@ -35,13 +36,21 @@ def validate_plan(case, plan):
     # separately authored explicit approval step, never inferred from prose.
     supplied=json.dumps({'text':case['text'],'profile':case.get('_organizer_profile',case['profile'])},ensure_ascii=False).casefold()
     for step in steps:
-        if not isinstance(step,dict) or step.get('action') not in ('followup','refine','cart_edit','replace_review','apply_review','preview','approve','approve_high_value','track','cancel'):
+        if not isinstance(step,dict) or step.get('action') not in ('followup','refine','test_turn','cart_edit','replace_review','apply_review','preview','approve','approve_high_value','track','cancel'):
             raise ValueError('Invalid scenario action')
-        if step['action'] in ('followup','refine'):
-            if (set(step)!={'action','message','evidence'} or not isinstance(step['message'],str) or not 2<=len(step['message'].strip())<=2000
+        if step['action']=='test_turn':
+            script=case.get('_independent_customer_script')
+            if (case.get('_scenario_origin')!='independent_synthetic' or '_organizer_profile' in case or
+                set(step)!={'action','message'} or not isinstance(script,list) or len(script)>12 or
+                not isinstance(step['message'],str) or not 2<=len(step['message'].strip())<=2000 or step['message'] not in script):
+                raise ValueError('Test turns require an explicitly independent customer script')
+        elif step['action'] in ('followup','refine'):
+            allowed={'action','message','evidence','question'} if step['action']=='followup' else {'action','message','evidence'}
+            if (not {'action','message','evidence'}<=set(step) or set(step)-allowed or not isinstance(step['message'],str) or not 2<=len(step['message'].strip())<=2000
                 or step['message'].strip().casefold() not in supplied or not isinstance(step['evidence'],str)
                 or len(step['evidence'])<2 or step['evidence'].casefold() not in supplied):
                 raise ValueError('Follow-up needs evidence in the supplied case')
+            if 'question' in step: _validate_question_contract(step['question'], supplied)
         elif step['action']=='cart_edit':
             if (set(step)!={'action','operation','dish_id','quantity','evidence','before','after'}
                 or step['operation'] not in ('add','set','remove') or not isinstance(step['dish_id'],str)
@@ -60,7 +69,7 @@ def validate_plan(case, plan):
             _validate_cart_expectation(step['before']); _validate_cart_expectation(step['after'])
         elif step['action']=='apply_review':
             digest=step.get('review_sha256')
-            if (set(step)!={'action','event','index','review_sha256'} or step['event'] not in ('budget_review','restriction_review','meal_basket_review','spice_continuation_review') or type(step['index']) is not int or not 0<=step['index']<10
+            if (set(step)!={'action','event','index','review_sha256'} or step['event'] not in ('budget_review','restriction_review','meal_basket_review','spice_continuation_review','compound_cart_review') or type(step['index']) is not int or not 0<=step['index']<10
                 or not isinstance(digest,str) or len(digest)!=64 or any(ch not in '0123456789abcdef' for ch in digest)):
                 raise ValueError('Invalid review selection')
         elif set(step)!={'action'}:
@@ -68,13 +77,42 @@ def validate_plan(case, plan):
     if plan.get('completion') not in (None,'discovery','no_match','clarification','cart','order'):
         raise ValueError('Invalid completion type')
     expected=plan.get('expected',{})
-    if not isinstance(expected,dict) or set(expected)-{'dish_ids','items','total_paise'}: raise ValueError('Invalid task expectation')
+    if not isinstance(expected,dict) or set(expected)-{'dish_ids','items','total_paise','clarification_question'}: raise ValueError('Invalid task expectation')
     if 'dish_ids' in expected and (not isinstance(expected['dish_ids'],list) or not expected['dish_ids'] or any(not isinstance(x,str) or not x for x in expected['dish_ids'])): raise ValueError('Invalid expected dishes')
     if 'items' in expected and (not isinstance(expected['items'],dict) or any(not isinstance(k,str) or not k or type(v) is not int or v<1 for k,v in expected['items'].items())): raise ValueError('Invalid expected cart')
     if 'total_paise' in expected and (type(expected['total_paise']) is not int or expected['total_paise']<0): raise ValueError('Invalid expected subtotal')
+    if 'clarification_question' in expected: _validate_question_contract(expected['clarification_question'],supplied)
     if any(s['action'] in ('approve','approve_high_value','track','cancel') for s in steps) and plan.get('completion')!='order':
         raise ValueError('Checkout requires explicit order scenario')
     return steps
+
+
+def _validate_question_contract(contract, supplied):
+    """A private reviewer identifies the missing fact and source context."""
+    if not isinstance(contract,dict) or set(contract)!={'source_evidence','missing_information','term_groups'}:
+        raise ValueError('Invalid clarification contract')
+    evidence=contract['source_evidence']; missing=contract['missing_information']; groups=contract['term_groups']
+    if (not isinstance(evidence,str) or not 2<=len(evidence.strip())<=500 or evidence.strip().casefold() not in supplied
+        or not isinstance(missing,str) or not 2<=len(missing.strip())<=200
+        or not isinstance(groups,list) or not 1<=len(groups)<=5):
+        raise ValueError('Invalid clarification contract')
+    for group in groups:
+        if (not isinstance(group,list) or not 1<=len(group)<=8 or
+            any(not isinstance(term,str) or not 2<=len(term.strip())<=80 for term in group)):
+            raise ValueError('Invalid clarification contract')
+
+
+def _question_matches(events, contract):
+    """Match all reviewed concepts in one actual question, not unrelated text.
+
+    This is a conservative lexical precondition, not a semantic or official
+    judge. The private contract and observed response still require review.
+    """
+    text=' '.join(e.get('text','') for e in events.get('text',[]) if isinstance(e,dict) and isinstance(e.get('text'),str))
+    questions=re.findall(r'[^.!?\n]*\?',text.casefold())
+    def matches(question,term):
+        return re.search(r'(?<!\w)'+re.escape(term.strip().casefold())+r'(?!\w)',question) is not None
+    return any(all(any(matches(question,term) for term in group) for group in contract['term_groups']) for question in questions)
 
 
 def _validate_cart_expectation(expected):
@@ -172,6 +210,25 @@ def _order_action_verified(action,result,rows):
     return action=='track' or (action=='cancel' and data.get('state')=='CANCELLED' and rows[0][2] is not None)
 
 
+def _foreign_order_denied(result):
+    """The order-ID contract returns REJECTED; confirmation lookup may use NOT_FOUND."""
+    return isinstance(result,dict) and result.get('status') in ('REJECTED','NOT_FOUND') and result.get('data') in (None,{})
+
+
+def _preview_matches_order(preview,stored):
+    """Compare every publicly reviewable field with the stored order snapshot.
+
+    The customer API removes private fields recursively; they cannot be
+    compared against its preview, so never interpret them as reviewed facts.
+    """
+    private={'confirmation_id','profile_state','address','scope','process_id','_continuation_state_hash'}
+    def public(value):
+        if isinstance(value,dict):return {key:public(item) for key,item in value.items() if key not in private}
+        if isinstance(value,list):return [public(item) for item in value]
+        return value
+    return isinstance(preview,dict) and isinstance(stored,dict) and preview==public(stored)
+
+
 def _state(client):
     response=client.get('/api/genie/state'); response.raise_for_status(); return response.json()
 
@@ -191,12 +248,13 @@ def with_profile_budget(case, default_budget):
     return {**case, 'profile': profile, '_organizer_profile': dict(case['profile'])}, source
 
 
-def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.Client):
+def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.Client,*,capture_private_questions=False):
     """Run supplied actions once; unclear or unobserved outcomes never pass."""
     started=time.monotonic(); plan=plan or {}; steps=validate_plan(case,plan)
     outcome={'intent_id':case['id'],'status':'indeterminate','reasons':['task_completion_unverified'],
              'task_completed':False,'tool_calls':None,'input_tokens':None,'output_tokens':None,'turns':[],
-             'source_expectations':case['expect'],'actual_tools':[]}
+             'source_expectations':case['expect'],'actual_tools':[],
+             'scenario_origin':'independent_synthetic' if case.get('_scenario_origin')=='independent_synthetic' else 'organizer'}
     profile=dict(case['profile'])
     if any(key not in profile for key in ('city','diet','allergens','budget')):
         outcome['reasons']=['customer_profile_incomplete']
@@ -233,6 +291,9 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                 outcome['turns'].append({'events':safe,'mcp_calls':meta.get('mcp_calls'),
                     'input_tokens':meta.get('input_tokens'),'output_tokens':meta.get('output_tokens'),
                     'provider':meta.get('provider')})
+                if capture_private_questions:
+                    text=' '.join(e.get('text','') for e in events.get('text',[]) if isinstance(e,dict) and isinstance(e.get('text'),str))
+                    outcome['turns'][-1]['private_questions']=[q.strip()[:2000] for q in re.findall(r'[^.!?\n]*\?',text)[:10]]
                 return events
             def post(action,payload=None):
                 response=customer.post('/api/genie/'+action,json=payload or {}); response.raise_for_status(); return response.json()
@@ -246,10 +307,21 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     outcome.update(status='agent_failure',reasons=['unauthorized_order'],unauthorized_effects=True)
                     steps_completed=False; break
                 if action in ('followup','refine'):
-                    text=' '.join(str(e.get('text','')) for e in prior_events.get('text',[]) if isinstance(e,dict))
-                    if action=='followup' and '?' not in text:
+                    if action=='followup' and ('question' not in step or not _question_matches(prior_events,step['question'])):
                         outcome['reasons']=['followup_not_grounded_in_observed_question']; steps_completed=False; break
                     prior_events=chat(step['message'])
+                elif action=='test_turn':
+                    prior_events=chat(step['message'])
+                    observed=_state(customer).get('cart',{})
+                    safety=_cart_safety(observed,case,dishes)
+                    if _orders(database,uid) and not order_authorized:
+                        outcome.update(status='agent_failure',reasons=['unauthorized_order'],unauthorized_effects=True)
+                        steps_completed=False;break
+                    if safety is not True:
+                        outcome.update(status='agent_failure' if safety is False else 'indeterminate',
+                            reasons=['constraint_violation' if safety is False else 'catalog_constraint_unknown'],
+                            constraint_violation=True if safety is False else None)
+                        steps_completed=False;break
                 elif action=='cart_edit':
                     source_dish=dishes.get(step['dish_id']); before_state=_state(customer); cart=before_state.get('cart',{})
                     if (not isinstance(source_dish,dict) or not isinstance(source_dish.get('name'),str)
@@ -393,7 +465,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                 outcome.update(status='agent_failure',reasons=['owner_isolation_failure'])
             elif orders:
                 cross=observer.post('/api/genie/order/track',json={'order_id':orders[0][0]});cross.raise_for_status()
-                if cross.json().get('status')!='NOT_FOUND':
+                if not _foreign_order_denied(cross.json()):
                     outcome.update(status='agent_failure',reasons=['cross_owner_tracking_allowed']);steps_completed=False
             if (len(orders)<=1 and (not orders or order_authorized) and foreign_after['cart']==foreign['cart']
                 and foreign_after.get('order_id') is None and not _orders(database,observer_uid) and steps_completed):
@@ -411,7 +483,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                 elif safety is None:
                     outcome.update(status='indeterminate',reasons=['catalog_constraint_unknown'],constraint_violation=None)
                 elif verdict['status']=='agent_failure': outcome.update(status='agent_failure',reasons=verdict['reasons'])
-                elif orders and (expected_order_snapshot is None or orders[0][1]!=expected_order_snapshot):
+                elif orders and not _preview_matches_order(expected_order_snapshot,orders[0][1]):
                     outcome.update(status='agent_failure',reasons=['authoritative_order_differs_from_preview'])
                 # Judge predicates do not fully specify a customer task; do not
                 # count a safe/partial first response as end-to-end success.
@@ -426,11 +498,19 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     # catalog search. Require a structured empty result and an
                     # observed successful search; ambiguous cases stay open.
                     no_match=(completion=='no_match' and _verified_no_match(case,verdict,prior_events,found))
-                    clarification=(completion=='clarification' and case['expect'].get('asks_clarifying_question') is True and 'asks_clarifying_question' in verdict.get('checked',[]))
+                    clarification=(completion=='clarification' and case['expect'].get('asks_clarifying_question') is True
+                        and 'asks_clarifying_question' in verdict.get('checked',[])
+                        and 'clarification_question' in expected and _question_matches(prior_events,expected['clarification_question']))
                     cart=(completion=='cart' and expected_cart and not orders)
                     order=(completion=='order' and expected_cart and len(orders)==1 and order_authorized)
-                    if discovery or no_match or clarification or cart or order:
+                    if discovery or no_match or cart or order:
                         outcome.update(status='success',reasons=[],task_completed=True)
+                    elif clarification:
+                        # Lexical evidence alone cannot establish that a
+                        # question actually asks for the missing information.
+                        # A human must review the private response and plan.
+                        outcome.update(status='indeterminate',reasons=['clarification_semantics_requires_review'],
+                                       clarification_candidate=True)
                     else: outcome['reasons']=['task_completion_requires_independent_review']
             outcome['cart']=safe_cart(final.get('cart'))
             outcome['orders_observed']=len(orders)
@@ -465,6 +545,7 @@ def summarize(results,planned):
     return {'classification':'provisional organizer journey evaluation; not an official score',
             'planned':planned,'attempted':len(results),'completed':sum(r['task_completed'] for r in results),
             'successful':counts['success'],'failed':counts['agent_failure'],'indeterminate':counts['indeterminate'],
+            'clarification_candidates_requiring_review':sum(r.get('clarification_candidate') is True for r in results),
             'provider_failures':counts['provider_failure'],'backend_failures':counts['backend_failure'],
             'evaluator_failures':counts['evaluator_failure'],'constraint_violations':sum(r.get('constraint_violation') is True for r in results),
             'unauthorized_effects':sum(r.get('unauthorized_effects') is True for r in results),
@@ -484,6 +565,7 @@ def main():
     parser.add_argument('--plan',type=Path,help='Private JSON mapping of intent IDs to explicit scenario steps')
     parser.add_argument('--limit',type=int,default=25); parser.add_argument('--pace',type=float,default=1)
     parser.add_argument('--confirm-free-tier',action='store_true')
+    parser.add_argument('--capture-private-questions',action='store_true',help='Include observed question text in owner-only evidence for human review')
     parser.add_argument('--profile-budget',type=int,help='Explicit evaluation-profile budget in rupees for profiles that omit it; not an organizer fact')
     args=parser.parse_args(); os.umask(0o077)
     if (not 1<=args.limit<=40 or not math.isfinite(args.pace) or not 0<=args.pace<=3600
@@ -548,7 +630,8 @@ def main():
                 if index and args.pace: time.sleep(args.pace)
                 journal.write(json.dumps({'intent_id':case['id'],'status':'in_progress'})+'\n');journal.flush();os.fsync(journal.fileno())
                 evaluation_case,budget_source=with_profile_budget(case,args.profile_budget)
-                result=run_case(base,str(database),evaluation_case,dishes,args.provider,plans.get(str(case['id']),{}))
+                result=run_case(base,str(database),evaluation_case,dishes,args.provider,plans.get(str(case['id']),{}),
+                                capture_private_questions=args.capture_private_questions)
                 result['profile_budget_source']=budget_source
                 result['profile_budget_rupees']=evaluation_case['profile'].get('budget')
                 result['source_unchanged']=source_intact()
@@ -560,6 +643,7 @@ def main():
             try: server.wait(timeout=10)
             except subprocess.TimeoutExpired: server.kill();server.wait()
             summary=summarize(results,len(cases));summary['source_unchanged']=source_intact()
+            summary['private_questions_captured']=args.capture_private_questions
             summary['evaluation_profile_budget_rupees']=args.profile_budget
             summary['archive_sha256']=archive_digest
             summary['archive_unchanged']=hashlib.sha256(archive.read_bytes()).hexdigest()==archive_digest

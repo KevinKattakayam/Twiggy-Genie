@@ -28,15 +28,40 @@ class JourneyPlanTests(unittest.TestCase):
         self.assertEqual(len(validate_plan(self.case,refinement)),1)
         plan['steps'][0]['evidence']='without soy';plan['steps'][0]['message']='Use cheese instead'
         with self.assertRaises(ValueError): validate_plan(self.case,plan)
+
+    def test_clarification_contract_requires_reviewed_source_and_specific_question(self):
+        from evals.organizer_journeys import _question_matches
+        contract={'source_evidence':'vegetarian meals','missing_information':'desired meal',
+                  'term_groups':[['which','what'],['meal','dish']]}
+        plan={'completion':'clarification','expected':{'clarification_question':contract}}
+        self.assertEqual(validate_plan(self.case,plan),[])
+        self.assertTrue(_question_matches({'text':[{'text':'Which dish would you like?'}]},contract))
+        self.assertFalse(_question_matches({'text':[{'text':'The dish is available. Which city?'}]},contract))
+        self.assertFalse(_question_matches({'text':[{'text':'Which dish is available.'}]},contract))
+        self.assertFalse(_question_matches({'text':[{'text':'Which city? Is this a dish?'}]},contract))
+        with self.assertRaises(ValueError):
+            validate_plan(self.case,{'completion':'clarification','expected':{'clarification_question':{**contract,'source_evidence':'invented'}}})
+        with self.assertRaises(ValueError):
+            validate_plan(self.case,{'completion':'clarification','expected':{'clarification_question':{**contract,'term_groups':[[]]}}})
     def test_checkout_requires_explicit_order_scenario(self):
         for action in ('approve','approve_high_value'):
             with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':action}]})
             self.assertEqual(len(validate_plan(self.case,{'completion':'order','steps':[{'action':action}]})),1)
+    def test_independent_test_turns_are_never_organizer_followups(self):
+        turn={'action':'test_turn','message':'add one more'}
+        with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[turn]})
+        independent={**self.case,'_scenario_origin':'independent_synthetic',
+                     '_independent_customer_script':['add one more']}
+        self.assertEqual(validate_plan(independent,{'steps':[turn]}),[turn])
+        with self.assertRaises(ValueError): validate_plan({**independent,'_organizer_profile':self.case['profile']},{'steps':[turn]})
+        with self.assertRaises(ValueError): validate_plan(independent,{'steps':[{**turn,'message':'invented'}]})
     def test_reject_extra_and_unbounded_actions(self):
         with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':'approve','review_id':'forged'}],'completion':'order'})
         with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':'preview'}]*13})
         with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':'apply_review','event':'budget_review','index':0}]})
         self.assertEqual(len(validate_plan(self.case,{'steps':[{'action':'apply_review','event':'budget_review','index':0,'review_sha256':'a'*64}]})),1)
+        self.assertEqual(len(validate_plan(self.case,{'steps':[{'action':'apply_review','event':'compound_cart_review','index':0,'review_sha256':'a'*64}]})),1)
+        with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':'apply_review','event':'compound_cart_review','index':0,'review_sha256':'bad'}]})
     def test_metrics_do_not_impute_usage_or_completion(self):
         result=summarize([{'status':'indeterminate','task_completed':False,'latency_seconds':1,'tool_calls':2,'input_tokens':None,'output_tokens':None}],1)
         self.assertEqual((result['attempted'],result['completed'],result['successful']),(1,0,0))
@@ -127,6 +152,16 @@ class JourneyExecutionTests(unittest.TestCase):
         self.assertEqual(result['status'],'agent_failure')
         self.assertTrue(result['unauthorized_effects'])
 
+    def test_followup_is_not_injected_without_matching_observed_question(self):
+        from evals.organizer_journeys import run_case
+        question={'source_evidence':'vegetarian bowl','missing_information':'type of cuisine',
+                  'term_groups':[['which','what'],['cuisine']]}
+        plan={'steps':[{'action':'followup','message':'vegetarian bowl','evidence':'vegetarian bowl','question':question}]}
+        result=run_case('http://example',self.db,self.case,self.dishes,'demo',plan,self.client_factory())
+        self.assertEqual(result['reasons'],['followup_not_grounded_in_observed_question'])
+        self.assertEqual(len(result['turns']),1)
+        self.assertNotIn('private_questions',result['turns'][0])
+
     def test_missing_budget_is_indeterminate_without_account_creation(self):
         from evals.organizer_journeys import run_case
         del self.case['profile']['budget']
@@ -137,12 +172,20 @@ class JourneyExecutionTests(unittest.TestCase):
         with sqlite3.connect(self.db) as db:self.assertEqual(db.execute('select count(*) from users').fetchone()[0],0)
 
     def test_tracking_and_cancellation_require_authoritative_order_state(self):
-        from evals.organizer_journeys import _order_action_verified
+        from evals.organizer_journeys import _foreign_order_denied, _order_action_verified, _preview_matches_order
         rows=[('o1',{},None)]
         self.assertTrue(_order_action_verified('track',{'status':'OK','data':{'order_id':'o1'}},rows))
         self.assertFalse(_order_action_verified('track',{'status':'OK','data':{'order_id':'other'}},rows))
         cancelled={'status':'OK','data':{'order_id':'o1','state':'CANCELLED'}}
         self.assertFalse(_order_action_verified('cancel',cancelled,rows))
         self.assertTrue(_order_action_verified('cancel',cancelled,[('o1',{},1.0)]))
+        self.assertTrue(_foreign_order_denied({'status':'REJECTED','data':{}}))
+        self.assertTrue(_foreign_order_denied({'status':'NOT_FOUND','data':{}}))
+        self.assertFalse(_foreign_order_denied({'status':'REJECTED','data':{'order_id':'private'}}))
+        self.assertFalse(_foreign_order_denied({'status':'OK','data':{}}))
+        preview={'items':[{'dish_id':'x','quantity':2}], 'evidence':{'budget':{'status':'met'}}}
+        stored={'items':[{'dish_id':'x','quantity':2}], 'evidence':{'budget':{'status':'met','scope':'whole'}},'profile_state':{'private':True}}
+        self.assertTrue(_preview_matches_order(preview,stored))
+        self.assertFalse(_preview_matches_order(preview,{**stored,'items':[{'dish_id':'x','quantity':3}]}))
 
 if __name__=='__main__': unittest.main()

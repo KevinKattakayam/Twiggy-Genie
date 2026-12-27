@@ -138,11 +138,13 @@ def _repair_limit(name,default,maximum):
 def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
     """Create verified reviews from bounded, current catalog-driven alternatives.
 
-    The search changes dish identities only: quantities, participant weights and
-    all participant-owned locks remain fixed. It never grants checkout authority.
+    Searches dish identities and bounded cost-weight adjustments while preserving
+    purchased quantities, participants, and participant-owned locks. Changes are
+    only proposed: every participant must approve the exact revised basket.
     """
     stamp=time.time() if now is None else now
     candidate_limit=_repair_limit('TWIGGY_GROUP_REPAIR_CANDIDATES',512,4096)
+    allocation_limit=_repair_limit('TWIGGY_GROUP_REPAIR_ALLOCATION_CANDIDATES',128,4096)
     combination_limit=_repair_limit('TWIGGY_GROUP_REPAIR_COMBINATIONS',500,5000)
     alternative_limit=_repair_limit('TWIGGY_GROUP_REPAIR_ALTERNATIVES',3,5)
     with closing(connect(path,mode='rw')) as db,db:
@@ -164,15 +166,39 @@ def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
         candidates=sorted(dish for dish,count in counts.items() if count==1)
         options=[];checks=0;incomplete=any(count!=1 for count in counts.values());unknown=False
         per_selection=max(1,candidate_limit//len(items))
+        allocation_per_selection=allocation_limit//len(items)
         for item in items:
             ordered=[item['dish_id']] if item['selection_id'] in locked else [item['dish_id']]+[dish for dish in candidates if dish!=item['dish_id']]
-            valid=[]
-            for position,dish in enumerate(ordered):
-                if position>=per_selection:incomplete=True;break
+            valid=[]; allocation_tested=0
+            # Preserve the existing dish candidate budget. The additional weight
+            # search has its own independent admission limit, and its output
+            # never applies without the same unanimous review as a changed dish.
+            fixed_limit=per_selection
+            def proposals():
+                nonlocal incomplete
+                if len(ordered)>fixed_limit:incomplete=True
+                for dish in ordered[:fixed_limit]:
+                    yield dish,item['shares'],False
+                if item['selection_id'] in locked:return
+                # This is a bounded neighborhood, not an exhaustive allocation
+                # solver; failures must therefore remain indeterminate.
+                incomplete=True
+                for delta in range(1,10000):
+                    for index,share in enumerate(item['shares']):
+                        for direction in (1,-1):
+                            weight=share['weight']+direction*delta
+                            if not 1<=weight<=10000:continue
+                            adjusted=[dict(value) for value in item['shares']]
+                            adjusted[index]['weight']=weight
+                            for dish in ordered[:fixed_limit]:yield dish,adjusted,True
+            for dish,shares,changed_allocation in proposals():
+                if changed_allocation:
+                    if allocation_tested>=allocation_per_selection:incomplete=True;break
+                    allocation_tested+=1
                 checks+=1
-                try:quote=shared._quote_in_transaction(db,uid,group_id,revision,dish,item['quantity'],item['shares'])
+                try:quote=shared._quote_in_transaction(db,uid,group_id,revision,dish,item['quantity'],shares)
                 except groups.GroupConflict:unknown=True;continue
-                if quote.get('status')=='VERIFIED_QUOTE':valid.append(dish)
+                if quote.get('status')=='VERIFIED_QUOTE':valid.append({'dish_id':dish,'shares':shares,'changed_allocation':changed_allocation})
                 elif quote.get('status') in ('UNKNOWN','STALE'):unknown=True
             if not valid:
                 return {'status':'NEEDS_CUSTOMER_DECISION' if locked or unknown or incomplete else 'NO_VERIFIED_ALTERNATIVE',
@@ -181,16 +207,18 @@ def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
                     'checkout_authorization':'NOT_GRANTED'}
             options.append(valid)
         def priority(indices):
-            return (sum(options[i][n]!=items[i]['dish_id'] for i,n in enumerate(indices)),indices)
+            return (sum(options[i][n]['changed_allocation'] for i,n in enumerate(indices)),
+                    sum(options[i][n]['dish_id']!=items[i]['dish_id'] for i,n in enumerate(indices)),indices)
         start=(0,)*len(items);heap=[priority(start)];seen={start};tested=0;alternatives=[]
         while heap and tested<combination_limit:
-            _,indices=heapq.heappop(heap);tested+=1
-            proposed=[{**item,'dish_id':options[i][indices[i]]} for i,item in enumerate(items)]
+            _,_,indices=heapq.heappop(heap);tested+=1
+            proposed=[{**item,'dish_id':options[i][indices[i]]['dish_id'],'shares':options[i][indices[i]]['shares']} for i,item in enumerate(items)]
             try:computed=_compute(db,uid,group_id,revision,proposed)
             except groups.GroupConflict:computed=None
             if computed is not None:
                 review=_create_review(db,uid,group_id,revision,previous,computed,stamp)
-                alternatives.append({**review,'changed_selections':sum(proposed[i]['dish_id']!=items[i]['dish_id'] for i in range(len(items)))})
+                alternatives.append({**review,'changed_selections':sum(proposed[i]['dish_id']!=items[i]['dish_id'] for i in range(len(items))),
+                    'changed_allocations':sum(options[i][indices[i]]['changed_allocation'] for i in range(len(items)))})
                 if len(alternatives)>=alternative_limit:break
             for i,index in enumerate(indices):
                 if index+1<len(options[i]):
@@ -234,7 +262,7 @@ def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
             own=next((s for s in item['shares'] if s['member_id']==member[1]),None)
             relevant=[lock for lock in payload['basket'].get('locks',[]) if lock['selection_id']==item['selection_id']]
             items.append({'selection_id':item['selection_id'],'dish_id':item['dish_id'],'quantity':item['quantity'],
-                'subtotal_paise':item['subtotal_paise'],'my_share':own,
+                'subtotal_paise':item['subtotal_paise'],'my_share':own,'total_weight':sum(share['weight'] for share in item['shares']),
                 'my_lock':any(lock['member_id']==member[1] for lock in relevant),'lock_count':len(relevant)})
         previous=[]
         prior=_active(db,group_id)
@@ -243,7 +271,7 @@ def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
             for item in old_items:
                 own=next((s for s in item['shares'] if s['member_id']==member[1]),None)
                 previous.append({'selection_id':item['selection_id'],'dish_id':item['dish_id'],'quantity':item['quantity'],
-                    'subtotal_paise':item['subtotal_paise'],'my_share':own})
+                    'subtotal_paise':item['subtotal_paise'],'my_share':own,'total_weight':sum(share['weight'] for share in item['shares'])})
         return {'status':'PREPARED','review_id':review_id,'items':items,'personal_items':payload['basket']['personal_items'],
                 'total_paise':payload['basket']['total_paise'],
                 'previous_items':previous,'approval_required':member[1] not in approved,'all_approved':members==approved,'checkout_authorization':'NOT_GRANTED'}

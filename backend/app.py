@@ -20,7 +20,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount
 from backend.dev_api import connect, initialize
 from backend.eta import dish_eta
-from backend.search import query_match, rating_matches
+from backend.search import literal_contains, query_match, rating_matches
 from backend.policy import catalog_facts, evaluate, valid_price
 from backend import accounts, commerce, proposals, recovery, restore_lab
 from backend.http_observability import HTTPMetrics
@@ -169,9 +169,9 @@ def search_restaurants(ctx: Context, query: Annotated[str, Field(max_length=200)
         return Result(status='OK', message='Spice information is unavailable; review the requirement before searching.', data={'restaurants':[], 'source':source})
     matches = []
     for r in restaurants:
-        if r['city'].casefold() != user['city'].casefold() or r.get('open') is not True or (restaurant_query and restaurant_query.casefold() not in r['name'].casefold()) or (cuisine and cuisine.casefold() not in r['cuisine'].casefold()) or not rating_matches(r.get('rating'), min_rating):
+        if r['city'].casefold() != user['city'].casefold() or r.get('open') is not True or (restaurant_query and not literal_contains(r['name'], restaurant_query)) or (cuisine and not literal_contains(r['cuisine'], cuisine)) or not rating_matches(r.get('rating'), min_rating):
             continue
-        dishes = [d for d in r['dishes'] if allowed(user, d) and evaluate(user['diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed and (not conf['request_diet'] or evaluate(conf['request_diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed) and (item_cap is None or d['price_paise'] <= item_cap) and (not food_query or food_query.casefold() in d['name'].casefold()) and (max_price_paise is None or d['price_paise'] <= max_price_paise) and query_match(query, r['name'], d['name']) is not None]
+        dishes = [d for d in r['dishes'] if allowed(user, d) and evaluate(user['diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed and (not conf['request_diet'] or evaluate(conf['request_diet'], frozenset(user['allergens'] + conf['request_allergens']), catalog_facts(d)).allowed) and (item_cap is None or d['price_paise'] <= item_cap) and (not food_query or literal_contains(d['name'], food_query)) and (max_price_paise is None or d['price_paise'] <= max_price_paise) and query_match(query, r['name'], d['name']) is not None]
         spice_minimums = [v for v in (min_spice_level, conf.get('min_spice_level')) if v is not None]
         spice_maximums = [v for v in (max_spice_level, conf.get('max_spice_level')) if v is not None]
         if spice_minimums or spice_maximums:

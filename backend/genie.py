@@ -4717,7 +4717,9 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 return
             # Resolve compound cart requests before budget, spice, restriction,
             # or provider routing can apply just one part of the request.
-            if compound_cart_edit(body.message):
+            from backend import compound_cart
+            compound_intent = compound_cart.extract(body.message) if compound_cart_edit(body.message) else None
+            if compound_cart_edit(body.message) and compound_intent is None:
                 yield event('text', {'text':'Please request each cart change separately so I can preserve the rest of your basket.'})
                 yield event('done', {'provider':'deterministic','mcp_calls':0})
                 return
@@ -4813,6 +4815,25 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
             search_marker = SEARCH_CONTEXT.set(trace)
             try:
                 async with client(s['token']) as mcp:
+                    if compound_intent is not None:
+                        yield event('tool_started',{'label':'Checking combined cart changes','source':'application'})
+                        try:
+                            current=await view(mcp)
+                            review=proposals.create(DB,s['uid'],'compound_cart',scope=scope,
+                                expected_cart_version=current['cart_version'],
+                                compound_operations=[op.model_dump() for op in compound_intent.operations],
+                                compound_requirements=compound_intent.requirements.model_dump() if compound_intent.requirements else None)
+                            s['proposal_ids']={p['proposal_id'] for p in review['proposals']}
+                            yield event('tool_completed',{'label':'Checking combined cart changes','source':'application','status':'OK'})
+                            yield event('compound_cart_review',public_data(review))
+                            text='Review all cart changes together. Nothing has changed, and checkout is not authorized.'
+                        except (commerce.Rejected,ValueError,KeyError,TypeError) as error:
+                            yield event('tool_completed',{'label':'Checking combined cart changes','source':'application','status':'REJECTED'})
+                            text=str(error) if isinstance(error,commerce.Rejected) else 'The combined change could not be verified. Nothing changed.'
+                        yield event('text',{'text':text})
+                        s['history']=(s['history']+[{'role':'user','content':body.message},{'role':'assistant','content':text}])[-12:]
+                        yield event('done',{'provider':'deterministic','mcp_calls':metrics['mcp_calls']})
+                        return
                     pending_quantity = s.pop('pending_quantity', None)
                     pending_budget = s.pop('pending_budget', None)
                     # A clear request creates a review, never a model-authorized change.

@@ -96,7 +96,7 @@ class ConnectedJourneyTests(unittest.TestCase):
                     reply=customer.post('/api/genie/chat',json={'message':'make Golden Lentil Millet two and remove Garden Millet Bowl'})
                     self.assertIn('each cart change separately',reply.text)
                     self.assertEqual(customer.get('/api/genie/state').json()['cart']['items'],after['items'])
-                    reply=customer.post('/api/genie/chat',json={'message':'remove Golden Lentil Millet and set budget under ₹400 total'})
+                    reply=customer.post('/api/genie/chat',json={'message':'remove Golden Lentil Millet and lower budget by ₹400'})
                     self.assertIn('each cart change separately',reply.text)
                     self.assertNotIn('event: budget_review',reply.text)
                     self.assertEqual(customer.get('/api/genie/state').json()['cart'],after)
@@ -109,6 +109,53 @@ class ConnectedJourneyTests(unittest.TestCase):
                     self.assertEqual({x['dish_id']:x['quantity'] for x in state['cart']['items']},{'ck-105':1})
                     self.assertEqual(state['cart']['constraints'],before['constraints'])
                     self.assertIsNone(state['order_id'])
+                    # Multiple explicit edits are reviewed together and applied
+                    # via the real MCP proposal transaction, never piecemeal.
+                    import json
+                    message='add two Golden Lentil Millet and set Garden Millet Bowl to three'
+                    reply=customer.post('/api/genie/chat',json={'message':message})
+                    event=next(block for block in reply.text.split('\n\n') if 'event: compound_cart_review' in block)
+                    review=json.loads(next(line[6:] for line in event.splitlines() if line.startswith('data: ')))['proposals'][0]
+                    self.assertEqual(customer.get('/api/genie/state').json()['cart'],state['cart'])
+                    customer.post('/api/genie/cart',json={'dish_id':'ck-105','quantity':1})
+                    stale=customer.post('/api/genie/proposals/apply',json={'proposal_id':review['proposal_id']}).json()
+                    self.assertNotEqual(stale['status'],'OK')
+                    changed=customer.get('/api/genie/state').json()['cart']
+                    self.assertEqual({x['dish_id']:x['quantity'] for x in changed['items']},{'ck-105':2})
+                    reply=customer.post('/api/genie/chat',json={'message':message})
+                    event=next(block for block in reply.text.split('\n\n') if 'event: compound_cart_review' in block)
+                    review=json.loads(next(line[6:] for line in event.splitlines() if line.startswith('data: ')))['proposals'][0]
+                    applied=customer.post('/api/genie/proposals/apply',json={'proposal_id':review['proposal_id']}).json()
+                    self.assertEqual(applied['status'],'OK',applied)
+                    final=customer.get('/api/genie/state').json()
+                    self.assertEqual({x['dish_id']:x['quantity'] for x in final['cart']['items']},{'ck-103':2,'ck-105':3})
+                    self.assertEqual(final['cart']['constraints'],before['constraints'])
+                    self.assertIsNone(final['order_id'])
+                    for message,wanted in [
+                        ('set Garden Millet Bowl to one and replace Golden Lentil Millet with Pepper Millet Bowl',{'ck-100':2,'ck-105':1}),
+                        ('add one Golden Lentil Millet and remove Garden Millet Bowl',{'ck-100':2,'ck-103':1})]:
+                        old=customer.get('/api/genie/state').json()['cart']
+                        reply=customer.post('/api/genie/chat',json={'message':message})
+                        event=next(block for block in reply.text.split('\n\n') if 'event: compound_cart_review' in block)
+                        review=json.loads(next(line[6:] for line in event.splitlines() if line.startswith('data: ')))['proposals'][0]
+                        self.assertEqual(review['review']['before']['items'],old['items'])
+                        self.assertEqual({x['dish_id']:x['quantity'] for x in review['review']['snapshot']['items']},wanted)
+                        self.assertEqual(customer.get('/api/genie/state').json()['cart'],old)
+                        applied=customer.post('/api/genie/proposals/apply',json={'proposal_id':review['proposal_id']}).json()
+                        self.assertEqual(applied['status'],'OK',applied)
+                        self.assertEqual({x['dish_id']:x['quantity'] for x in applied['cart']['items']},wanted)
+                        self.assertEqual(applied['cart']['constraints'],before['constraints'])
+                    old=customer.get('/api/genie/state').json()['cart']
+                    reply=customer.post('/api/genie/chat',json={'message':'remove Pepper Millet Bowl and avoid sesame and vegetarian and spice level at most 3 and budget under ₹500 total'})
+                    event=next(block for block in reply.text.split('\n\n') if 'event: compound_cart_review' in block)
+                    review=json.loads(next(line[6:] for line in event.splitlines() if line.startswith('data: ')))['proposals'][0]
+                    proposed=review['review']['snapshot']['constraints']
+                    self.assertEqual((proposed['request_allergens'],proposed['request_diet'],proposed['max_spice_level'],proposed['budget_paise']),(['sesame'],'veg',3,49999))
+                    self.assertEqual(customer.get('/api/genie/state').json()['cart'],old)
+                    applied=customer.post('/api/genie/proposals/apply',json={'proposal_id':review['proposal_id']}).json()
+                    self.assertEqual(applied['status'],'OK',applied)
+                    self.assertEqual(applied['cart']['constraints'],proposed)
+                    self.assertEqual({x['dish_id']:x['quantity'] for x in applied['cart']['items']},{'ck-103':1})
             finally:
                 process.terminate()
                 try:process.wait(timeout=10)

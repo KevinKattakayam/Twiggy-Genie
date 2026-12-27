@@ -8,6 +8,59 @@ class BasketTests(unittest.TestCase):
         fixture.GroupCheckoutTest.setUp(self)
         self.digests={uid:sha256(fixture.TOKENS[uid].encode()).hexdigest() for uid in (1,2,3)}
     def tearDown(self):fixture.GroupCheckoutTest.tearDown(self)
+    def test_auto_repair_proposes_cost_weight_adjustments_for_unanimous_review(self):
+        import json
+        from backend.dev_api import connect
+        state=groups.inspect(self.db,1,self.gid)
+        host=next(m['member_id'] for m in state['members'] if m['mine'])
+        other=next(m['member_id'] for m in state['members'] if not m['mine'])
+        item={'selection_id':None,'dish_id':'d4','quantity':1,
+              'shares':[{'member_id':host,'weight':1},{'member_id':other,'weight':1}]}
+        review=basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        with connect(self.db) as db:
+            db.execute('UPDATE users SET budget=70 WHERE id=1')
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            for restaurant in catalog:
+                for dish in restaurant['dishes']:
+                    if dish['id']!='d4':dish['available']=False
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+        result=basket.repair(self.db,1,self.gid,applied['group_revision'],bearer_digest=self.digests[1])
+        self.assertEqual(result['status'],'PREPARED',result)
+        self.assertEqual(result['changed_selections'],0)
+        self.assertEqual(result['changed_allocations'],1)
+        proposed=result['review_id']
+        views=[basket.inspect(self.db,uid,self.gid,proposed,bearer_digest=self.digests[uid]) for uid in (1,2,3)]
+        old=views[0]['previous_items'][0]['my_share']['cost_paise']
+        new=views[0]['items'][0]['my_share']['cost_paise']
+        self.assertEqual((old,new),(10000,6667))
+        shares=[v['items'][0]['my_share']['cost_paise'] for v in views if v['items'][0]['my_share']]
+        self.assertEqual(sorted(shares),[6667,13333])
+        with self.assertRaises(groups.GroupConflict):basket.apply(self.db,1,self.gid,proposed,bearer_digest=self.digests[1])
+        with connect(self.db) as db:
+            current=json.loads(db.execute('SELECT quote_json FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(self.gid,)).fetchone()[0])
+        self.assertEqual(sorted(s['cost_paise'] for s in current['items'][0]['shares']),[10000,10000])
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,proposed,bearer_digest=self.digests[uid])
+        self.assertEqual(basket.apply(self.db,1,self.gid,proposed,bearer_digest=self.digests[1])['status'],'APPLIED')
+
+    def test_auto_allocation_repair_cannot_change_locked_selection(self):
+        from backend.dev_api import connect
+        state=groups.inspect(self.db,1,self.gid)
+        host=next(m['member_id'] for m in state['members'] if m['mine'])
+        other=next(m['member_id'] for m in state['members'] if not m['mine'])
+        item={'selection_id':None,'dish_id':'d4','quantity':1,
+              'shares':[{'member_id':host,'weight':1},{'member_id':other,'weight':1}]}
+        review=basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        selection=basket.inspect_active(self.db,1,self.gid,bearer_digest=self.digests[1])['items'][0]['selection_id']
+        locked=basket.set_lock(self.db,1,self.gid,applied['group_revision'],selection,True,bearer_digest=self.digests[1])
+        with connect(self.db) as db:db.execute('UPDATE users SET budget=70 WHERE id=1')
+        result=basket.repair(self.db,1,self.gid,locked['group_revision'],bearer_digest=self.digests[1])
+        self.assertEqual(result['status'],'NEEDS_CUSTOMER_DECISION')
+        self.assertNotIn('review_id',result)
+
     def test_auto_repair_never_changes_a_locked_unavailable_dish(self):
         import json
         from backend.dev_api import connect

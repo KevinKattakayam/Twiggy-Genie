@@ -208,7 +208,7 @@ def narrow_order_constraints(conf, raw, *, user=None):
     return result
 
 
-def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, recommendation=None, targeted_filters=None, cart_edit=None):
+def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, recommendation=None, targeted_filters=None, cart_edit=None, compound_operations=None, compound_requirements=None):
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         try:
@@ -520,6 +520,46 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             proposals=[{'kind':kind,'items':proposed_items,'before':before,'snapshot':checked,
                         'request_id':draft['request_id'],'request_revision':draft['revision'],
                         'intent_revision':recommendation['intent_revision'], 'approval_required':True}]
+        elif kind == 'compound_cart':
+            from backend.compound_cart import Intent
+            from backend.search import normalized
+            parsed=Intent.model_validate({'operations':compound_operations,'requirements':compound_requirements})
+            meal_revision_guard=ordinary_repair_meal_revision(db,uid)
+            requirements=parsed.requirements.model_dump() if parsed.requirements else None
+            trial=narrow_order_constraints(conf,requirements,user=user)
+            indexed={};counts={}
+            for restaurant in catalog:
+                for dish in restaurant['dishes']:
+                    counts[dish['id']]=counts.get(dish['id'],0)+1
+                    indexed.setdefault(normalized(dish['name'].strip()),[]).append(dish['id'])
+            proposed=dict(items)
+            def resolve(name, *, current_only):
+                choices=[did for did in indexed.get(normalized(name.strip()),[]) if counts[did]==1 and (not current_only or did in proposed)]
+                if len(choices)!=1: raise commerce.Rejected('A named dish is missing or ambiguous. Please specify the exact item.')
+                return choices[0]
+            for op in parsed.operations:
+                old=resolve(op.target,current_only=op.operation!='add')
+                if op.operation=='remove': del proposed[old]
+                elif op.operation=='set': proposed[old]=op.quantity
+                elif op.operation=='add': proposed[old]=proposed.get(old,0)+op.quantity
+                else:
+                    new=resolve(op.replacement,current_only=False)
+                    if new==old: raise commerce.Rejected('Choose a different replacement.')
+                    proposed[new]=proposed.get(new,0)+proposed.pop(old)
+                if any(type(q) is not int or not 1<=q<=20 for q in proposed.values()) or sum(proposed.values())>20:
+                    raise commerce.Rejected('The requested quantities exceed the cart limit.')
+            if proposed==items and trial==conf: raise commerce.Rejected('The requested changes do not alter the cart.')
+            try: before=commerce.snapshot(user,conf,items,catalog,require_items=False)
+            except commerce.Rejected as error: before=commerce.cart_for_review(user,conf,items,catalog,error)
+            after=commerce.snapshot(user,trial,proposed,catalog,require_items=False)
+            ordered=sorted(proposed.items())
+            verification=(allocation_verifier.verify(user,trial,catalog,[{'quantity':q,'requirements':{}} for _,q in ordered], [d for d,_ in ordered])
+                          if ordered else {'status':'VERIFIED','subtotal_paise':0})
+            if verification['status']!='VERIFIED' or verification['subtotal_paise']!=after['total_paise']:
+                raise commerce.Rejected('The complete proposed cart could not be independently verified.')
+            result={'status':'FEASIBLE','search_complete':True}
+            proposals=[{'kind':kind,'items':proposed,'before':before,'snapshot':after,
+                        'verification':verification,'ordinary_meal_revision':meal_revision_guard,'order_restrictions':requirements}]
         elif kind == 'cart_edit':
             if (not isinstance(cart_edit,dict) or set(cart_edit)!={'operation','quantity'}
                     or target not in items or cart_edit['operation'] not in ('set','remove')):
@@ -709,13 +749,14 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
                                (proposal['scope'], uid)).fetchone()
             if not scope or scope[0] != proposal['revision'] or scope[1] != PROCESS_ID or proposal['process_id'] != PROCESS_ID:
                 raise commerce.Rejected('Conversation changed; request a new review.')
-        if proposal['kind'] == 'repair':
+        if proposal['kind'] in {'repair','compound_cart'}:
             if proposal.get('ordinary_meal_revision') != ordinary_repair_meal_revision(db,uid):
                 raise commerce.Rejected('Meal intent changed; request a new repair review.')
             ordered=sorted(proposal['items'].items())
-            check=allocation_verifier.verify(user,conf,catalog,
+            verification_conf=narrow_order_constraints(conf,proposal.get('order_restrictions'),user=user) if proposal['kind']=='compound_cart' else conf
+            check=allocation_verifier.verify(user,verification_conf,catalog,
                 [{'quantity':quantity,'requirements':{}} for _,quantity in ordered],
-                [dish_id for dish_id,_ in ordered])
+                [dish_id for dish_id,_ in ordered]) if ordered else {'status':'VERIFIED','subtotal_paise':0}
             if check['status'] != 'VERIFIED' or check['subtotal_paise'] != proposal['snapshot']['total_paise']:
                 raise commerce.Rejected('Repair could not be independently reverified.')
         if proposal['kind'] in {'meal_allocation','meal_repair'}:
@@ -750,6 +791,9 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
             conf['max_spice_level'] = proposal['max_spice_level']
         elif proposal['kind'] == 'clear_eta':
             conf['max_eta_minutes'] = None
+        elif proposal['kind'] == 'compound_cart':
+            conf = narrow_order_constraints(conf,proposal.get('order_restrictions'),user=user)
+            items = proposal['items']
         elif proposal['kind'] in {'request_requirements','conversational_requirements'}:
             conf = narrow_order_constraints(conf, proposal['order_restrictions'],user=user)
         elif proposal['kind'] in {'budgets','budget_reconciliation'}:
@@ -785,7 +829,7 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
         if proposal['kind'] == 'spice':
             db.execute('DELETE FROM cart_unverified_spice WHERE user_id=?', (uid,))
             db.execute('INSERT INTO cart_spice_levels(user_id,min_spice_level,max_spice_level) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET min_spice_level=excluded.min_spice_level,max_spice_level=excluded.max_spice_level', (uid, proposal['min_spice_level'], proposal['max_spice_level']))
-        if proposal['kind'] in {'budgets','budget_reconciliation','request_requirements','conversational_requirements'}:
+        if proposal['kind'] in {'budgets','budget_reconciliation','request_requirements','conversational_requirements','compound_cart'}:
             db.execute('UPDATE cart_settings SET request_allergens=? WHERE user_id=?', (commerce.canonical(conf['request_allergens']), uid))
             if conf.get('request_diet'):
                 db.execute('INSERT INTO cart_order_diet VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET request_diet=excluded.request_diet', (uid, conf['request_diet']))
