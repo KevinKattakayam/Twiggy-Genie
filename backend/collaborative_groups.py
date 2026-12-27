@@ -130,6 +130,15 @@ def remove_member(path,uid,group_id,member_id,expected_revision,*,bearer_digest=
             raise GroupConflict('The participant must unlock their protected selections before removal.')
         if db.execute('SELECT 1 FROM group_shared_selection_locks_v1 WHERE group_id=? AND member_id=? LIMIT 1',(group_id,member_id)).fetchone():
             raise GroupConflict('The participant must unlock their shared selection before leaving.')
+        if db.execute('SELECT 1 FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone():
+            # Preserve the ability to review changes with all affected members.
+            # Removing an owner first would orphan their share and prevent a
+            # subsequent basket review from obtaining their approval.
+            from backend import group_fractional_checkout
+            evidence=group_fractional_checkout._capture(db,uid,group_id,expected_revision)
+            selections=evidence.get('selections') if evidence.get('version')==2 else [evidence['selection']]
+            if any(share['member_id']==member_id for selection in selections for share in selection['shares']):
+                raise GroupConflict('Review and approve removing the participant’s shared portions before removal.')
         # Explicitly remove selections even if database foreign keys are disabled.
         db.execute('DELETE FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))
         db.execute('DELETE FROM collaborative_requirements_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))

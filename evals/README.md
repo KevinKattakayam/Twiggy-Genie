@@ -77,3 +77,26 @@ statuses are counted as evaluator errors with unknown task and constraint
 measurements. The runner continues to later intents. The known and unknown
 metric counts remain separate, so evaluator errors do not inflate the task
 success denominator.
+
+## Connected journey evaluation profile
+
+The organizer README specifies diet, allergens and city as profile fields and
+asks for at least 25 end-to-end intents; it does not provide a default budget
+or describe a configurable evaluation budget. This application requires a
+budget to create its evaluation session. For an independent, provisional run,
+the operator may explicitly select `--profile-budget RUPEES` on the existing
+`evals.organizer_journeys` runner. The parameter applies only when a source
+profile has no budget; an existing source budget is never replaced. Each case
+records its budget and whether it came from `organizer_profile`,
+`evaluation_profile_parameter`, or was `missing`. The summary records the
+selected parameter. This parameter is a test setup choice, not an organizer
+constraint or customer clarification, and does not override limits in the
+request or expected outcome. Use an independently justified value and disclose
+it when reporting results. No default is silently applied.
+
+The parameter alone does not establish expected outcomes. Provide an independently
+reviewed private plan where catalog facts and scenario expectations support one;
+otherwise the runner retains indeterminate outcomes. Checkout remains gated on
+an explicit approval step and an independently verified cart. A run using this
+profile is not an official score. Without the parameter, a missing profile budget
+is reported as incomplete rather than inventing customer information.

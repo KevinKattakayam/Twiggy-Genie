@@ -9,6 +9,22 @@ from fastapi import HTTPException
 from backend import genie, approval_workflow_fences
 
 class GenieGuardTest(unittest.IsolatedAsyncioTestCase):
+    async def test_quantity_edit_binds_mutation_to_observed_cart(self):
+        pending = {'quantity':2, 'operation':'add', 'cart_version':7}
+        item = {'dish_id':'fixture-dish', 'name':'Fixture dish'}
+        result = {'status':'OK', 'data':{'items':[{'dish_id':'fixture-dish', 'name':'Fixture dish', 'quantity':3}]}}
+        with patch.object(genie, 'execute_tool', new=AsyncMock(return_value=result)) as execute:
+            outcome = await genie.apply_quantity_edit(None, pending, item)
+        self.assertEqual(outcome['status'], 'OK')
+        self.assertEqual(execute.await_args.args[2], {'dish_id':'fixture-dish', 'quantity':2,
+            'operation':'add', 'expected_cart_version':7})
+
+    async def test_quantity_edit_does_not_claim_unconfirmed_mutation(self):
+        with patch.object(genie, 'execute_tool', new=AsyncMock(side_effect=genie.CartUpdateUnconfirmed)):
+            outcome = await genie.apply_quantity_edit(None, {'quantity':1, 'operation':'add', 'cart_version':2},
+                                                       {'dish_id':'fixture-dish'})
+        self.assertEqual(outcome['status'], 'UNKNOWN')
+
     async def test_openai_predispatch_reservation_and_rejection(self):
         from types import SimpleNamespace
         import httpx

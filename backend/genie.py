@@ -3782,16 +3782,21 @@ async def resolve_pending_quantity(mcp, pending, message):
         return {'status':'REJECTED', 'message':'That quantity clarification expired. Please request the change again.'}
     if current['data']['cart_version'] != pending['cart_version']:
         return {'status':'REJECTED', 'message':'Your cart or profile changed. Please request the quantity change again.'}
+    return await apply_quantity_edit(mcp, pending, matches[0])
+
+
+async def apply_quantity_edit(mcp, pending, item):
+    """Apply user-authored quantity evidence against the observed cart version."""
     try:
         result = await execute_tool(mcp, 'add_to_cart', {
-            'dish_id': matches[0]['dish_id'], 'quantity': pending['quantity'],
+            'dish_id': item['dish_id'], 'quantity': pending['quantity'],
             'operation': pending['operation'], 'expected_cart_version': pending['cart_version'],
         })
     except CartUpdateUnconfirmed:
         return {'status':'UNKNOWN', 'message':'The cart update could not be confirmed. Review the live cart before retrying.'}
     if result.get('status') != 'OK':
         return {'status':'REJECTED', 'message':result.get('message', 'The cart could not be updated.')}
-    updated = next((item for item in result['data']['items'] if item['dish_id'] == matches[0]['dish_id']), None)
+    updated = next((entry for entry in result['data']['items'] if entry['dish_id'] == item['dish_id']), None)
     if updated is None:
         return {'status':'UNKNOWN', 'message':'The cart update could not be verified. Review the live cart.'}
     return {'status':'OK', 'message':f"Updated {updated['name']} to {updated['quantity']} portions."}
@@ -4932,15 +4937,23 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             requested_edit = None
                         handled = False
                         if requested_edit is not None:
-                            issue = await validate_quantity_edit(mcp, requested_edit, {})
-                            if issue and (issue['status'] == 'CLARIFY' or issue.get('message') == 'Could not verify the current cart.'):
-                                if issue.get('pending'):
-                                    s['pending_quantity'] = issue['pending']
-                                yield event('tool_completed', {'label':LABELS['view_cart'], 'tool':'view_cart', 'source':'application', 'status':'OK' if issue['status'] == 'CLARIFY' else 'REJECTED'})
-                                yield event('text', {'text':issue['message']})
-                                s['history'] = (s['history'] + [{'role':'user','content':body.message},
-                                                               {'role':'assistant','content':issue['message']}])[-12:]
-                                handled = True
+                            current = await call(mcp, 'view_cart', {})
+                            items = current.get('data', {}).get('items', []) if current.get('status') == 'OK' else []
+                            matches = [item for item in items if requested_edit.target is None or requested_edit.target in item['name'].casefold()]
+                            if current.get('status') != 'OK':
+                                result = {'status':'REJECTED', 'message':'Could not verify the current cart.'}
+                            elif len(matches) != 1:
+                                s['pending_quantity'] = {'operation':requested_edit.operation, 'quantity':requested_edit.quantity,
+                                    'cart_version':current['data']['cart_version'], 'created_at':time.monotonic()}
+                                result = {'status':'CLARIFY', 'message':'Which cart item should I change?'}
+                            else:
+                                result = await apply_quantity_edit(mcp, {'quantity':requested_edit.quantity,
+                                    'operation':requested_edit.operation, 'cart_version':current['data']['cart_version']}, matches[0])
+                            yield event('tool_completed', {'label':'Updating your cart', 'status':result['status']})
+                            yield event('text', {'text':result['message']})
+                            s['history'] = (s['history'] + [{'role':'user','content':body.message},
+                                                           {'role':'assistant','content':result['message']}])[-12:]
+                            handled = True
                         if not handled:
                             requested_workflow=(workflow_routing.classify(body.message)
                                                 if not pending_quantity and not pending_budget else None)

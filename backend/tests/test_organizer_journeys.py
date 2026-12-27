@@ -5,6 +5,20 @@ from evals.organizer_journeys import validate_plan, summarize
 class JourneyPlanTests(unittest.TestCase):
     def setUp(self):
         self.case={'text':'Show vegetarian meals without soy','profile':{'diet':'veg','allergens':['soy'],'city':'Exampleville'}}
+    def test_evaluation_budget_is_opt_in_and_not_organizer_evidence(self):
+        from evals.organizer_journeys import with_profile_budget
+        evaluated, source = with_profile_budget(self.case, 500)
+        self.assertEqual(source, 'evaluation_profile_parameter')
+        self.assertEqual(evaluated['profile']['budget'], 500)
+        self.assertNotIn('budget', self.case['profile'])
+        with self.assertRaises(ValueError):
+            validate_plan(evaluated, {'steps':[{'action':'followup','message':'500','evidence':'500'}]})
+        explicit = {**self.case, 'profile': {**self.case['profile'], 'budget': 100}}
+        self.assertEqual(with_profile_budget(explicit, 500)[0]['profile']['budget'], 100)
+        self.assertEqual(with_profile_budget(explicit, 500)[1], 'organizer_profile')
+        self.assertEqual(with_profile_budget(self.case, None)[1], 'missing')
+        with self.assertRaises(ValueError): with_profile_budget(self.case, -1)
+
     def test_followup_requires_source_evidence(self):
         plan={'steps':[{'action':'followup','message':'Without soy','evidence':'without soy'}]}
         self.assertEqual(len(validate_plan(self.case,plan)),1)

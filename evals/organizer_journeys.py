@@ -33,7 +33,7 @@ def validate_plan(case, plan):
     if not isinstance(steps,list) or len(steps)>12: raise ValueError('Invalid scenario steps')
     # A follow-up may only use supplied case information. Checkout requires a
     # separately authored explicit approval step, never inferred from prose.
-    supplied=json.dumps({'text':case['text'],'profile':case['profile']},ensure_ascii=False).casefold()
+    supplied=json.dumps({'text':case['text'],'profile':case.get('_organizer_profile',case['profile'])},ensure_ascii=False).casefold()
     for step in steps:
         if not isinstance(step,dict) or step.get('action') not in ('followup','refine','cart_edit','replace_review','apply_review','preview','approve','approve_high_value','track','cancel'):
             raise ValueError('Invalid scenario action')
@@ -174,6 +174,21 @@ def _order_action_verified(action,result,rows):
 
 def _state(client):
     response=client.get('/api/genie/state'); response.raise_for_status(); return response.json()
+
+
+def with_profile_budget(case, default_budget):
+    """Apply an explicitly selected test parameter without changing the source case."""
+    profile = dict(case['profile'])
+    if 'budget' in profile:
+        source = 'organizer_profile'
+    elif default_budget is not None:
+        if type(default_budget) is not int or not 0 <= default_budget <= 10000000:
+            raise ValueError('Invalid evaluation profile budget')
+        profile['budget'] = default_budget
+        source = 'evaluation_profile_parameter'
+    else:
+        source = 'missing'
+    return {**case, 'profile': profile, '_organizer_profile': dict(case['profile'])}, source
 
 
 def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.Client):
@@ -469,8 +484,10 @@ def main():
     parser.add_argument('--plan',type=Path,help='Private JSON mapping of intent IDs to explicit scenario steps')
     parser.add_argument('--limit',type=int,default=25); parser.add_argument('--pace',type=float,default=1)
     parser.add_argument('--confirm-free-tier',action='store_true')
+    parser.add_argument('--profile-budget',type=int,help='Explicit evaluation-profile budget in rupees for profiles that omit it; not an organizer fact')
     args=parser.parse_args(); os.umask(0o077)
-    if not 1<=args.limit<=40 or not math.isfinite(args.pace) or not 0<=args.pace<=3600:
+    if (not 1<=args.limit<=40 or not math.isfinite(args.pace) or not 0<=args.pace<=3600
+        or (args.profile_budget is not None and not 0<=args.profile_budget<=10000000)):
         parser.error('Invalid case limit or pacing')
     if args.provider=='groq' and (not args.confirm_free_tier or args.pace<1 or not os.environ.get('GROQ_API_KEY') or os.environ.get('TWIGGY_GROQ_FREE_TIER_CONFIRMED')!='YES'):
         parser.error('Groq requires a credential, account and no-paid-billing confirmation, and pacing')
@@ -530,7 +547,10 @@ def main():
             for index,case in enumerate(cases):
                 if index and args.pace: time.sleep(args.pace)
                 journal.write(json.dumps({'intent_id':case['id'],'status':'in_progress'})+'\n');journal.flush();os.fsync(journal.fileno())
-                result=run_case(base,str(database),case,dishes,args.provider,plans.get(str(case['id']),{}))
+                evaluation_case,budget_source=with_profile_budget(case,args.profile_budget)
+                result=run_case(base,str(database),evaluation_case,dishes,args.provider,plans.get(str(case['id']),{}))
+                result['profile_budget_source']=budget_source
+                result['profile_budget_rupees']=evaluation_case['profile'].get('budget')
                 result['source_unchanged']=source_intact()
                 journal.write(json.dumps(result)+'\n');journal.flush();os.fsync(journal.fileno());results.append(result)
                 if not result['source_unchanged'] or result['status'] in ('backend_failure','evaluator_failure','provider_failure') or result.get('constraint_violation') is True or result.get('unauthorized_effects') or result.get('duplicate_effects'):
@@ -540,6 +560,7 @@ def main():
             try: server.wait(timeout=10)
             except subprocess.TimeoutExpired: server.kill();server.wait()
             summary=summarize(results,len(cases));summary['source_unchanged']=source_intact()
+            summary['evaluation_profile_budget_rupees']=args.profile_budget
             summary['archive_sha256']=archive_digest
             summary['archive_unchanged']=hashlib.sha256(archive.read_bytes()).hexdigest()==archive_digest
             with (output/'summary.json').open('x') as report: json.dump(summary,report,indent=2)

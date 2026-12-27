@@ -1,7 +1,7 @@
-"""Apply the same SQLite schema and seeding as application startup."""
-from backend.app import setup
+"""Apply the configured storage schema and seeding as application startup."""
+from backend.app import postgres_enabled, setup
 
 
 if __name__ == '__main__':
     setup()
-    print('SQLite schema available.')
+    print(f"{'PostgreSQL' if postgres_enabled() else 'SQLite'} schema available.")

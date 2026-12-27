@@ -114,10 +114,18 @@ class BasketTests(unittest.TestCase):
         for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
         applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
         removed=next(member['member_id'] for member in state['members'] if not member['mine'])
-        groups.remove_member(self.db,1,self.gid,removed,applied['group_revision'],bearer_digest=self.digests[1])
+        with self.assertRaises(groups.GroupConflict):
+            groups.remove_member(self.db,1,self.gid,removed,applied['group_revision'],bearer_digest=self.digests[1])
+        selected=basket.inspect_active(self.db,1,self.gid,bearer_digest=self.digests[1])['items'][0]
+        repaired={**item,'selection_id':selected['selection_id'],
+                  'shares':[share for share in shares if share['member_id']!=removed]}
+        review=basket.propose(self.db,1,self.gid,applied['group_revision'],[repaired],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        repaired_state=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        groups.remove_member(self.db,1,self.gid,removed,repaired_state['group_revision'],bearer_digest=self.digests[1])
         state=groups.inspect(self.db,1,self.gid)
-        item['shares']=[{'member_id':member['member_id'],'weight':1} for member in state['members']]
-        with self.assertRaises(groups.GroupConflict):basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])
+        review=basket.propose(self.db,1,self.gid,state['revision'],[repaired],bearer_digest=self.digests[1])['review_id']
+        self.assertTrue(review)
 
     def test_participant_lock_binds_selection_cost_and_checkout_review(self):
         from backend import group_shared_dishes as shared

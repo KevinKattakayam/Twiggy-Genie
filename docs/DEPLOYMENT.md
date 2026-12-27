@@ -37,9 +37,11 @@ not verify MCP, provider quota or complete ordering. Decide who receives and
 acts on a failure before relying on monitoring; no notification service is
 configured by this project.
 
-PostgreSQL has no validated adapter. SQLite rehearsal requires a single
-instance and a persistent volume. Public-repository creation, external HTTPS
-interoperability and actual deployment remain unverified.
+PostgreSQL has a bounded application adapter, not full feature parity; see
+[the PostgreSQL application slice](POSTGRESQL_APPLICATION_V12.md) and the V21
+catalog note below. Use SQLite for the full customer workflow described here.
+SQLite rehearsal requires a single instance and a persistent volume. External
+HTTPS interoperability and actual deployment remain unverified.
 
 ## Repeatable local setup
 
@@ -65,10 +67,11 @@ headers. Limit request bodies and set rate limits on signup, login, and
 eval issuance. Apply redaction at the proxy and app monitoring layers.
 Rehearse with the expected judge request rate before enabling public access.
 
-## PostgreSQL availability and future acceptance
+## PostgreSQL availability and acceptance
 
-The application currently opens SQLite directly. An isolated PostgreSQL
-service is required before validating a replacement adapter. A read-only
+The opt-in PostgreSQL adapter supports only a bounded set of application
+operations; unsupported operations do not fall back to SQLite. An isolated
+PostgreSQL service is required for deployment-specific acceptance. A read-only
 connection preflight, using an isolated service configured in libpq, is:
 
 ```sh
@@ -76,13 +79,12 @@ PGSERVICE=twiggy_test psql -X -v ON_ERROR_STOP=1 -Atc 'SELECT 1'
 ```
 
 Use a dedicated empty test database and a role limited to that database.
-This command tests connectivity. The application acceptance procedure begins
-after the PostgreSQL adapter exists: apply PostgreSQL migrations twice,
-then point a locally started API at that database and run both HTTP eval
-commands. Separately exercise account isolation, owner-scoped restart
-recovery and two simultaneous placements on separate database connections.
-SQLite lock and migration behavior supplies no PostgreSQL acceptance
-evidence.
+This command tests connectivity only. Follow the bounded capability and
+configuration guidance in [the application slice](POSTGRESQL_APPLICATION_V12.md),
+and test its opt-in acceptance against a disposable database. Separately
+exercise account isolation, owner-scoped restart recovery and concurrent
+placements. SQLite lock and migration behavior supplies no PostgreSQL
+acceptance evidence.
 
 ## Reviewable single-host staging configuration
 
@@ -441,8 +443,7 @@ This is a lifetime, database-local admission heuristic. Token estimates can diff
 
 ### PostgreSQL mapped catalog import (V21)
 
-The earlier PostgreSQL availability notes above describe their historical
-checkpoint. PostgreSQL now has a bounded commerce and Genie integration,
+PostgreSQL has a bounded commerce and Genie integration,
 including reviewed, read-only Groq-assisted discovery; general conversational
 edits, durable workflow leases and full backend parity remain open. Configure `TWIGGY_POSTGRES_DSN` and
 `TWIGGY_POSTGRES_RECOVERY_EPOCH` securely, then import mapped inputs:
