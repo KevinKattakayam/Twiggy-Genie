@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import time
+import threading
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -462,9 +463,50 @@ class PrivateAPIResponses:
         await self.app(scope, receive, send_private)
 
 
+class ProductionAdmission:
+    """Bound account creation, authentication and public evaluator issuance."""
+    LIMITS = {'/api/genie/signup': 10, '/api/genie/login': 30, '/api/eval/token': 60,
+              '/api/genie/chat': 20, '/api/genie/voice/transcribe': 10}
+
+    def __init__(self, app):
+        self.app = app
+        self.lock = threading.Lock()
+        self.windows = {}
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get('path', '')
+        if scope['type'] != 'http' or scope.get('method') != 'POST' or path not in self.LIMITS:
+            return await self.app(scope, receive, send)
+        now = time.monotonic()
+        client = scope.get('client')
+        address = client[0] if client else 'unknown'
+        key = (address, path)
+        with self.lock:
+            self.windows = {k: v for k, v in self.windows.items() if now - v[0] < 60}
+            start, count = self.windows.get(key, (now, 0))
+            allowed = count < self.LIMITS[path] and (key in self.windows or len(self.windows) < 10000)
+            if allowed:
+                self.windows[key] = (start, count + 1)
+            retry = max(1, int(60 - (now - start)) + 1)
+        if not allowed:
+            return await JSONResponse({'detail':'Request limit reached.'}, status_code=429,
+                                      headers={'Retry-After':str(retry), 'Cache-Control':'no-store'})(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(PrivateAPIResponses)
 app.add_middleware(HTTPMetrics)
+if os.environ.get('TWIGGY_PRODUCTION') == '1':
+    if postgres_enabled() or not os.path.isabs(DB) or not configured_list('TWIGGY_WEB_HOSTS') or not mcp_hosts:
+        raise RuntimeError('Production requires an absolute SQLite path and explicit host settings')
+    if not os.environ.get('TWIGGY_CATALOG_SOURCE'):
+        raise RuntimeError('Production requires an explicit catalog source')
+    if not os.environ.get('TWIGGY_WORKFLOW_ESTIMATED_TOKEN_LIMIT') or not os.environ.get('TWIGGY_WORKFLOW_OBSERVED_TOKEN_LIMIT'):
+        raise RuntimeError('Production requires provider token limits')
+    from backend.workflow_context import Workflow
+    Workflow.start(1)
+    app.add_middleware(ProductionAdmission)
 web_hosts = configured_list('TWIGGY_WEB_HOSTS')
 if web_hosts:
     if '*' in web_hosts:

@@ -57,6 +57,30 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 python -m unittest backend.tests.te
 
 ## Repeatable local setup
 
+For an organizer-backed deployment, initialize a new private persistent database
+and an audit file outside the source tree. The listed availability policy treats
+listed dishes as available in the simulator. Keep both files private.
+
+```sh
+sh tools/initialize_production_catalog.sh /srv/twiggy/venv/bin/python \
+  /private/organizer.zip /var/lib/twiggy/twiggy.sqlite3 /private/import-audit.json
+```
+
+Set the values in `deploy/twiggy.env.example` using a private environment file.
+The production switch enables per-process per-client limits on signup, login,
+chat, speech transcription and evaluation-token creation. Configure a trusted reverse proxy to forward verified
+client addresses, and independently test edge limits against expected judge
+traffic. The local limits reset on restart and do not coordinate multiple workers.
+Use one worker. The existing systemd template starts it with:
+
+```sh
+/srv/twiggy/venv/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8001 --workers 1 --no-access-log --proxy-headers --forwarded-allow-ips=127.0.0.1
+```
+
+Terminate HTTPS at an authorized reverse proxy and preserve streaming responses.
+Restrict forwarded headers to the proxy, preserve the public evaluation-token
+request shape, and verify restart, backup, TLS, rate limits and SSE on the host.
+
 From the project directory, create a Python 3.12 virtual environment and
 install `requirements.lock`. Set `TWIGGY_DEV_DB` to a file under a private
 directory owned by the service user.
