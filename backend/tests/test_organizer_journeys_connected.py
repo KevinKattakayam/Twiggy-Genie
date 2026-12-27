@@ -1,0 +1,54 @@
+"""Synthetic integration of the journey runner with real local Genie and MCP."""
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+import httpx
+from evals.organizer_journeys import run_case
+
+ROOT=Path(__file__).resolve().parents[2]
+
+
+class ConnectedJourneyTests(unittest.TestCase):
+    def test_synthetic_discovery_and_separate_observer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); db=root/'catalog.sqlite3'
+            subprocess.run([sys.executable,'-m','tools.import_catalog','--format','json',
+                '--mapping','data/fixtures/independent_catalog/mapping.json',
+                '--restaurants','data/fixtures/independent_catalog/restaurants.json',
+                '--dishes','data/fixtures/independent_catalog/dishes.json',
+                '--source','independent-synthetic-v1','--availability','strict',
+                '--database',str(db),'--audit',str(root/'audit.json')],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+            base=f'http://127.0.0.1:{port}'
+            env={**os.environ,'TWIGGY_DEV_DB':str(db),'TWIGGY_CATALOG_SOURCE':'independent-synthetic-v1',
+                 'TWIGGY_PROVIDER':'demo','TWIGGY_MCP_URL':base+'/mcp','NO_PROXY':'127.0.0.1,localhost'}
+            process=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(port),'--no-access-log'],cwd=ROOT,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                with httpx.Client(timeout=1,trust_env=False) as client:
+                    for _ in range(100):
+                        if process.poll() is not None: self.fail('Local synthetic server exited')
+                        try:
+                            if client.get(base+'/ready').status_code==200: break
+                        except httpx.HTTPError: pass
+                        time.sleep(.1)
+                    else:self.fail('Local synthetic server unavailable')
+                case={'id':1,'text':'I want Golden Lentil Millet','profile':{'city':'Mysuru','diet':'veg','allergens':['peanut'],'budget':500},'expect':{'diet_ok':True,'no_allergen':'peanut'}}
+                dishes={'ck-103':{'veg_type':'veg','jain_friendly':True,'allergens':[],'price':190}}
+                result=run_case(base,str(db),case,dishes,'demo',{'completion':'discovery','expected':{'dish_ids':['ck-103']}})
+                self.assertEqual(result['status'],'success',result.get('reasons'))
+                self.assertTrue(result['task_completed'])
+                self.assertGreater(result['tool_calls'],0)
+                self.assertEqual(result['orders_observed'],0)
+            finally:
+                process.terminate()
+                try:process.wait(timeout=10)
+                except subprocess.TimeoutExpired:process.kill();process.wait()
+
+if __name__=='__main__':unittest.main()

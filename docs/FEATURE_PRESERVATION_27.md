@@ -577,3 +577,18 @@ The [V15 organizer acceptance matrix](ORGANIZER_V15_ACCEPTANCE.md) maps each req
 | G2 | Consent-gated learning uses uncancelled delivered simulated orders, and budget affinity uses prospective whole-cart subtotal. Synthetic independent owner, reset and constraint cases check ranking. | Live model and browser recommendation-quality acceptance remain open. |
 | B3 | Tab-scoped invitation handoff survives login reload; users can add discovered dishes and edit their own selections through the existing revision-checked group API. | Real multi-session browser acceptance and shared-dish portion splitting remain open. |
 | B4 | Opt-in approximate device location is separated from weather consent; provider attribution is visible. A single synthetic-location Open-Meteo request returned a fresh observation. | Real-device, weather-driven ranking and applicable provider terms remain open. |
+
+## V18 implementation continuity
+
+The existing A–M roadmap and provisional 226-cluster inventory remain in
+force. V18 adds: interrupted-chat handling with an authoritative cart refresh;
+a host-facing shared-dish **quote** that independently checks participant
+eligibility and allocates exact paise without modifying the basket; a fenced
+PostgreSQL local order-event projection worker; and the provisional organizer
+journey runner described in `ORGANIZER_V18_JOURNEYS.md`. These are bounded
+vertical slices, not acceptance of their workstreams. Shared-dish portions,
+execution, approval, checkout, repair and receipts remain outstanding; cost
+weights are not verified serving sizes. PostgreSQL Genie parity, external
+outbox delivery and independent disaster recovery remain outstanding. The
+organizer scoring contract, live provider, real-device and external acceptance
+remain open. No existing roadmap requirement has been removed.
