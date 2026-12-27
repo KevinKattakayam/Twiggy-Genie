@@ -11,6 +11,16 @@ the simulated order, and cancelled it. The connected organizer run attempted 25
 unique original cases and recorded 25 indeterminate outcomes. External HTTPS
 acceptance and device-based voice acceptance are pending.
 
+V55 attempted all 40 original organizer intents across two immutable source
+snapshots. The combined results were 22 verified successes and 18 indeterminate,
+with no observed constraint violations, unauthorized effects, or duplicates.
+The 41 attempts included one repeated venue case and recorded 118 MCP calls.
+Across the 40 unique cases, mean latency was 1.067 seconds, p50 0.772 seconds,
+and p95 2.600 seconds. Five turns reported 24,954 input and 2,267 output tokens.
+Authoritative cost was unavailable. Two independently authored continuations
+completed chat-driven simulated orders through cancellation. These results are
+provisional and require independent review where outcomes remain indeterminate.
+
 The historical live baseline for 40 original first turns recorded 15 verified
 outcomes and 25 indeterminate outcomes. Follow the [evaluation instructions](evals/README.md)
 to reproduce a private run and the [deployment guide](docs/DEPLOYMENT.md) to
