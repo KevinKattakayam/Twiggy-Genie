@@ -82,6 +82,7 @@ class MixedBasketTests(unittest.TestCase):
         self.assertFalse(mixed.inspect(self.db,2,self.gid,second,bearer_digest=self.digests[2])['approval_required'])
         mixed.revoke_approval(self.db,2,self.gid,second,bearer_digest=self.digests[2])
         self.assertTrue(mixed.inspect(self.db,2,self.gid,first,bearer_digest=self.digests[2])['approval_required'])
+        mixed.approve(self.db,2,self.gid,first,allow_equivalent=True,bearer_digest=self.digests[2])
         altered=[{**entry,'shares':[dict(share) for share in entry['shares']]} for entry in shared]
         altered[0]['shares'][0]['weight']=2
         changed=mixed.propose(self.db,1,self.gid,revision,personal,altered,bearer_digest=self.digests[1])['review_id']
