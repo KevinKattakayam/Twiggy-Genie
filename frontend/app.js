@@ -449,7 +449,7 @@ function providerLabel(provider) {
     $('review-clear-spice').hidden = !c.spice_required && c.min_spice_level == null && c.max_spice_level == null;
     if (c.spice_required) $('preferences').append(document.createTextNode(' · Spice requirement: unverified'));
     if (!data.items.length) { const el=node('div',undefined,'empty'); el.append(node('span','◌'),node('strong','A little room for something good.'),node('p','Your picks will appear here.')); root.append(el); if (focused) $('message').focus({preventScroll:true}); return; }
-    data.items.forEach(item => {const row=node('div',undefined,'cart-item'), left=node('div'), controls=node('div',undefined,'qty'); const listed = data.checkout_ready === false && item.listed_unit_price_paise != null; left.append(node('strong',item.name),node('div',listed ? money(item.listed_unit_price_paise)+' each · current listing' : item.unit_price_paise == null ? 'Price unavailable' : money(item.unit_price_paise)+' each','fine')); const minus=node('button','−'); minus.setAttribute('aria-label','Remove one '+item.name); const plus=node('button','+'); plus.setAttribute('aria-label','Add one '+item.name); minus.disabled = cartEditUnknown; minus.onclick=()=>edit(item.dish_id,item.quantity-1,'set'); plus.disabled = data.checkout_ready === false || cartEditUnknown; plus.onclick=()=>edit(item.dish_id,item.quantity+1,'set'); controls.append(minus,node('span',String(item.quantity)),plus); left.append(controls); row.append(left,node('strong',money(item.unit_price_paise == null ? null : item.unit_price_paise*item.quantity))); root.append(row);});
+    data.items.forEach(item => {const row=node('div',undefined,'cart-item'), left=node('div'), controls=node('div',undefined,'qty'); const listed = data.checkout_ready === false && item.listed_unit_price_paise != null; left.append(node('strong',item.name),node('div',listed ? money(item.listed_unit_price_paise)+' each · current listing' : item.unit_price_paise == null ? 'Price unavailable' : money(item.unit_price_paise)+' each','fine')); const minus=node('button','−'); minus.setAttribute('aria-label','Remove one '+item.name); const plus=node('button','+'); plus.setAttribute('aria-label','Add one '+item.name); minus.disabled = cartEditUnknown; minus.onclick=()=>edit(item.dish_id,item.quantity-1,'set'); plus.disabled = data.checkout_ready === false || cartEditUnknown; plus.onclick=()=>edit(item.dish_id,item.quantity+1,'set'); controls.append(minus,node('span',String(item.quantity)),plus); left.append(controls); const replace=node('button','Review replacement','secondary'); replace.type='button'; replace.disabled=cartEditUnknown || recoveryActive || contractUnresolved; replace.onclick=()=>showTargetedReplacement(item); left.append(replace); row.append(left,node('strong',money(item.unit_price_paise == null ? null : item.unit_price_paise*item.quantity))); root.append(row);});
     if (focused) {
       const replacement = [...root.querySelectorAll('button:not(:disabled)')].find(button => button.getAttribute('aria-label') === focused);
       (replacement || root.querySelector('button:not(:disabled)') || $('message')).focus({preventScroll:true});
@@ -830,6 +830,25 @@ function providerLabel(provider) {
     root.append(node('p','These results cover only supplied choices. The requirement, basket, and checkout each need your approval.','fine'));
     root.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
   }
+  function showTargetedReplacement(item) {
+    if (!Number.isInteger(cart?.cart_version) || recoveryActive || contractUnresolved || cartEditUnknown) return;
+    const version=cart.cart_version, scope=currentCartScope, root=$('proposal');
+    root.replaceChildren(node('h2','Review a replacement for '+item.name));root.hidden=false;
+    const form=node('form',undefined,'form-grid');
+    const cheaper=node('input');cheaper.type='checkbox';const cheaperLabel=node('label',' Lower listed item price');cheaperLabel.prepend(cheaper);
+    const milder=node('input');milder.type='checkbox';const milderLabel=node('label',' Lower listed spice level');milderLabel.prepend(milder);
+    const cuisine=node('input');cuisine.maxLength=120;const cuisineLabel=node('label','Listed cuisine (optional) ');cuisineLabel.append(cuisine);
+    const submit=node('button','Find verified choices','primary');submit.type='submit';
+    form.append(cheaperLabel,milderLabel,cuisineLabel,node('p','Only saved profile and current-order requirements apply. Add any new restriction before searching. The complete basket is checked; nothing changes until you approve.','fine'),submit);
+    form.onsubmit=async event=>{event.preventDefault();submit.disabled=true;try{
+      const result=await post('cart/replacement-review',{target_dish_id:item.dish_id,expected_cart_version:version,
+        lower_price:cheaper.checked,lower_spice:milder.checked,cuisine:cuisine.value.trim()});
+      if(scope!==currentCartScope)return;
+      await requestProposal('repair',null,null,false,{},result);
+    }catch(error){announce(error.message);}finally{submit.disabled=false;}};
+    root.append(form);root.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
+  }
+
   async function requestProposal(kind, slots, expectedCartVersion = null, boundedChoices = false, extra = {}, existingResult = null) {
     try {
       const result = existingResult || await post('proposals', {kind, slots, expected_cart_version:expectedCartVersion, ...extra});
@@ -1237,6 +1256,26 @@ function providerLabel(provider) {
     finally { if (cart) renderCart(cart); }
   };
 
+  async function updateFavorite(dishId, removeOnly=false) {
+    const scope=currentCartScope;
+    if (!scope || typeof dishId!=='string' || !dishId) throw Error('Sign in and select a listed dish first.');
+    const response=await fetch('/api/genie/preferences',{cache:'no-store'});
+    if(!response.ok)throw Error('Sign in to manage preferences.');
+    const saved=await response.json();
+    if(scope!==currentCartScope || !Array.isArray(saved.favorite_dish_ids) || !Number.isInteger(saved.revision)) throw Error('Preferences unavailable; load them again.');
+    if(saved.expired)throw Error('Saved preferences have expired. Load and update them before changing favorites.');
+    const exists=saved.favorite_dish_ids.includes(dishId);
+    if(removeOnly && !exists){announce('That favorite has already been removed.');return;}
+    const next=exists?saved.favorite_dish_ids.filter(id=>id!==dishId):removeOnly?saved.favorite_dish_ids:[...saved.favorite_dish_ids,dishId];
+    if(next.length>20)throw Error('Remove a favorite before adding another.');
+    await post('preferences',{expected_revision:saved.revision,enabled:saved.enabled,cuisines:saved.cuisines,
+      preferred_spice:saved.preferred_spice,preferred_budget_paise:saved.preferred_budget_paise,
+      expires_at:saved.expires_at,favorite_dish_ids:next});
+    preferenceRevision=null;preferenceScope=null;
+    if(scope!==currentCartScope)return;
+    announce((exists?'Favorite removed.':'Favorite saved.')+(saved.enabled?'':' Preference ranking is currently disabled.'));
+  }
+
   function recommendations(data) {
     const root = $('recommendations');
     root.replaceChildren();
@@ -1313,6 +1352,11 @@ function providerLabel(provider) {
       const checks = node('ul');
       (dish.eligibility_checks || []).forEach(check => checks.append(node('li', check)));
       details.append(checks); body.append(details);
+      if(typeof dish.id==='string' && dish.id){
+        const favorite=node('button','Save or remove favorite','secondary');favorite.type='button';
+        favorite.onclick=async()=>{favorite.disabled=true;try{await updateFavorite(dish.id);}catch(error){announce(error.message);}finally{favorite.disabled=false;}};
+        body.append(favorite);
+      }
       if (!data.read_only && dish.available !== false && restaurant.open !== false) {
         const hasRequest = Boolean(data.grounded_evidence?.request_id || data.request_id);
         const button = node('button', hasRequest ? 'Review selection' : 'Add to cart');
@@ -1594,7 +1638,7 @@ function providerLabel(provider) {
     } catch(error) { if (scope===currentCartScope) announce(error.message || 'Evidence could not be retrieved.'); }
     finally { button.disabled=false; }
   };
-  $('entry').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const data=await post('session',{city:String(f.get('city')).trim(),diet:f.get('diet'),allergens:String(f.get('allergens')).split(',').map(x=>x.trim()).filter(Boolean),budget:Number(f.get('budget')),use_demo_location:f.has('use_demo_location')});$('onboarding').hidden=true;$('account').hidden=true;$('settings').hidden=true;$('chat-panel').hidden=false;document.body.classList.add('in-session');$('session-label').textContent='TEMPORARY SESSION';$('location-mode').hidden=!data.profile.use_demo_location;$('provider').textContent=providerLabel(data.provider);renderCart(data.cart);if(!checkCartMarker(data.cart_scope)) announce(data.profile.use_demo_location ? 'Temporary session started with a synthetic Pune delivery point.' : 'Temporary development session started.');void refreshPendingCartOperations();}catch(err){announce(err.message)}};
+  $('entry').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const data=await post('session',{city:String(f.get('city')).trim(),diet:f.get('diet'),allergens:String(f.get('allergens')).split(',').map(x=>x.trim()).filter(Boolean),budget:Number(f.get('budget')),use_demo_location:f.has('use_demo_location')});$('onboarding').hidden=true;$('account').hidden=true;$('settings').hidden=true;$('chat-panel').hidden=false;document.body.classList.add('in-session');$('session-label').textContent='TEMPORARY SESSION';$('location-mode').hidden=!data.profile.use_demo_location;$('provider').textContent=providerLabel(data.provider);renderCart(data.cart);if(!checkCartMarker(data.cart_scope)) announce(data.profile.use_demo_location ? 'Temporary session started with a synthetic catalog location, not your address.' : 'Temporary development session started.');void refreshPendingCartOperations();}catch(err){announce(err.message)}};
   $('checkpoint-purge').onclick=async()=>{
     try {
       const result=await post('request-checkpoints/purge-expired');
@@ -1821,7 +1865,7 @@ function providerLabel(provider) {
     $('cart').inert = true;
     $('recommendations').inert = true;
     $('review').disabled = true;
-    const root=$('order');root.replaceChildren(node('p','PLACEMENT OUTCOME UNKNOWN','eyebrow'),node('h2','Check your order status'),node('p','The response was lost. Do not place another order while the outcome is unknown.'));root.hidden=false;const check=node('button','Check outcome','secondary');check.onclick=async()=>{try{const retried=retry ? await post('approve/retry',retry) : null;const result=retried && retried.status!=='OK' ? retried : await post('recover');if(result.status==='OK'){if(result.read_only){const root=$('order');root.replaceChildren(node('p','READ-ONLY RECOVERY','eyebrow'),node('h2','Simulated order: '+result.order.state),node('p','This development session has ended. This status is read-only. No new order was placed.'));root.hidden=false}else {
+    const root=$('order');root.replaceChildren(node('p','PLACEMENT OUTCOME UNKNOWN','eyebrow'),node('h2','Check your order status'),node('p','The response was lost. Do not place another order while the outcome is unknown.'));root.hidden=false;const check=node('button','Check outcome','secondary');check.onclick=async()=>{try{let retried=null;if(retry){try{retried=await post('approve/retry',retry);}catch(_){/* Check the authoritative recovery path below. */}}const result=['OK','NOT_COMMITTED'].includes(retried?.status)?retried:await post('recover');if(result.status==='NOT_COMMITTED'){const state=await fetch('/api/genie/state',{cache:'no-store'});if(!state.ok){announce('The placement did not commit, but the cart could not be refreshed. Check again.');return;}const current=await state.json();if(!current.cart || current.cart_scope!==currentCartScope){announce('The session changed. Sign back into the original account to check the cart.');return;}recoveryActive=false;$('cart').inert=false;$('recommendations').inert=false;renderCart(current.cart);root.replaceChildren(node('p','NO ORDER PLACED','eyebrow'),node('h2','No placement committed'),node('p','The previous approval is no longer valid. Review a new preview before placing a simulated order.'));approval=null;announce('No placement committed. Review a new preview before ordering.');}else if(result.status==='OK'){if(result.read_only){const root=$('order');root.replaceChildren(node('p','READ-ONLY RECOVERY','eyebrow'),node('h2','Simulated order: '+result.order.state),node('p','This check is read-only. No new order was placed.'));root.hidden=false}else {
       showOrder(result.order);
       const state = await fetch('/api/genie/state');
       if (state.ok) {
@@ -2507,6 +2551,19 @@ function providerLabel(provider) {
   $('learning-off').addEventListener('click',()=>setLearning(false));
   let preferenceRevision = null, preferenceScope = null;
   const preferenceForm = $('preference-form');
+  const favoriteList=node('div');favoriteList.setAttribute('aria-live','polite');preferenceForm.append(favoriteList);
+  function renderFavorites(value){
+    favoriteList.replaceChildren(node('p','Saved favorite dishes','fine'));
+    if(!Array.isArray(value.favorite_dish_ids))return;
+    if(!value.favorite_dish_ids.length)favoriteList.append(node('p','No favorite dishes saved.','fine'));
+    for(const id of value.favorite_dish_ids){
+      if(typeof id!=='string')continue;
+      const remove=node('button','Remove '+groupDishLabel(id),'secondary');remove.type='button';
+      remove.onclick=async()=>{remove.disabled=true;try{await updateFavorite(id,true);await loadPreferences();}catch(error){$('preference-status').textContent=error.message;}finally{remove.disabled=false;}};
+      favoriteList.append(remove);
+    }
+  }
+
   async function loadPreferences() {
     preferenceRevision = null; preferenceScope = null;
     const scope = currentCartScope;
@@ -2516,6 +2573,7 @@ function providerLabel(provider) {
     if (!scope || scope !== currentCartScope) throw Error('Your session changed. Load preferences again.');
     preferenceScope = scope; preferenceRevision = value.revision;
     preferenceForm.elements.enabled.checked = value.enabled;
+    renderFavorites(value);
     preferenceForm.elements.cuisines.value = value.cuisines.join(', ');
     preferenceForm.elements.spice.value = value.preferred_spice ?? '';
     preferenceForm.elements.budget.value = value.preferred_budget_paise == null ? '' : (value.preferred_budget_paise / 100).toFixed(2);

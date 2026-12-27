@@ -1008,6 +1008,14 @@ class CartEdit(BaseModel):
 class CartSettlement(BaseModel):
     cart_scope: str = Field(min_length=64, max_length=64, pattern=r'^[a-f0-9]{64}$')
 
+class TargetedRepair(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    target_dish_id: str = Field(min_length=1,max_length=120)
+    expected_cart_version: int = Field(strict=True,ge=0)
+    lower_price: bool = Field(default=False,strict=True)
+    lower_spice: bool = Field(default=False,strict=True)
+    cuisine: str = Field(default='',max_length=120)
+
 class BudgetChange(BaseModel):
     budget_paise: int | None = Field(default=None, strict=True, ge=0, le=1_000_000_000)
     per_item_budget_paise: int | None = Field(default=None, strict=True, ge=0, le=1_000_000_000)
@@ -2372,6 +2380,24 @@ async def repair_choices(request: Request, x_twiggy_request: str | None = Header
                     'choices':choices[:19], 'choices_truncated':len(choices) > 19}
         except Exception:
             raise HTTPException(503, 'Could not check replacement choices. Try again.') from None
+
+
+@router.post('/cart/replacement-review')
+async def targeted_replacement_review(body: TargetedRepair,request: Request,
+        x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    """Review a whole-item replacement without changing the live cart."""
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s);require_resolved(s);clear_pending(s);s['proposal_ids']=set()
+        try:
+            scope=proposals.advance_scope(DB,s['uid'],twiggy_session)
+            result=proposals.create(DB,s['uid'],'targeted_repair',scope=scope,target=body.target_dish_id,
+                expected_cart_version=body.expected_cart_version,
+                targeted_filters={'lower_price':body.lower_price,'lower_spice':body.lower_spice,'cuisine':body.cuisine.strip()})
+        except (ValueError,commerce.Rejected) as error:
+            raise HTTPException(422,str(error)) from None
+        s['proposal_ids']={proposal['proposal_id'] for proposal in result['proposals']}
+        return public_data(result)
 
 
 @router.post('/proposals/decline')

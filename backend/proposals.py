@@ -198,7 +198,7 @@ def narrow_order_constraints(conf, raw, *, user=None):
     return result
 
 
-def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, recommendation=None):
+def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, recommendation=None, targeted_filters=None):
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         try:
@@ -496,6 +496,64 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             proposals=[{'kind':kind,'items':proposed_items,'before':before,'snapshot':checked,
                         'request_id':draft['request_id'],'request_revision':draft['revision'],
                         'intent_revision':recommendation['intent_revision'], 'approval_required':True}]
+        elif kind == 'targeted_repair':
+            # Preserve every unaffected cart entry. The selected item is
+            # replaced as a whole quantity; candidate facts and the complete
+            # resulting basket are independently verified before review.
+            meal_revision_guard=ordinary_repair_meal_revision(db,uid)
+            if not isinstance(target,str) or target not in items:
+                raise commerce.Rejected('Choose a current cart item to replace.')
+            filters=targeted_filters or {}
+            if (not isinstance(filters,dict) or set(filters)-{'lower_price','lower_spice','cuisine'}
+                or any(type(filters.get(k,False)) is not bool for k in ('lower_price','lower_spice'))
+                or not isinstance(filters.get('cuisine',''),str) or len(filters.get('cuisine',''))>120):
+                raise commerce.Rejected('Invalid replacement preferences.')
+            from collections import Counter
+            occurrences=Counter(d['id'] for r in catalog for d in r['dishes'])
+            indexed={d['id']:(r,d) for r in catalog for d in r['dishes'] if occurrences[d['id']]==1}
+            if target not in indexed:raise commerce.Rejected('Current item is unavailable for comparison.')
+            old=indexed[target][1]; old_price=old.get('price_paise');old_spice=old.get('spice_level')
+            missing=(filters.get('lower_price') and (type(old_price) is not int or old_price<0)) or (filters.get('lower_spice') and (type(old_spice) is not int or not 1<=old_spice<=5))
+            eligible=sorted(((r,d) for r in catalog if r.get('open') is True and r.get('city','').casefold()==user['city'].casefold()
+                for d in r['dishes'] if d.get('available') is True and d['id']!=target and occurrences[d['id']]==1),key=lambda pair:pair[1]['id'])
+            candidates=eligible[:200];checked_count=0; choices=[]
+            unknown=bool(missing) or any(count>1 for count in occurrences.values()) or any(
+                r.get('city','').casefold()==user['city'].casefold() and (r.get('open') is None or any(d.get('available') is None for d in r['dishes'])) for r in catalog)
+            try:before=commerce.snapshot(user,conf,items,catalog,require_items=False)
+            except commerce.Rejected as error:before=commerce.cart_for_review(user,conf,items,catalog,error)
+            if not missing:
+                for restaurant,dish in candidates:
+                    if filters.get('cuisine'):
+                        if not isinstance(restaurant.get('cuisine'),str):unknown=True;continue
+                        if restaurant['cuisine'].casefold()!=filters['cuisine'].strip().casefold():continue
+                    price=dish.get('price_paise');spice=dish.get('spice_level')
+                    if filters.get('lower_price'):
+                        if type(price) is not int or price<0:unknown=True;continue
+                        if price>=old_price:continue
+                    if filters.get('lower_spice'):
+                        if type(spice) is not int or not 1<=spice<=5:unknown=True;continue
+                        if spice>=old_spice:continue
+                    proposed=dict(items);quantity=proposed.pop(target);proposed[dish['id']]=proposed.get(dish['id'],0)+quantity
+                    ordered=sorted(proposed.items());checked_count+=1
+                    verification=allocation_verifier.verify(user,conf,catalog,
+                        [{'quantity':qty,'requirements':{}} for _,qty in ordered],[key for key,_ in ordered])
+                    if verification['status']=='UNKNOWN':unknown=True;continue
+                    if verification['status']!='VERIFIED':continue
+                    try:snapshot=commerce.snapshot(user,conf,proposed,catalog)
+                    except commerce.Rejected:continue
+                    if snapshot['total_paise']!=verification['subtotal_paise']:unknown=True;continue
+                    choices.append((snapshot['total_paise'],dish['id'],proposed,snapshot,verification))
+            choices.sort(key=lambda choice:(choice[0],choice[1]))
+            complete=len(eligible)<=len(candidates) and len(choices)<=5
+            result={'status':'FEASIBLE' if choices else 'UNKNOWN' if unknown or not complete else 'INFEASIBLE',
+                    'checked':checked_count,'search_complete':complete,'missing_evidence':unknown}
+            search={'checked':checked_count,'search_complete':complete,'minimum_change_proven':False}
+            proposals=[{'kind':'repair','items':proposed,'before':before,'snapshot':snapshot,
+                        'search_complete':complete,'minimum_change_proven':False,'repair_evidence':None,
+                        'verification':verification,'ordinary_meal_revision':meal_revision_guard,
+                        'targeted_replacement':{'target_dish_id':target,'candidate_dish_id':candidate,'preferences':filters},
+                        'impact':repair_impact(before,snapshot,search,user=user,conf=conf,catalog=catalog)}
+                       for _,candidate,proposed,snapshot,verification in choices[:5]]
         elif kind in {'basket', 'repair'}:
             ordinary_meal_revision=ordinary_repair_meal_revision(db,uid) if kind=='repair' else None
             result = planning.plan_basket(user, conf, catalog, slots, original=items if kind == 'repair' else None)
