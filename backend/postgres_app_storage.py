@@ -313,7 +313,7 @@ def fence_cart(uid,digest,operation_id=None):
         return {'status':status,'cart':snapshot}
 
 
-def add(uid,digest,dish,quantity,operation_id,expected):
+def add(uid,digest,dish,quantity,operation_id,expected,*,workflow=None):
     identified=operation_id is not None
     if ((identified and (not isinstance(operation_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',operation_id) or type(expected) is not int))
         or (expected is not None and (type(expected) is not int or expected<0)) or type(quantity) is not int or not 1<=quantity<=20):
@@ -328,12 +328,18 @@ def add(uid,digest,dish,quantity,operation_id,expected):
         require_clear(db,uid,epoch)
         version=int(row[0][0])
         if expected is None:expected=version
+        workflow_id=None
+        if workflow is not None:
+            from backend import postgres_cart_workflow
+            workflow_id=postgres_cart_workflow.validate(db,uid,digest,epoch,workflow,'add',dish,quantity,operation_id,expected)
         request_hash=sha256(_json({'dish_id':dish,'quantity':quantity,'expected_cart_version':expected}).encode()).hexdigest()
         old=db.params('SELECT request_hash,result::text,recovery_epoch FROM twiggy_app_v1.cart_operations WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
         if old:
             if int(old[0][2])!=epoch:raise Rejected('Operation requires recovery reconciliation.')
             if old[0][0]!=request_hash:raise Rejected('Operation identity conflicts with a prior request.')
-            result=json.loads(old[0][1]);result['operation']['replayed']=True;return result
+            result=json.loads(old[0][1]);result['operation']['replayed']=True
+            if workflow_id is not None:postgres_cart_workflow.complete(db,workflow_id)
+            return result
         fenced=db.params('SELECT recovery_epoch FROM twiggy_app_v1.cart_operation_fences_v1 WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
         if fenced:raise Rejected('Operation was fenced; start a new reviewed edit.')
         if version!=expected:raise Rejected('Cart version changed.')
@@ -344,10 +350,11 @@ def add(uid,digest,dish,quantity,operation_id,expected):
         db.params('UPDATE twiggy_app_v1.carts SET version=$2 WHERE user_id=$1',(uid,version+1))
         result['operation']={'id':operation_id,'status':'COMMITTED','result_cart_version':version+1,'replayed':False}
         db.params('INSERT INTO twiggy_app_v1.cart_operations VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb)',(uid,operation_id,request_hash,epoch,generation,revision,version+1,_json(result)))
+        if workflow_id is not None:postgres_cart_workflow.complete(db,workflow_id)
         return result
 
 
-def edit(uid,digest,dish,quantity,operation,operation_id,expected):
+def edit(uid,digest,dish,quantity,operation,operation_id,expected,*,workflow=None):
     """Direct-client identified set/remove; no workflow authority is implied."""
     if operation not in ('set','remove') or not isinstance(dish,str) or not 1<=len(dish)<=120:
         raise Rejected('Invalid cart edit.')
@@ -365,12 +372,18 @@ def edit(uid,digest,dish,quantity,operation,operation_id,expected):
         from backend.postgres_genie_checkout import require_clear
         require_clear(db,uid,epoch)
         version=int(cart_row[0][0]);expected=version if expected is None else expected
+        workflow_id=None
+        if workflow is not None:
+            from backend import postgres_cart_workflow
+            workflow_id=postgres_cart_workflow.validate(db,uid,digest,epoch,workflow,operation,dish,quantity,operation_id,expected)
         request_hash=sha256(_json({'operation':operation,'dish_id':dish,'quantity':quantity,'expected_cart_version':expected}).encode()).hexdigest()
         old=db.params('SELECT request_hash,result::text,recovery_epoch FROM twiggy_app_v1.cart_operations WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
         if old:
             if int(old[0][2])!=epoch:raise Rejected('Operation requires recovery reconciliation.')
             if old[0][0]!=request_hash:raise Rejected('Operation identity conflicts with a prior request.')
-            result=json.loads(old[0][1]);result['operation']['replayed']=True;return result
+            result=json.loads(old[0][1]);result['operation']['replayed']=True
+            if workflow_id is not None:postgres_cart_workflow.complete(db,workflow_id)
+            return result
         fenced=db.params('SELECT recovery_epoch FROM twiggy_app_v1.cart_operation_fences_v1 WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
         if fenced:raise Rejected('Operation was fenced; start a new reviewed edit.')
         if version!=expected:raise Rejected('Cart version changed.')
@@ -389,6 +402,7 @@ def edit(uid,digest,dish,quantity,operation,operation_id,expected):
         db.params('UPDATE twiggy_app_v1.carts SET version=$2 WHERE user_id=$1',(uid,version+1))
         result['operation']={'id':operation_id,'status':'COMMITTED','result_cart_version':version+1,'replayed':False}
         db.params('INSERT INTO twiggy_app_v1.cart_operations VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb)',(uid,operation_id,request_hash,epoch,generation,revision,version+1,_json(result)))
+        if workflow_id is not None:postgres_cart_workflow.complete(db,workflow_id)
         return result
 
 

@@ -53,8 +53,8 @@ def review_edit(uid,digest,sid,target,expected,operation,quantity):
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,'PREPARED','cart_edit',$14::jsonb)''',
          (ident,uid,session,digest,epoch,generation,revision,expected,_hash(user),store._json(items),store._json(changed),store._json(after),now+300,store._json({'target':target,'operation':operation,'quantity':quantity})))
         db.params('''INSERT INTO twiggy_app_v1.replacement_workflow_v1
-         (workflow_id,user_id,session_hash,token_hash,recovery_epoch,deadline,state)
-         VALUES($1,$2,$3,$4,$5,$6,'ACTIVE')''',(ident,uid,session,digest,epoch,now+300))
+         (workflow_id,user_id,session_hash,token_hash,recovery_epoch,deadline,state,proposal_id)
+         VALUES($1,$2,$3,$4,$5,$6,'ACTIVE',$1)''',(ident,uid,session,digest,epoch,now+300))
         return {'status':'RECONCILIATION_REQUIRED' if after.get('checkout_ready') is False else 'FEASIBLE','search_complete':True,
                 'proposals':[{'proposal_id':ident,'review':{'kind':'cart_edit','before':before,'snapshot':after,'approval_required':True,
                     'cart_change':{'dish_id':target,'operation':operation,'before_quantity':original,'after_quantity':new_quantity}}}]}
@@ -119,8 +119,8 @@ def review(uid,digest,sid,target,expected,filters):
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,'PREPARED',$14::jsonb)''',
              (ident,uid,session,digest,epoch,generation,revision,expected,_hash(user),store._json(items),store._json(changed),store._json(snapshot),now+300,store._json({'target':target,'filters':filters})))
             db.params('''INSERT INTO twiggy_app_v1.replacement_workflow_v1
-             (workflow_id,user_id,session_hash,token_hash,recovery_epoch,deadline,state)
-             VALUES($1,$2,$3,$4,$5,$6,'ACTIVE')''',(ident,uid,session,digest,epoch,now+300))
+             (workflow_id,user_id,session_hash,token_hash,recovery_epoch,deadline,state,proposal_id)
+             VALUES($1,$2,$3,$4,$5,$6,'ACTIVE',$1)''',(ident,uid,session,digest,epoch,now+300))
             result.append({'proposal_id':ident,'review':{'kind':'repair','before':before,'snapshot':snapshot,'verification':verification,
                 'targeted_replacement':{'target_dish_id':target,'candidate_dish_id':candidate,'preferences':filters},'approval_required':True}})
         return {'status':'FEASIBLE' if choices else 'UNKNOWN' if unknown or not complete else 'INFEASIBLE',
@@ -166,6 +166,16 @@ def renew(uid,digest,sid,ident,lease):
         return lease
 
 
+
+def verify_locked_lease(fence,hashed,expires,deadline,state,lease,now):
+    """Validate a lease after its workflow row is locked by the effect transaction."""
+    if (not isinstance(lease,dict) or lease.get('status')!='LEASED' or type(lease.get('fence')) is not int
+        or not isinstance(lease.get('lease'),str) or state!='ACTIVE' or int(fence)!=lease['fence']
+        or hashed!=sha256(lease['lease'].encode()).hexdigest() or expires is None
+        or float(expires)<=now or float(deadline)<=now):
+        raise store.Rejected('Workflow lease expired or was fenced.')
+
+
 def apply(uid,digest,sid,ident,lease):
     if not isinstance(ident,str) or not 16<=len(ident)<=120:raise store.Rejected('Invalid review.')
     session=_session(sid);dsn,epoch=store._settings()
@@ -189,10 +199,7 @@ def apply(uid,digest,sid,ident,lease):
         if wsh!=session or wtoken!=digest or int(wepoch)!=epoch:raise store.Rejected('Workflow authority changed.')
         if state=='APPLIED' and wstate=='APPLIED':return {'status':'OK','replayed':True,'result_cart_version':int(result_version)}
         now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0])
-        if (not isinstance(lease,dict) or lease.get('status')!='LEASED' or type(lease.get('fence')) is not int
-            or not isinstance(lease.get('lease'),str) or wstate!='ACTIVE' or int(wfence)!=lease['fence']
-            or whash!=sha256(lease['lease'].encode()).hexdigest() or wexpires is None
-            or float(wexpires)<=now or float(wdeadline)<=now):raise store.Rejected('Workflow lease expired or was fenced.')
+        verify_locked_lease(wfence,whash,wexpires,wdeadline,wstate,lease,now)
         if state!='PREPARED' or float(expires)<=now or (gen,int(rev),int(version),profile)!=(generation,revision,int(cart[0][0]),_hash(user)):
             raise store.Rejected('Review is stale. Request a new review.')
         before=json.loads(before_raw);after=json.loads(after_raw);snapshot=json.loads(snapshot_raw)

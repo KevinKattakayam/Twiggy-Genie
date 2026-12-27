@@ -297,9 +297,10 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
             or reset_constraints or per_item_budget_paise is not None or clear_per_item_budget or request_diet is not None
             or spice_required or clear_spice or min_spice_level is not None or max_spice_level is not None):
             return Result(status='NOT_IMPLEMENTED',message='This operation is unavailable on the selected storage backend.')
+        workflow=ctx.request_context.request.scope['state'].get('twiggy_workflow')
         if operation=='add':
-            return result_call(postgres_app_storage.add,user_for(ctx)['id'],authority_for(ctx),dish_id,quantity,operation_id,expected_cart_version)
-        return result_call(postgres_app_storage.edit,user_for(ctx)['id'],authority_for(ctx),dish_id,quantity,operation,operation_id,expected_cart_version)
+            return result_call(postgres_app_storage.add,user_for(ctx)['id'],authority_for(ctx),dish_id,quantity,operation_id,expected_cart_version,workflow=workflow)
+        return result_call(postgres_app_storage.edit,user_for(ctx)['id'],authority_for(ctx),dish_id,quantity,operation,operation_id,expected_cart_version,workflow=workflow)
     if proposal_id is not None:
         if operation_id is not None or workflow_id is not None:
             return Result(status='REJECTED', message='Operation identity is unsupported for proposals.')
@@ -404,6 +405,9 @@ class AuthenticateMCP:
                 return await JSONResponse({'error': 'Unauthorized'}, status_code=401, headers={'WWW-Authenticate': 'Bearer'})(scope, receive, send)
             scope.setdefault('state', {})['twiggy_user'] = profile
             scope['state']['twiggy_bearer_digest']=sha256(authorization[7:].encode()).hexdigest()
+            workflow_names=(b'x-twiggy-workflow-id',b'x-twiggy-workflow-fence',b'x-twiggy-workflow-lease')
+            if any(name in headers for name in workflow_names):
+                scope['state']['twiggy_workflow']={key:headers.get(name,b'').decode('latin-1') for key,name in zip(('id','fence','secret'),workflow_names)}
         await self.app(scope, receive, send)
 
 @asynccontextmanager

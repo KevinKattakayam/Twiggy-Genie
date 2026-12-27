@@ -803,3 +803,43 @@ fencing, changed facts, prior committed outcomes, owner and bearer isolation,
 recovery epochs, logout and a real application-process restart. A separate
 three-test SQLite saved-review regression passed. The HTTP journeys used local
 simulated commerce, not an external browser or live provider.
+
+## V25 — PostgreSQL Genie cart dispatch authority (partial)
+
+Genie cart additions, quantity changes and removals now create a request-bound
+lease in the existing PostgreSQL workflow journal before dispatching through
+MCP. The authoritative cart transaction checks the current bearer and recovery
+epoch, locks the cart and lease row, verifies the shared monotonic lease fence,
+deadline and exact request binding, and records the lease outcome atomically
+with the cart effect. Existing reviewed replacement and cart-edit workflows use
+the same locked-lease validation. Migration 012 preserves the foreign-key and
+identity invariant for existing reviewed proposals. A request's operation ID and
+cart-version fence remain authoritative for duplicate and absent outcomes.
+
+The internal lease is transmitted only on the Genie-dispatched call; ordinary
+external MCP requests still use their existing direct-client authority and do
+not need internal headers. Thus a direct authenticated client is not governed
+by another request's internal lease. Logout revokes the bearer; reconciliation
+uses the existing owner-scoped cart operation fence. A lease lasts at most 15
+seconds and its workflow deadline is 60 seconds. The existing renewal operation
+is available internally, but automatic renewal and customer cancellation of a
+cart lease are not integrated. An interrupted dispatch needs cart-operation
+reconciliation; it must not be assumed cancelled.
+
+| PostgreSQL operation | Entry point and transaction-time authority | Lease, idempotency and recovery coverage |
+| --- | --- | --- |
+| Genie cart add, set, remove | `/api/genie/cart` → official MCP `add_to_cart` → `postgres_app_storage.add`/`edit`; live bearer, recovery epoch, catalog and cart locks | Shared request-bound lease and transaction-time fence; cart operation ID and version; existing absent-operation reconciliation fence |
+| Direct MCP cart add, set, remove | Official MCP `add_to_cart` → same storage transactions; live bearer and recovery epoch | No internal workflow lease; operation ID, cart version and absent-operation fence remain available |
+| Reviewed cart edit or replacement | `/api/genie/proposals/apply` → `postgres_replacements.apply`; owner, session, bearer, epoch and current snapshot | Existing proposal-bound lease, monotonic fence and committed-result replay |
+| Saved review continuation | `/api/genie/cart-review-checkpoints` → `postgres_review_checkpoint.prepare`; current bearer, epoch, cart and source workflow locks | Fences old review before creating a fresh one; never replays a mutation or restores approval |
+| Restriction changes | Official MCP `add_to_cart` restrict operation → PostgreSQL restriction transaction | Current bearer, epoch, version and checkout reconciliation guard; no common lease |
+| Checkout preview and explicit approval | `/api/genie/preview` and `/api/genie/approve` → MCP and checkout marker | Current session review and confirmation snapshot; no common lease; existing dispatch reconciliation |
+| Placement | Official MCP `place_order` → PostgreSQL placement transaction | Current bearer, epoch, single-use confirmation and exact current snapshot; existing checkout marker and reconciliation; no common lease |
+| Cancellation | Official MCP `cancel_order` → PostgreSQL cancellation transaction | Current bearer, epoch, order lock and optional operation identity; no common lease |
+
+Automatic group repair, departure repair, selective approval preservation,
+authenticated group reconstruction and cross-operation recovery ordering remain
+open. The current shared basket bounds remain 20 selections and 20 purchased
+units. M1–M6, G1–G3, B1–B4, A–M and the provisional 226-cluster inventory remain
+in scope. Local synthetic tests do not establish live-provider or real-browser
+acceptance.

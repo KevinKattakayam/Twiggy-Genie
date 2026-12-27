@@ -1315,8 +1315,10 @@ def event(kind, data):
     return f'event: {kind}\ndata: {serialized}\n\n'
 
 @asynccontextmanager
-async def client(token):
-    async with httpx.AsyncClient(headers={'Authorization':'Bearer '+token}, timeout=httpx.Timeout(20, read=30)) as http:
+async def client(token, *, workflow_headers=None):
+    headers={'Authorization':'Bearer '+token}
+    if workflow_headers is not None: headers.update(workflow_headers)
+    async with httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(20, read=30)) as http:
         async with streamable_http_client(MCP_URL, http_client=http) as (read, write, _):
             async with ClientSession(read, write) as session:
                 await session.initialize()

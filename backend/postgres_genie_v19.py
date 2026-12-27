@@ -277,15 +277,18 @@ async def edit(body,request,marker,sid):
                 raise HTTPException(422,'A version-bound direct cart edit is required.')
             args={'dish_id':body.dish_id,'quantity':body.quantity,'operation':body.operation,
                   'expected_cart_version':body.expected_cart_version}
-            if body.operation_id is not None:args['operation_id']=body.operation_id
-            # The PostgreSQL direct operation is identified and revision-bound;
-            # workflow_id is not lease authority and is not sent as one.
+            import secrets
+            from backend import postgres_cart_workflow
+            uid,digest=owner(s)
+            args['operation_id']=body.operation_id if body.operation_id is not None else secrets.token_urlsafe(24)
+            capability=postgres_cart_workflow.prepare(uid,digest,sid,body.operation,body.dish_id,body.quantity,args['operation_id'],body.expected_cart_version)
             genie.clear_pending(s)
-            async with genie.client(s['token']) as mcp:
+            async with genie.client(s['token'],workflow_headers=postgres_cart_workflow.headers(capability)) as mcp:
                 result=await genie.call(mcp,'add_to_cart',args)
                 cart=await genie.view(mcp)
             return {'result':genie.public_data(result),'cart':cart}
         except HTTPException:raise
+        except storage.Rejected as error:raise HTTPException(422,str(error)) from None
         except Exception:raise HTTPException(503,'Cart outcome is unavailable. Check it before retrying.') from None
 
 
