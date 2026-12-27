@@ -678,3 +678,38 @@ the unexported tail remains unknown and admission stays blocked. General Postgre
 workflow leases, broader consequential reconstruction and independent recovery
 remain open. These are local implementation checks, not live or external
 acceptance.
+
+## V22 workflow continuity
+
+The A–M roadmap and provisional 226-cluster inventory remain in force. A
+combined shared basket can contain multiple stable shared selections alongside
+individual selections and multiple restaurants. A complete basket review
+binds current facts and requires all current members' approvals before atomic
+application; checkout separately requires the host's explicit confirmation
+and, above the applicable threshold, the exact high-value acknowledgment.
+Costs are attributed in integer paise and each purchase is counted once.
+Members inspect only their own share in the participant receipt. The current
+resource limits are 20 shared selections and 20 total purchased units. All
+members reapprove changes; shared-selection locks and participant-withdrawal
+repair remain open. A former share holder who is unavailable to review blocks
+repair rather than having their cost silently transferred.
+
+Groq and OpenAI may propose reviewed quantity, removal and combined restriction
+changes on SQLite; the customer applies the exact review. PostgreSQL has a
+reviewed replacement transaction protected by a replacement-specific durable
+lease, owner/session authority, expiry and a monotonic fence. Its catalog,
+cart and profile are revalidated on application. General PostgreSQL
+conversational editing, durable continuation across reauthentication and
+workflow leases for other operations remain open.
+
+An optional SQLite placement-evidence workflow captures an individual order
+placement only when the cart, confirmation and relevant authority match an
+enrolled backup. The operator may export and authenticate the evidence, then
+reconstruct committed order, consumed confirmation and cart effects under a
+recovery fence without replaying checkout. Other placements remain allowed
+and create a non-reconstructable coverage gap. Lifecycle delivery remains
+unresolved, admission stays blocked, independently unobserved tails remain
+unknown, and cross-operation ordering and cross-host recovery are not
+established. `python -m backend.placement_reconstruction_evidence --help`
+describes the operator interface. Local synthetic checks do not establish
+independent acceptance.

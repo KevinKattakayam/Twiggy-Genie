@@ -99,6 +99,15 @@ class PlacementReconstructionTest(unittest.TestCase):
         commerce.place(self.path,1,fixture.FIXTURE,self.confirmation)
         with self.assertRaises(order_evidence_export.EvidenceError):evidence.export(self.path,2,self.digest,str(self.ref),str(self.keys))
 
+    def test_changed_backup_rejects_placement_without_partial_effects(self):
+        with closing(sqlite3.connect(self.backup)) as db:
+            db.execute('UPDATE users SET budget=budget+1 WHERE id=1');db.commit()
+        with self.assertRaises(order_evidence_export.EvidenceError):commerce.place(self.path,1,fixture.FIXTURE,self.confirmation)
+        with closing(connect(self.path)) as db:
+            self.assertFalse(db.execute('SELECT 1 FROM orders WHERE confirmation_hash=?',(self.digest,)).fetchone())
+            self.assertEqual(db.execute('SELECT consumed FROM confirmations WHERE token_hash=?',(self.digest,)).fetchone(),(0,))
+            self.assertEqual(db.execute('SELECT count(*) FROM placement_reconstruction_evidence_v1').fetchone(),(0,))
+
     def test_ordered_reconstruction_requires_prior_signed_evidence(self):
         _,first=self.captured()
         other=commerce.place(self.path,2,fixture.FIXTURE,self.other_confirmation)
