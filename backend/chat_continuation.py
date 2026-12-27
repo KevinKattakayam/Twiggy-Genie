@@ -56,6 +56,7 @@ class CompoundReview(BaseModel):
     cart_version: int
     recommendation: RecommendationRevision | None = None
     deadline: float
+    correction_pending: bool = False
 
 
 class ReplacementQuestion(BaseModel):

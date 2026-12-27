@@ -7,6 +7,14 @@ authority for eligibility.
 import re
 
 
+def unspecified_meal(message):
+    """Recognize a meal request that supplies neither a choice nor a hard limit."""
+    return bool(re.fullmatch(
+        r"(?i)\s*(?:(?:please\s+)?(?:suggest|find|recommend|show)(?:\s+me)?\s+|"
+        r"(?:i want|i would like|i'd like)\s+)?"
+        r"(?:something|anything)(?:\s+(?:good|nice|tasty|delicious|to eat))?\s*[.!?]?\s*",message))
+
+
 def literal_food_query(message):
     text = ' '.join(message.casefold().strip().split())
     if (re.search(r'\b(?:spicy|mild|spice|minute|minutes|mins?|under|within|allergic|allergy|no|without|free from|vegetarian|vegan|jain|eggetarian|non-veg|budget)\b', text)

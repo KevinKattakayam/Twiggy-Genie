@@ -133,6 +133,11 @@ def propose(path,uid,group_id,revision,items,*,bearer_digest=None,now=None):
             if ident in seen:raise groups.GroupConflict('Duplicate shared selection.')
             seen.add(ident);request.append({**raw,'selection_id':ident})
         computed=_compute(db,uid,group_id,revision,request)
+        evidence=capture_membership_consent(db,uid,group_id,revision,stamp) if previous else None
+        if evidence:
+            carried=review_allocation_change(db,uid,group_id,revision,previous,computed,stamp,evidence)
+            if carried:
+                return carried
         return _create_review(db,uid,group_id,revision,previous,computed,stamp)
 
 
@@ -187,8 +192,7 @@ def carry_departure_consent(db,host,group_id,revision,member_id,*,host_removal,s
                        'members':sorted(entry[0] for entry in eligible)})
     except (ValueError,TypeError,KeyError,groups.GroupConflict):
         return None
-    db.executemany('INSERT INTO group_shared_review_approvals_v1 VALUES(?,?,?,?,?)',
-                   [(review['review_id'],member,user,rev,stamp) for member,user,rev in eligible])
+    store_equivalent_approvals(db,host,group_id,revision,review['review_id'],eligible,stamp)
     return review['review_id']
 
 
@@ -247,9 +251,47 @@ def seed_membership_consent(db,host,group_id,revision,stamp,evidence):
                        'members':sorted(member for member,_,_ in eligible)})
     except (ValueError,TypeError,KeyError,groups.GroupConflict):
         return None
-    db.executemany('INSERT INTO group_shared_review_approvals_v1 VALUES(?,?,?,?,?)',
-                   [(review['review_id'],member,uid,rev,stamp) for member,uid,rev in eligible])
+    store_equivalent_approvals(db,host,group_id,revision,review['review_id'],eligible,stamp)
     return review['review_id']
+
+
+def store_equivalent_approvals(db,host,group_id,revision,review_id,eligible,stamp):
+    """Keep the original opt-in on the new review, within its capped expiry."""
+    group=groups._group(db,host,group_id,revision,host=True)
+    multiple=groups.multiple_restaurants(db,group_id)
+    db.executemany('INSERT INTO group_shared_review_approvals_v1 VALUES(?,?,?,?,?)',
+                   [(review_id,member,uid,rev,stamp) for member,uid,rev in eligible])
+    db.executemany('INSERT INTO group_shared_consent_scope_v1 VALUES(?,?,?,?)',
+                   [(review_id,member,group[2],multiple) for member,_,_ in eligible])
+
+
+def participant_shares(items,member_id):
+    return {item['selection_id']:(
+        item['dish_id'],item['quantity'],item['subtotal_paise'],
+        sum(share['weight'] for share in item['shares']),own,
+    ) for item in items for own in item['shares'] if own['member_id']==member_id}
+
+
+def review_allocation_change(db,host,group_id,revision,previous,current,stamp,evidence):
+    _,_,saved,source,checksum,expiry,approvals=evidence
+    # The only permitted difference here is who pays for already approved
+    # purchases. Catalog, policies, aggregate cost and all locks must match.
+    def purchases(items):
+        return [{key:value for key,value in item.items() if key!='shares'} for item in items]
+
+    if ({key:value for key,value in saved.items() if key!='items'}!=
+            {key:value for key,value in current.items() if key!='items'}
+            or purchases(saved['items'])!=purchases(current['items'])):
+        return None
+    eligible=[entry for entry in approvals
+              if participant_shares(saved['items'],entry[0])==participant_shares(current['items'],entry[0])]
+    if not eligible:
+        return None
+    review=_create_review(db,host,group_id,revision,previous,current,stamp,expires_at=expiry,
+        departure={'source_review_id':source,'source_payload_sha256':checksum,
+                   'members':sorted(entry[0] for entry in eligible)})
+    store_equivalent_approvals(db,host,group_id,revision,review['review_id'],eligible,stamp)
+    return review
 
 
 def rereview_current(path,uid,group_id,revision,*,bearer_digest=None,now=None):

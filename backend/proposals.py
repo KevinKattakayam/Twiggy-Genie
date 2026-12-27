@@ -548,8 +548,20 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                              isinstance(city,str) and normalized(city)==normalized(user['city']))]
                 if len(choices)!=1: raise commerce.Rejected('A named dish is missing or ambiguous. Please specify the exact item.')
                 return choices[0]
+            protected={}
             for op in parsed.operations:
+                if op.negated:
+                    matches=indexed.get(normalized(op.target.strip()),[])
+                    in_cart=any(dish in items and (op.target_id is None or op.target_id==dish)
+                                for dish,_ in matches)
+                    did=resolve(op.target,current_only=in_cart,bound_id=op.target_id)
+                    protected[did]=items.get(did,0)
+            for op in parsed.operations:
+                if op.negated:
+                    continue
                 old=resolve(op.target,current_only=op.operation!='add',bound_id=op.target_id)
+                if old in protected:
+                    raise commerce.Rejected('The request both changes and protects the same item. Which action should I keep?')
                 if op.operation=='remove': del proposed[old]
                 elif op.operation=='set': proposed[old]=op.quantity
                 elif op.operation=='add': proposed[old]=proposed.get(old,0)+op.quantity
@@ -563,6 +575,8 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
                         del proposed[old]
                 else:
                     new=resolve(op.replacement,current_only=False,bound_id=op.replacement_id)
+                    if new in protected:
+                        raise commerce.Rejected('The replacement would change a dish you asked to leave alone.')
                     if new==old: raise commerce.Rejected('Choose a different replacement.')
                     proposed[new]=proposed.get(new,0)+proposed.pop(old)
                 if any(type(q) is not int or not 1<=q<=20 for q in proposed.values()) or sum(proposed.values())>20:
@@ -579,6 +593,8 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             result={'status':'FEASIBLE','search_complete':True}
             proposals=[{'kind':kind,'items':proposed,'before':before,'snapshot':after,
                         'verification':verification,'ordinary_meal_revision':meal_revision_guard,'order_restrictions':requirements}]
+            if protected:
+                proposals[0]['protected_items']=protected
             if recommendation is not None:
                 proposals[0]['recommendation_dependency'] = recommendation
         elif kind == 'cart_edit':
@@ -779,6 +795,9 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
             if proposal.get('ordinary_meal_revision') != ordinary_repair_meal_revision(db,uid):
                 raise commerce.Rejected('Meal intent changed; request a new repair review.')
             ordered=sorted(proposal['items'].items())
+            if any(items.get(dish,0)!=quantity or proposal['items'].get(dish,0)!=quantity
+                   for dish,quantity in proposal.get('protected_items',{}).items()):
+                raise commerce.Rejected('A protected cart item changed; request a new review.')
             verification_conf=narrow_order_constraints(conf,proposal.get('order_restrictions'),user=user) if proposal['kind']=='compound_cart' else conf
             check=allocation_verifier.verify(user,verification_conf,catalog,
                 [{'quantity':quantity,'requirements':{}} for _,quantity in ordered],

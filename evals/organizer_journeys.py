@@ -933,6 +933,16 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                             'cart_version':before['cart']['cart_version'],
                         }]
                     )
+                    from backend.demo_intent import unspecified_meal
+                    verified_meal_question=(
+                        not steps and case['expect']=={'asks_clarifying_question':True}
+                        and 'asks_clarifying_question' in verdict.get('checked',[])
+                        and prior_events.get('clarification')==[{'reason':'missing_meal_choice'}]
+                        and unspecified_meal(case['text'])
+                        and _question_matches(prior_events,{'term_groups':[['cuisine','dish']]})
+                        and not orders and not found
+                        and final['cart']==before['cart'] and final.get('approval')==before.get('approval')
+                    )
                     cart=(completion=='cart' and expected_cart and not orders)
                     order=(completion in ('order','tracking','cancellation') and expected_cart and len(orders)==1 and order_authorized
                         and (completion=='order' or {'tracking':'track','cancellation':'cancel'}[completion] in verified_order_actions))
@@ -947,7 +957,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                                   _verified_source_refusal(case,database,prior_events,verdict))
                     if terminal:
                         outcome['terminal_evidence']=terminal
-                    if discovery or cart or order or verified_empty_cart_question or terminal:
+                    if discovery or cart or order or verified_empty_cart_question or verified_meal_question or terminal:
                         outcome.update(status='success',reasons=[],task_completed=True)
                     elif no_match:
                         # Tool event metadata does not expose enough query or

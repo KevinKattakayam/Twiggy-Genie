@@ -574,13 +574,8 @@ def unchanged_departure_obligation(payload, member_id, listings):
     if before is None or before!=after:
         return False
 
-    def shares(items):
-        return {item['selection_id']:(
-            item['dish_id'],item['quantity'],item['subtotal_paise'],
-            sum(share['weight'] for share in item['shares']),own,
-        ) for item in items for own in item['shares'] if own['member_id']==member_id}
-
-    return shares(payload['before_shared']) == shares(payload['candidate']['items'])
+    return (basket.participant_shares(payload['before_shared'],member_id)
+            == basket.participant_shares(payload['candidate']['items'],member_id))
 
 
 def _effective_approvals(db,review_id,payload,checksum,stamp,listings):

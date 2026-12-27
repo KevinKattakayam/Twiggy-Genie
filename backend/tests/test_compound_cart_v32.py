@@ -30,6 +30,18 @@ class CompoundCartTest(unittest.TestCase):
         self.assertEqual(after['constraints'],before['constraints'])
         with self.assertRaises(commerce.Rejected): proposals.apply(self.db,1,proposal['proposal_id'])
 
+    def test_mixed_negation_blocks_conflicting_targets_without_partial_changes(self):
+        before=commerce.view(self.db,1,self.catalog)
+        with self.assertRaisesRegex(commerce.Rejected,'changes and protects'):
+            self.review('remove Menu sun and add one Menu cloud but do not remove Menu sun')
+        with self.assertRaisesRegex(commerce.Rejected,'replacement would change'):
+            self.review('replace Menu sun with Menu cloud and do not add Menu cloud')
+        self.assertEqual(commerce.view(self.db,1,self.catalog),before)
+        draft=self.review('add one Menu cloud but do not remove Menu sun')
+        applied=proposals.apply(self.db,1,draft['proposal_id'])
+        self.assertEqual({i['dish_id']:i['quantity'] for i in applied['items']},
+                         {'sun':1,'fern':1,'cloud':1})
+
     def test_catalog_revision_and_ambiguous_names_reject_without_changes(self):
         proposal=self.review('add two Menu cloud and remove Menu sun')
         with connect(self.db) as db:

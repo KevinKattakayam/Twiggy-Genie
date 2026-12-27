@@ -54,6 +54,23 @@ class ModelDraftTest(unittest.TestCase):
         with self.assertRaises(ValueError):compound_cart.validate_model_draft(self.message+' for a child',self.draft,self.items)
         with self.assertRaises(ValueError):compound_cart.validate_model_draft('do not '+self.message,self.draft,self.items)
 
+    def test_mixed_polarity_must_be_preserved_for_each_operation(self):
+        add='Garden Millet Bowl एक जोड़िए'
+        protect='Golden Lentil Millet मत हटाइए'
+        message=f'{add} लेकिन {protect}'
+        operations=[
+            {'operation':'add','target':'Garden Millet Bowl','quantity':1,'evidence':add},
+            {'operation':'remove','target':'Golden Lentil Millet','negated':True,'evidence':protect},
+        ]
+        draft=compound_cart.validate_model_draft(message,{'operations':operations},self.items)
+        self.assertEqual([op.negated for op in draft.operations],[False,True])
+        with self.assertRaises(ValueError):
+            compound_cart.validate_model_draft(message,{'operations':operations[:1]},self.items)
+        with self.assertRaises(ValueError):
+            compound_cart.validate_model_draft(message,{'operations':[operations[0],{**operations[1],'negated':False}]},self.items)
+        literal=compound_cart.extract('Add one Garden Millet Bowl, but do not remove Golden Lentil Millet')
+        self.assertEqual([op.negated for op in literal.operations],[False,True])
+
     def test_code_switched_evidence_and_explicit_restriction(self):
         message='isko two set karo aur add one Garden Millet Bowl and avoid sesame'
         draft={'operations':[{'operation':'set','target':'isko','quantity':2,'evidence':'isko two set karo'},

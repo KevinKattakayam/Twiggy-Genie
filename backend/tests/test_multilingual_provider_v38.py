@@ -29,9 +29,18 @@ async def synthetic_provider(http,key,model,messages,tools):
         assert any(tool['function']['name']=='review_compound_cart' for tool in tools)
         data={'operations':[{'operation':'add','target':'पहला विकल्प','quantity':2,
                               'evidence':'पहला विकल्प दो जोड़िए'}]}
+        if 'Garden Millet Bowl मत जोड़िए' in text:
+            data['operations'].append({'operation':'add','target':'Garden Millet Bowl','negated':True,
+                                       'evidence':'Garden Millet Bowl मत जोड़िए'})
         if 'only if under ₹400 total' in text:
             data['requirements_evidence']='only if under ₹400 total'
         return ({'role':'assistant','tool_calls':[{'id':'fixture-ref','type':'function','function':{
+            'name':'review_compound_cart','arguments':json.dumps(data,ensure_ascii=False)}}]},
+            {'prompt_tokens':22,'completion_tokens':10})
+    if text.startswith('पहला विकल्प एक जोड़िए'):
+        data={'operations':[{'operation':'add','target':'पहला विकल्प','quantity':1,
+                            'evidence':'पहला विकल्प एक जोड़िए'}]}
+        return ({'role':'assistant','tool_calls':[{'id':'fixture-correction','type':'function','function':{
             'name':'review_compound_cart','arguments':json.dumps(data,ensure_ascii=False)}}]},
             {'prompt_tokens':22,'completion_tokens':10})
     if text.startswith('चेकआउट की समीक्षा दिखाइए'):
@@ -119,7 +128,8 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
         omitted.raise_for_status()
         self.assertNotIn('event: compound_cart_review',omitted.text)
         self.assertFalse(customer.get('/api/genie/state').json()['cart']['items'])
-        response = customer.post('/api/genie/chat',json={'message':original+' only if under ₹400 total'})
+        response = customer.post('/api/genie/chat',json={
+            'message':original+' और Garden Millet Bowl मत जोड़िए only if under ₹400 total'})
         selection = next((json.loads(frame.split('\ndata: ',1)[1]) for frame in response.text.split('\n\n')
                           if frame.startswith('event: compound_cart_review\n')),None)
         self.assertIsNotNone(selection,response.text)
@@ -133,9 +143,21 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
         self.assertIsNotNone(resumed,response.text)
         proposal = resumed['proposals'][0]['proposal_id']
         self.assertNotEqual(proposal,before_restart)
-        applied = post('proposals/apply', {'proposal_id':proposal})
-        self.assertEqual([(item['dish_id'],item['quantity']) for item in applied['cart']['items']], [(dish_id,2)])
+        invalid = customer.post('/api/genie/chat',json={'message':'Edit 1: पहला विकल्प एक जोड़िए unless cold'})
+        self.assertNotIn('event: compound_cart_review',invalid.text)
+        self.assertNotIn('event: compound_cart_review',customer.post('/api/genie/chat',json={'message':'/resume'}).text)
+        self.assertEqual(post('proposals/apply', {'proposal_id':proposal})['status'],'REJECTED')
+        restart()
+        corrected = customer.post('/api/genie/chat',json={'message':'Edit 1: पहला विकल्प एक जोड़िए'})
+        revised = next((json.loads(frame.split('\ndata: ',1)[1]) for frame in corrected.text.split('\n\n')
+                        if frame.startswith('event: compound_cart_review\n')),None)
+        self.assertIsNotNone(revised,corrected.text)
+        self.assertTrue(revised['operations'][1]['negated'])
+        applied = post('proposals/apply', {'proposal_id':revised['proposals'][0]['proposal_id']})
+        self.assertEqual([(item['dish_id'],item['quantity']) for item in applied['cart']['items']], [(dish_id,1)])
         self.assertEqual(applied['cart']['constraints']['budget_paise'],39999)
+        relative=customer.post('/api/genie/chat',json={'message':'one more of Golden Lentil Millet'})
+        self.assertIn('to 2 portions',relative.text)
         correction = customer.post('/api/genie/chat',json={'message':'set Golden Lentil Millet to one'})
         correction.raise_for_status()
         self.assertIn('Updated', correction.text)

@@ -876,6 +876,15 @@ function providerLabel(provider) {
     const scope=currentCartScope,root=$('proposal'),card=node('article',undefined,'card');
     root.replaceChildren(node('h2','Review all cart changes'));root.hidden=false;
     if(typeof result.request_text==='string')card.append(node('p',result.request_text,'fine'));
+    if(Array.isArray(result.operations)&&result.operations.length){
+      const edits=node('ol');
+      for(const operation of result.operations){
+        const effect=operation.negated?'Keep unchanged':operation.operation;
+        const detail=operation.replacement?' → '+operation.replacement:operation.quantity!=null?' · '+operation.quantity+' portions':'';
+        edits.append(node('li',effect+' · '+operation.target+detail));
+      }
+      card.append(edits,node('p','To revise a pending edit, send “Edit” followed by its number, a colon, and your correction.','fine'));
+    }
     const before=new Map(review.before.items.map(item=>[item.dish_id,item])),after=new Map(review.snapshot.items.map(item=>[item.dish_id,item]));
     for(const id of new Set([...before.keys(),...after.keys()])) {
       const old=before.get(id),next=after.get(id),a=old?.quantity||0,b=next?.quantity||0;

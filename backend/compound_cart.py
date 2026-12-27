@@ -12,12 +12,16 @@ class Operation(BaseModel):
     target: str = Field(min_length=1, max_length=120)
     quantity: int | None = Field(default=None, ge=1, le=20)
     replacement: str | None = Field(default=None, min_length=1, max_length=120)
+    negated: bool = False
 
     @model_validator(mode='after')
     def validate_fields(self):
-        if (self.operation in ('add', 'increase', 'decrease', 'set')) != (self.quantity is not None):
+        quantity_operation = self.operation in ('add','increase','decrease','set')
+        if (self.quantity is not None and not quantity_operation) or (
+                not self.negated and quantity_operation and self.quantity is None):
             raise ValueError('Invalid quantity for this operation')
-        if (self.operation == 'replace') != (self.replacement is not None):
+        if (self.replacement is not None and self.operation!='replace') or (
+                not self.negated and self.operation=='replace' and self.replacement is None):
             raise ValueError('A replacement is required only for replace')
         return self
 
@@ -25,6 +29,8 @@ class Operation(BaseModel):
 class ResolvedOperation(Operation):
     target_id: str | None = None
     replacement_id: str | None = None
+    target_reference: str | None = None
+    replacement_reference: str | None = None
 
 
 class Intent(BaseModel):
@@ -46,7 +52,7 @@ class ModelDraft(BaseModel):
 
 
 MODEL_TOOL = {'type':'function','function':{'name':'review_compound_cart',
-    'description':'Interpret all requested cart edits for customer review, including a single edit referencing a recommendation. Quote the exact words of each edit and the exact item name, pronoun, or option number phrase. Never supply a dish ID. Use increase or decrease for relative quantities and set for absolute quantities. Quote the entire restriction or condition. List unsupported requirements as unresolved. Never approve changes.',
+    'description':'Interpret all cart edits, including explicitly negated edits. Set negated=true only for a prohibition, and quote its negative words. Quote the exact words of each edit and the exact item name, pronoun, or option number phrase. Never supply a dish ID. Use increase or decrease for relative quantities and set for absolute quantities. Quote all restrictions and conditions. List unsupported requirements as unresolved. Never approve changes.',
     'parameters':ModelDraft.model_json_schema()}}
 
 
@@ -70,8 +76,9 @@ _RELATIVE_INCREASE = {'more', 'extra', 'additional', 'और', 'अधिक', '
 _GLUE = set(('please the to with from my cart of portion portions plate plates serving servings by '
              'ko mein mujhe kar karo कृपया का की के को में से लिए कर दीजिए दोबारा '
              'मात्रा हिस्सा हिस्से परोस प्लेट जगह बदले कीजिए').split())
-_CONNECTORS = set('and then aur phir please could would can you me और फिर कृपया'.split())
+_CONNECTORS = set('and then but aur phir lekin please could would can you me और फिर लेकिन कृपया'.split())
 _REFERENCES = set('it that this isko ise yeh ye इसे इसको उसको उसे यह ये वह वो'.split())
+_NEGATION = re.compile(r"(?i)(?<!\w)(?:do\s+not|don['’]t|never|not|mat|nahi|nahin|मत|नहीं)(?!\w)")
 
 
 def contains_condition(text):
@@ -81,6 +88,17 @@ def contains_condition(text):
 def condition_on_cart_action(text):
     words = set(_words(text.casefold()))
     return contains_condition(text) and any(words & actions for actions in _OPERATION_WORDS.values())
+
+
+def mixed_polarity_candidate(text):
+    return (_NEGATION.search(text) is not None
+            and any(set(_words(text.casefold())) & actions for actions in _OPERATION_WORDS.values()))
+
+
+def correction_reference(text):
+    """Read the explicit operation number without interpreting its replacement."""
+    match=re.fullmatch(r'(?is)\s*(?:edit|revise|correct|सुधार|बदलाव|badlav)\s+(\d{1,2})\s*[:,]\s*(.*)',text)
+    return (int(match[1])-1,match[2].strip()) if match else None
 
 
 # Word boundaries must include combining marks, e.g. Devanagari vowel signs.
@@ -138,9 +156,12 @@ def _literal_span(text, literal, cursor=0):
     raise ValueError('Dish name must be quoted as a complete entity')
 
 
-def _verify_operation_words(operation, residue, quantity):
+def _verify_operation_words(operation, residue, quantity, *, negated=False):
     if re.search(r'[-−–—]\s*\d', residue):
         raise ValueError('A signed quantity needs clarification')
+    residue, count = _NEGATION.subn(' ',residue)
+    if count!=int(negated):
+        raise ValueError('The wording and proposed operation polarity differ')
     words = set(_words(residue))
     directions = {kind for kind, recognized in _OPERATION_WORDS.items() if recognized & words}
     relative_increase = bool(_RELATIVE_INCREASE & words)
@@ -290,12 +311,14 @@ def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None
         entity_spans = [_literal_span(text, normalized(target))]
         if replacement:
             entity_spans.append(_literal_span(text, normalized(replacement), entity_spans[0][1]))
-        _verify_operation_words(item.operation, _hide_spans(text, entity_spans), item.quantity)
+        _verify_operation_words(item.operation, _hide_spans(text, entity_spans), item.quantity,
+                                negated=item.negated)
 
-        target_id = replacement_id = None
+        target_id = replacement_id = target_reference = replacement_reference = None
         if item.operation == 'add' and resolve_recommendation:
             resolved = resolve_recommendation(target)
             if resolved:
+                target_reference=target
                 target, target_id = resolved
         elif normalized(target) in _REFERENCES:
             matches = ([entry for entry in current_items if entry.get('dish_id') == referenced_dish_id]
@@ -309,10 +332,12 @@ def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None
         if replacement and resolve_recommendation:
             resolved = resolve_recommendation(replacement)
             if resolved:
+                replacement_reference=replacement
                 replacement, replacement_id = resolved
         operations.append(ResolvedOperation(operation=item.operation, target=target,
-            quantity=item.quantity, replacement=replacement, target_id=target_id,
-            replacement_id=replacement_id))
+            quantity=item.quantity, replacement=replacement, negated=item.negated, target_id=target_id,
+            replacement_id=replacement_id,target_reference=target_reference,
+            replacement_reference=replacement_reference))
 
     requirements = None
     if draft.requirements_evidence is not None:
@@ -339,7 +364,7 @@ def extract(message):
     """Interpret complete explicit clauses only; unknown text is never discarded."""
     text=re.sub(r'(?i)(\b(?:spice(?:\s+level)?\s+)?between\s+[1-5])\s+and\s+([1-5]\b)',
                 r'\1 to \2',message.strip().rstrip('.!'))
-    parts = re.split(r'(?i)\s+(?:and|then)\s+',text)
+    parts = re.split(r'(?i)\s*,?\s+(?:and|then|but)\s+',text)
     if not 2 <= len(parts) <= 8:
         return None
     numbers = {'one':1,'two':2,'three':3,'four':4,'five':5,'six':6,'seven':7,'eight':8,'nine':9,'ten':10,
@@ -348,6 +373,24 @@ def extract(message):
     output=[]; requirements={}; allergens=[]
     for part in parts:
         part = re.sub(r'(?i)^\s*please\s+', '', part).strip()
+        prefix=re.match(r"(?i)^(?:do\s+not|don['’]t|never)\s+",part)
+        if prefix:
+            negative=re.fullmatch(r'(?i)(add|remove|replace|swap)\s+(?:the\s+)?(.+)',part[prefix.end():])
+            if not negative:
+                return None
+            action,target=negative.groups()
+            if re.search(r'(?i)\b(?:with|without|if|unless|instead|or|only|under|above|not)\b|[₹?:]',target):
+                return None
+            kind='replace' if action.casefold()=='swap' else action.casefold()
+            if kind=='add':
+                amount=re.fullmatch(rf'(?i)({num})\s+(?:portions?\s+of\s+)?(?:the\s+)?(.+)',target)
+                if amount:
+                    target=amount[2]
+            try:
+                output.append(ResolvedOperation(operation=kind,target=target.strip(),negated=True))
+            except ValueError:
+                return None
+            continue
         diet=re.fullmatch(r'(?i)(?:(?:use|require)\s+)?(?:diet\s+)?(vegetarian|veg|jain|eggetarian)(?:\s+only)?',part)
         allergen=re.fullmatch(r'(?i)(?:avoid|exclude|without|no)\s+([\w -]{1,80})',part)
         if diet:
