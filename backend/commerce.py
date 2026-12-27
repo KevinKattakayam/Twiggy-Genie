@@ -556,6 +556,8 @@ def place(db_path, uid, restaurants, confirmation_id, acknowledgement=None, now=
             raise Rejected('Preview is stale; review the cart again.')
         if live['total_paise'] > HIGH_VALUE_PAISE and (type(acknowledgement) is not int or acknowledgement != live['total_paise']):
             raise Rejected('High-value order requires acknowledgement of the exact total in paise.')
+        from backend import placement_reconstruction_evidence
+        placement_capture=placement_reconstruction_evidence.capture_before(db,uid,digest)
         order_id = secrets.token_urlsafe(18)
         db.execute('INSERT INTO orders(id,user_id,confirmation_hash,snapshot,placed_at) VALUES(?,?,?,?,?)', (order_id,uid,digest,saved,now))
         db.execute('UPDATE confirmations SET consumed=1 WHERE token_hash=? AND user_id=?', (digest,uid))
@@ -568,6 +570,7 @@ def place(db_path, uid, restaurants, confirmation_id, acknowledgement=None, now=
         for table in ('meal_allocations','meal_allocation_fingerprints'):
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 db.execute(f'DELETE FROM {table} WHERE user_id=?', (uid,))
+        placement_reconstruction_evidence.capture_committed(db,uid,digest,order_id,now,placement_capture)
         return {'order_id':order_id, 'retry':False, 'state':'PLACED', 'snapshot':live, 'simulated':True}
 
 def order_status(row, now):

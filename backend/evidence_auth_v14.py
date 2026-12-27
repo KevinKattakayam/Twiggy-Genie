@@ -198,7 +198,7 @@ def _message(policy,key_id,evidence_id,digest,stream_id,sequence,binding,backup,
         or not re.fullmatch('[0-9a-f]{32}',stream_id) or type(sequence) is not int or sequence<1
         or not isinstance(binding,dict) or not isinstance(backup,str) or not re.fullmatch('[0-9a-f]{64}',backup)):
         raise AuthenticationError('Evidence authentication inputs are invalid.')
-    if purpose not in {'twiggy.cart-evidence','twiggy.cancel-reconstruction'}:raise AuthenticationError('Invalid evidence purpose.')
+    if purpose not in {'twiggy.cart-evidence','twiggy.cancel-reconstruction','twiggy.placement-reconstruction'}:raise AuthenticationError('Invalid evidence purpose.')
     return {'schema_version':1,'purpose':purpose,'algorithm':'Ed25519',
             'producer':policy['producer'],'key_id':key_id,'evidence_id':evidence_id,
             'evidence_sha256':digest,'stream_id':stream_id,'sequence':sequence,
