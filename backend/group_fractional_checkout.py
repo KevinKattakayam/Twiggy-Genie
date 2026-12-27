@@ -59,6 +59,9 @@ def _capture(db,uid,group_id,revision,*,now=None):
     if not review or review[0]!='PREPARED' or (time.time() if now is None else now)>=review[1]:raise groups.GroupConflict('Shared approvals expired. Request a new review.')
     try:quote=json.loads(row[3])
     except (TypeError,ValueError):raise groups.GroupConflict('Shared selection unavailable.') from None
+    if quote.get('schema')=='SHARED_BASKET_V22':
+        from backend import group_shared_basket
+        return group_shared_basket.capture(db,uid,group_id,revision,row,quote,time.time() if now is None else now)
     if not shared._fractional_current(db,group_id,uid,revision,row[1],quote):raise groups.GroupConflict('Shared selection changed. Review again.')
     full=commerce.catalog(db);selected={quote['dish_id']};members=[]
     for member_uid,member_id,budget in db.execute('SELECT user_id,member_id,budget_paise FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall():
@@ -97,6 +100,10 @@ def _capture(db,uid,group_id,revision,*,now=None):
 
 def verify(e):
     """Independently recompute eligibility, exact purchase units and costs."""
+    if not isinstance(e,dict):return False
+    if e.get('version')==2:
+        from backend import group_shared_basket
+        return group_shared_basket.verify(e)
     try:
         if e['version']!=1 or type(e['allow_multiple_restaurants']) is not bool:return False
         participants=e['participants'];catalog=e['catalog'];selection=e['selection'];shares=selection['shares']
@@ -240,18 +247,21 @@ def inspect(path,uid,group_id,checkout_id,*,bearer_digest=None,now=None):
         if not row or not _committed(db,group_id,checkout_id,row[0],row[1],row[2]):raise groups.GroupConflict('Order unavailable or needs reconciliation.')
         e=json.loads(row[3]);member=next((m for m in e['participants'] if m['user_id']==uid),None)
         if member is None:raise groups.GroupConflict('Order unavailable.')
-        share=next((s for s in e['selection']['shares'] if s['member_id']==member['member_id']),None)
+        selections=e.get('selections') if e.get('version')==2 else [e['selection']]
+        own_shares=[{'selection_id':selection.get('selection_id'),'dish_id':selection['dish_id'],
+                     'purchased_quantity':selection['quantity'],'weight':share['weight'],'cost_paise':share['cost_paise'],
+                     'total_weight':sum(s['weight'] for s in selection['shares'])}
+                    for selection in selections for share in selection['shares'] if share['member_id']==member['member_id']]
         prices={d['id']:d['price_paise'] for r in e['catalog'] for d in r['dishes']}
         own_items=[{'dish_id':i['dish_id'],'quantity':i['quantity'],'unit_price_paise':prices[i['dish_id']],
                     'subtotal_paise':prices[i['dish_id']]*i['quantity']} for i in member['items']]
-        own_subtotal=sum(i['subtotal_paise'] for i in own_items)+(share['cost_paise'] if share else 0)
+        own_subtotal=sum(i['subtotal_paise'] for i in own_items)+sum(share['cost_paise'] for share in own_shares)
         order=commerce.order_status(row[4:8],time.time() if now is None else now)
         order['restaurant_orders']=[{'restaurant_id':r,'order_id':child,'subtotal_paise':subtotal,'state':order['state'],'simulated':True}
               for r,child,subtotal in db.execute('SELECT restaurant_id,child_order_id,subtotal_paise FROM group_order_partitions_v1 WHERE parent_order_id=? ORDER BY restaurant_id',(row[0],)).fetchall()]
         return {'status':'COMMITTED','order':order,'my_items':own_items,'my_subtotal_paise':own_subtotal,
-                'my_shared_share':{'dish_id':e['selection']['dish_id'],'purchased_quantity':e['selection']['quantity'],
-                  'weight':share['weight'],'cost_paise':share['cost_paise'],
-                  'total_weight':sum(s['weight'] for s in e['selection']['shares'])} if share else None,
+                'my_shared_share':({k:v for k,v in own_shares[0].items() if k!='selection_id'} if len(own_shares)==1 else None),
+                'my_shared_shares':own_shares,
                 'receipt_status':'VERIFIED_AGAINST_CAPTURED_EVIDENCE','current_validity':'NOT_CHECKED',
                 'authenticity':'NOT_ESTABLISHED','simulated':True}
 

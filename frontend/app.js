@@ -2415,6 +2415,66 @@ function providerLabel(provider) {
       }
     }catch(_){$('group-status').textContent='Shared-dish planning reviews are unavailable.';}finally{listShared.disabled=false;}};
     root.append(listShared,sharedReviews);
+    const basketBase=`groups/${encodeURIComponent(state.group_id)}/shared-basket`, basketArea=node('div');
+    const basketOpen=node('button','Check combined shared basket','secondary');basketOpen.type='button';
+    basketOpen.onclick=async()=>{basketOpen.disabled=true;try{
+      const response=await fetch('/api/genie/'+basketBase,{cache:'no-store'});if(!response.ok)throw Error();const value=await response.json();
+      if(scope!==currentCartScope)return;basketArea.replaceChildren();
+      if(!['ACTIVE','STALE'].includes(value.status)||!Array.isArray(value.items)){basketArea.append(node('p',value.status==='STALE'?'Shared basket needs a new review.':'No combined shared basket is active.','fine'));return;}
+      basketArea.append(node('p',`${value.status==='STALE'?'Historical total; current facts need review: ':'Combined basket total '}${money(value.total_paise)}.`));
+      for(const item of value.items){basketArea.append(node('p',`${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}`,'fine'));}
+      if(state.role==='HOST'){
+        const remove=node('button','Remove combined shared basket','secondary');remove.type='button';remove.onclick=async()=>{try{
+          await post(`groups/${encodeURIComponent(state.group_id)}/shared-dish/selection/${encodeURIComponent(value.basket_id)}/remove`,{expected_revision:groupState.revision});await showGroup(state.group_id);
+        }catch(_){announce('Could not remove the basket. Refresh and review.');}};basketArea.append(remove);
+        const preview=node('button','Review combined simulated checkout','secondary');preview.type='button';preview.disabled=value.status!=='ACTIVE';preview.onclick=async()=>{try{
+          const draft=await post(`groups/${encodeURIComponent(state.group_id)}/fractional-checkout`,{expected_revision:groupState.revision});
+          basketArea.append(node('p',`Review ${money(draft.snapshot.total_paise)} for a simulated order. No payment or delivery.`));
+          const confirm=node('button','Approve simulated combined order','secondary');confirm.type='button';confirm.onclick=async()=>{confirm.disabled=true;try{
+            const marker='twiggy-fractional-checkout:'+scope;if(localStorage.getItem(marker)){announce('Check the earlier shared checkout before starting another.');return;}
+            localStorage.setItem(marker,JSON.stringify({group_id:state.group_id,checkout_id:draft.checkout_id}));
+            const result=await post(`groups/${encodeURIComponent(state.group_id)}/fractional-checkout/${encodeURIComponent(draft.checkout_id)}/approve`,{stage:'order'});
+            if(result.status==='COMMITTED'){localStorage.removeItem(marker);announce('Simulated order placed. Check shared orders for your receipt.');}
+            else if(result.status==='HIGH_VALUE_APPROVAL_REQUIRED'){
+              const amount=node('input');amount.type='number';amount.min='0';amount.step='0.01';amount.setAttribute('aria-label','Confirm exact combined order total in rupees');
+              const high=node('button','Confirm high-value order','secondary');high.type='button';high.onclick=async()=>{high.disabled=true;try{
+                if(!/^\d+(?:\.\d{1,2})?$/.test(amount.value.trim()))throw Error();
+                const placed=await post(`groups/${encodeURIComponent(state.group_id)}/fractional-checkout/${encodeURIComponent(draft.checkout_id)}/approve`,{stage:'high_value',acknowledgement:Math.round(Number(amount.value)*100)});
+                if(placed.status!=='COMMITTED')throw Error();localStorage.removeItem(marker);announce('Simulated order placed. Check shared orders.');
+              }catch(_){announce('Order outcome is unconfirmed. Check shared orders before retrying.');}};basketArea.append(node('p',`Additional approval for ${money(result.total_paise)}.`),amount,high);
+            }else announce('Order outcome is unconfirmed. Check shared orders.');
+          }catch(_){announce('Order outcome is unconfirmed. Check shared orders before retrying.');}};basketArea.append(confirm);
+        }catch(_){announce('Combined checkout needs a fresh review.');}};basketArea.append(preview);
+      }
+    }catch(_){announce('Combined shared basket unavailable.');}finally{basketOpen.disabled=false;}};
+    root.append(basketOpen,basketArea);
+    if(state.role==='HOST'){
+      const editor=node('details');editor.append(node('summary','Propose multiple shared dishes'),node('p','Each row purchases the listed quantity once. Weights divide cost, not nutritional portions. All group members review the complete basket.','fine'));
+      const rows=node('div'),add=node('button','Add shared dish','secondary'),submit=node('button','Request combined basket review','secondary');add.type='button';submit.type='button';const entries=[];
+      add.onclick=async()=>{const row=node('div'),identity=node('select'),dish=node('select'),quantity=node('input');
+        identity.setAttribute('aria-label','Existing selection to change');const fresh=node('option','New selection');fresh.value='';identity.append(fresh);
+        try{const current=await fetch('/api/genie/'+basketBase,{cache:'no-store'});if(current.ok){const currentBasket=await current.json();
+          if(['ACTIVE','STALE'].includes(currentBasket.status)&&Array.isArray(currentBasket.items))for(const item of currentBasket.items){const option=node('option','Edit '+groupDishLabel(item.dish_id));option.value=item.selection_id;identity.append(option);}}}catch(_){/* New selections remain available. */}
+        for(const id of [...new Set([...knownGroupDishes.keys(),...state.members.flatMap(member=>(member.items||[]).map(item=>item.dish_id))])]){const option=node('option',groupDishLabel(id));option.value=id;dish.append(option);}
+        dish.setAttribute('aria-label','Shared dish');quantity.type='number';quantity.min='1';quantity.max='20';quantity.value='1';quantity.setAttribute('aria-label','Purchased quantity');row.append(identity,dish,quantity);
+        const weights=state.members.map((member,index)=>{const label=node('label',(member.mine?'Your':'Participant '+(index+1))+' weight '),input=node('input');input.type='number';input.min='0';input.max='10000';input.value='0';label.append(input);row.append(label);return {member,input};});
+        const remove=node('button','Remove row','secondary');remove.type='button';const entry={identity,dish,quantity,weights};remove.onclick=()=>{entries.splice(entries.indexOf(entry),1);row.remove();};row.append(remove);entries.push(entry);rows.append(row);};
+      submit.onclick=async()=>{submit.disabled=true;try{
+        const items=entries.map(entry=>({selection_id:entry.identity.value||null,dish_id:entry.dish.value,quantity:Number(entry.quantity.value),shares:entry.weights.filter(x=>Number(x.input.value)>0).map(x=>({member_id:x.member.member_id,weight:Number(x.input.value)}))}));
+        await post(basketBase+'/reviews',{expected_revision:groupState.revision,items});announce('Combined basket review created. Every participant must approve it.');
+      }catch(_){announce('Basket review could not be created. Check shares, limits and requirements.');}finally{submit.disabled=false;}};
+      editor.append(add,rows,submit);root.append(editor);
+    }
+    const basketReviews=node('div'),listBasket=node('button','Show combined basket reviews','secondary');listBasket.type='button';
+    listBasket.onclick=async()=>{try{const response=await fetch('/api/genie/'+basketBase+'/reviews',{cache:'no-store'});if(!response.ok)throw Error();const data=await response.json();basketReviews.replaceChildren();
+      for(const id of data.review_ids){const open=node('button','Inspect combined basket review','secondary');open.type='button';open.onclick=async()=>{try{
+        const r=await fetch('/api/genie/'+basketBase+'/reviews/'+encodeURIComponent(id),{cache:'no-store'});if(!r.ok)throw Error();const value=await r.json();basketReviews.replaceChildren(node('p',`Combined total ${money(value.total_paise)}; this review does not authorize checkout.`));
+        for(const item of (value.previous_items||[]))basketReviews.append(node('p',`Before: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}`,'fine'));
+        for(const item of value.items)basketReviews.append(node('p',`Proposed: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}`,'fine'));
+        if(value.approval_required){const yes=node('button','Approve combined basket','secondary');yes.type='button';yes.onclick=async()=>{try{await post(basketBase+'/reviews/'+encodeURIComponent(id)+'/approve');announce('Basket approval recorded.');}catch(_){announce('Approval needs a fresh review.');}};basketReviews.append(yes);}
+        if(state.role==='HOST'&&value.all_approved){const apply=node('button','Apply approved basket','secondary');apply.type='button';apply.onclick=async()=>{try{await post(basketBase+'/reviews/'+encodeURIComponent(id)+'/apply');await showGroup(state.group_id);announce('Basket applied. Review checkout separately.');}catch(_){announce('Basket changed; review again.');}};basketReviews.append(apply);}
+      }catch(_){announce('Basket review unavailable.');}};basketReviews.append(open);}
+    }catch(_){announce('Basket reviews unavailable.');}};root.append(listBasket,basketReviews);
     const sharedSelection=node('div'),checkSelection=node('button','Check shared selection','secondary');checkSelection.type='button';
     checkSelection.onclick=async()=>{checkSelection.disabled=true;try{
       const response=await fetch(`/api/genie/groups/${encodeURIComponent(state.group_id)}/shared-dish/selection`,{cache:'no-store'});
@@ -2572,7 +2632,7 @@ function providerLabel(provider) {
       const value=await response.json();if(scope!==currentCartScope)return;
       root.append(node('p',`Simulated shared order: ${value.order.state}. Historical receipt is unsigned; current menu facts are not checked.`,'fine'));
       for(const item of (value.my_items||[]))root.append(node('p',`${item.quantity} × ${groupDishLabel(item.dish_id)} · ${money(item.subtotal_paise)}`,'fine'));
-      if(value.my_shared_share)root.append(node('p',`${groupDishLabel(value.my_shared_share.dish_id)} · ${value.my_shared_share.purchased_quantity} purchased · your declared shared weight ${value.my_shared_share.weight} of ${value.my_shared_share.total_weight}; cost ${money(value.my_shared_share.cost_paise)}. Not a nutritional serving size.`,'fine'));
+      for(const share of (value.my_shared_shares||[]))root.append(node('p',`${groupDishLabel(share.dish_id)} · ${share.purchased_quantity} purchased · your declared shared weight ${share.weight} of ${share.total_weight}; cost ${money(share.cost_paise)}. Not a nutritional serving size.`,'fine'));
       root.append(node('p',`Your captured subtotal ${money(value.my_subtotal_paise)}.`,'fine'));
       if(value.order.state==='PLACED'){
         const cancel=node('button','Cancel shared order (host only)','secondary');cancel.type='button';cancel.onclick=async()=>{cancel.disabled=true;try{

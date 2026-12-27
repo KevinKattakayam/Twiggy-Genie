@@ -1,0 +1,69 @@
+"""Local three-account combined basket, repair and checkout integration."""
+import copy,json,os,socket,sqlite3,subprocess,sys,tempfile,time,unittest
+from pathlib import Path
+import httpx
+
+class SharedBasketHTTP(unittest.TestCase):
+ def test_combined_review_repair_checkout_and_owner_receipts(self):
+  with tempfile.TemporaryDirectory() as folder:
+   database=str(Path(folder)/'catalog.sqlite3')
+   with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+   url=f'http://127.0.0.1:{port}';env={**os.environ,'TWIGGY_DEV_DB':database,'TWIGGY_MCP_URL':url+'/mcp','TWIGGY_PROVIDER':'demo','UVICORN_WS':'none','PYTHONDONTWRITEBYTECODE':'1'}
+   proc=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(port),'--no-access-log'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);clients=[]
+   try:
+    for _ in range(120):
+     if proc.poll() is not None:self.fail('Application exited')
+     try:
+      if httpx.get(url+'/ready',timeout=.3).status_code==200:break
+     except httpx.HTTPError:pass
+     time.sleep(.1)
+    else:self.fail('Application unavailable')
+    with sqlite3.connect(database) as db:
+     catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0]);second=copy.deepcopy(catalog[0]);second['id']='unfamiliar-venue';second['name']='Unfamiliar venue'
+     second['dishes']=[copy.deepcopy(next(d for d in second['dishes'] if d['id']=='d4'))];second['dishes'][0].update(id='unfamiliar-dish',name='Unfamiliar dish',price_paise=20003)
+     catalog.append(second);db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog,sort_keys=True,separators=(',',':')),))
+    clients=[httpx.Client(base_url=url,headers={'X-Twiggy-Request':'1'},timeout=20,trust_env=False) for _ in range(3)]
+    for index,client in enumerate(clients):
+     credentials={'username':f'basket_http_{index}','password':'synthetic-password-only'};profile={'diet':'veg','allergens':['peanut'],'city':'Pune','budget':1000,'address':'Synthetic'}
+     self.assertEqual(client.post('/api/genie/signup',json={**credentials,'profile':profile}).status_code,202)
+     self.assertEqual(client.post('/api/genie/login',json=credentials).status_code,200)
+    host,*participants=clients;created=host.post('/api/genie/groups',json={'shared_budget_paise':150000}).json();gid=created['group_id'];revision=created['revision']
+    for participant in participants:
+     invite=host.post(f'/api/genie/groups/{gid}/invitations',json={'expected_revision':revision}).json()
+     joined=participant.post('/api/genie/groups/join',json={'token':invite['token']});self.assertEqual(joined.status_code,200);revision=joined.json()['revision']
+    result=host.post(f'/api/genie/groups/{gid}/restaurant-policy',json={'expected_revision':revision,'allow_multiple':True});self.assertEqual(result.status_code,200);revision=result.json()['revision']
+    state=host.get(f'/api/genie/groups/{gid}').json()
+    personal=host.post(f'/api/genie/groups/{gid}/selections',json={'expected_revision':revision,'expected_selection_revision':state['selection_revision'],'items':[{'dish_id':'d4','quantity':1,'locked':True}]});self.assertEqual(personal.status_code,200,personal.text)
+    state=host.get(f'/api/genie/groups/{gid}').json();members=[m['member_id'] for m in state['members']]
+    items=[{'selection_id':None,'dish_id':'d4','quantity':1,'shares':[{'member_id':members[0],'weight':1},{'member_id':members[1],'weight':2}]},
+           {'selection_id':None,'dish_id':'unfamiliar-dish','quantity':1,'shares':[{'member_id':members[1],'weight':3},{'member_id':members[2],'weight':7}]}]
+    def review_and_apply(items,revision):
+     response=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews',json={'expected_revision':revision,'items':items});self.assertEqual(response.status_code,200,response.text);review=response.json()['review_id']
+     self.assertEqual(host.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{review}/apply').status_code,409)
+     for client in clients:
+      approved=client.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{review}/approve');self.assertEqual(approved.status_code,200,approved.text)
+     self.assertEqual(participants[0].post(f'/api/genie/groups/{gid}/shared-basket/reviews/{review}/apply').status_code,409)
+     result=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{review}/apply');self.assertEqual(result.status_code,200,result.text);return result.json()
+    applied=review_and_apply(items,state['revision']);active=host.get(f'/api/genie/groups/{gid}/shared-basket').json();self.assertEqual(active['status'],'ACTIVE')
+    by_dish={v['dish_id']:v['selection_id'] for v in active['items']}
+    with sqlite3.connect(database) as db:
+     catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0]);next(d for r in catalog for d in r['dishes'] if d['id']=='unfamiliar-dish')['price_paise']=21001
+     db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog,sort_keys=True,separators=(',',':')),))
+    self.assertEqual(host.get(f'/api/genie/groups/{gid}/shared-basket').json()['status'],'STALE')
+    repaired=[{**item,'selection_id':by_dish[item['dish_id']]} for item in items]
+    applied=review_and_apply(repaired,applied['group_revision'])
+    preview=host.post(f'/api/genie/groups/{gid}/fractional-checkout',json={'expected_revision':applied['group_revision']});self.assertEqual(preview.status_code,200,preview.text);draft=preview.json()
+    self.assertEqual(draft['snapshot']['total_paise'],61001);self.assertEqual(len(draft['snapshot']['restaurant_partitions']),2)
+    result=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/approve',json={'stage':'order'});self.assertEqual(result.json()['status'],'COMMITTED',result.text)
+    receipts=[c.get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').json() for c in clients]
+    self.assertEqual(sum(r['my_subtotal_paise'] for r in receipts),61001);self.assertEqual(sum(len(r['my_shared_shares']) for r in receipts),4)
+    self.assertEqual(participants[0].post(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/cancel').status_code,409)
+    cancelled=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/cancel')
+    self.assertEqual(cancelled.json()['status'],'OK',cancelled.text)
+    self.assertEqual(participants[1].get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').json()['order']['state'],'CANCELLED')
+   finally:
+    for c in clients:c.close()
+    proc.terminate()
+    try:proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:proc.kill();proc.wait()
+if __name__=='__main__':unittest.main()

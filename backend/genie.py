@@ -1579,6 +1579,57 @@ class SharedDishReview(SharedDishQuote):
     expected_bindings: dict
 
 
+class SharedBasketItem(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    selection_id: str | None = Field(default=None,min_length=20,max_length=80)
+    dish_id: str = Field(min_length=1,max_length=120)
+    quantity: int = Field(ge=1,le=20)
+    shares: list[SharedDishShare] = Field(min_length=2,max_length=20)
+
+
+class SharedBasketReview(GroupRevision):
+    items: list[SharedBasketItem] = Field(min_length=1,max_length=20)
+
+
+@router.post('/groups/{group_id}/shared-basket/reviews')
+async def create_shared_basket_review(group_id: str,body: SharedBasketReview,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_basket
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_basket.propose,twiggy_session,group_id,body.expected_revision,[item.model_dump() for item in body.items])
+
+
+@router.get('/groups/{group_id}/shared-basket/reviews')
+async def list_shared_basket_reviews(group_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_basket
+    return group_authorized_call(group_shared_basket.list_reviews,twiggy_session,group_id)
+
+
+@router.get('/groups/{group_id}/shared-basket/reviews/{review_id}')
+async def inspect_shared_basket_review(group_id: str,review_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_basket
+    return group_authorized_call(group_shared_basket.inspect,twiggy_session,group_id,review_id)
+
+
+@router.post('/groups/{group_id}/shared-basket/reviews/{review_id}/approve')
+async def approve_shared_basket_review(group_id: str,review_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_basket
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_basket.approve,twiggy_session,group_id,review_id)
+
+
+@router.post('/groups/{group_id}/shared-basket/reviews/{review_id}/apply')
+async def apply_shared_basket_review(group_id: str,review_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_basket
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_basket.apply,twiggy_session,group_id,review_id)
+
+
+@router.get('/groups/{group_id}/shared-basket')
+async def inspect_active_shared_basket(group_id: str,twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_basket
+    return group_authorized_call(group_shared_basket.inspect_active,twiggy_session,group_id)
+
+
 class SharedDishReplacementReview(SharedDishReview):
     selection_id: str = Field(min_length=20,max_length=80)
 

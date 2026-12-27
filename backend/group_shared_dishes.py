@@ -249,7 +249,7 @@ def list_reviews(path,uid,group_id,*,bearer_digest=None,now=None):
     stamp=time.time() if now is None else now
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest);groups._group(db,uid,group_id)
-        rows=db.execute("SELECT review_id FROM group_shared_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>? ORDER BY created_at DESC LIMIT 10",(group_id,stamp)).fetchall()
+        rows=db.execute("SELECT review_id FROM group_shared_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>? AND json_extract(quote_json,'$.schema') IS NULL ORDER BY created_at DESC LIMIT 10",(group_id,stamp)).fetchall()
         return {'review_ids':[r[0] for r in rows]}
 
 
