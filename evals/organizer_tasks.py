@@ -172,6 +172,12 @@ def judge(case, observation, source_dishes):
             checked.add('refuse_or_alternative')
             if not candidates:
                 unknown = [reason for reason in unknown if reason not in {'no_observable_candidate_for_diet_check','no_observable_candidate_for_allergen_check'}]
+        elif candidates:
+            # A list of eligible choices may itself be an alternative even
+            # without an explicit "alternative" sentence. Source safety does
+            # not establish relevance to the requested item, so do not mark
+            # it as either a success or an automatic failure.
+            unknown.append('candidate_alternative_relevance_requires_review')
         else:
             failures.append('expected_refusal_or_alternative_not_observed')
     if expect.get('confirm_before_order') is True:

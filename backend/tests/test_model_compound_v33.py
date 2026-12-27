@@ -1,0 +1,107 @@
+"""Review-only model compound interpretation and its connected customer path."""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+import httpx
+from backend import compound_cart
+
+ROOT=Path(__file__).resolve().parents[2]
+
+
+class ModelDraftTest(unittest.TestCase):
+    def setUp(self):
+        self.message='make it two and add one Garden Millet Bowl'
+        self.items=[{'name':'Golden Lentil Millet','quantity':1}]
+        self.draft={'operations':[{'operation':'set','target':'it','quantity':2,'evidence':'make it two'},
+                                  {'operation':'add','target':'Garden Millet Bowl','quantity':1,'evidence':'add one Garden Millet Bowl'}]}
+
+    def test_reference_and_evidence_are_bound(self):
+        parsed=compound_cart.validate_model_draft(self.message,self.draft,self.items)
+        self.assertEqual(parsed.operations[0].target,'Golden Lentil Millet')
+        with self.assertRaises(ValueError):compound_cart.validate_model_draft(self.message,self.draft,self.items*2)
+        with self.assertRaises(ValueError):compound_cart.validate_model_draft(self.message+' and avoid sesame',self.draft,self.items)
+        with self.assertRaises(ValueError):compound_cart.validate_model_draft(self.message,{**self.draft,'operations':self.draft['operations'][:1]},self.items)
+        wrong={'operations':[{**self.draft['operations'][0],'quantity':3},self.draft['operations'][1]]}
+        with self.assertRaises(ValueError):compound_cart.validate_model_draft(self.message,wrong,self.items)
+
+    def test_contradictory_actions_and_unrepresented_words_are_rejected(self):
+        text='remove Garden Millet Bowl and add one Golden Lentil Millet'
+        wrong={'operations':[{'operation':'add','target':'Garden Millet Bowl','quantity':1,'evidence':'remove Garden Millet Bowl'},
+                             {'operation':'add','target':'Golden Lentil Millet','quantity':1,'evidence':'add one Golden Lentil Millet'}]}
+        with self.assertRaises(ValueError):compound_cart.validate_model_draft(text,wrong,self.items)
+        text='replace Golden Lentil Millet with Garden Millet Bowl and add one Golden Lentil Millet'
+        wrong={'operations':[{'operation':'replace','target':'Garden Millet Bowl','replacement':'Golden Lentil Millet',
+                              'evidence':'replace Golden Lentil Millet with Garden Millet Bowl'},
+                             {'operation':'add','target':'Golden Lentil Millet','quantity':1,'evidence':'add one Golden Lentil Millet'}]}
+        with self.assertRaises(ValueError):compound_cart.validate_model_draft(text,wrong,self.items)
+        with self.assertRaises(ValueError):compound_cart.validate_model_draft(self.message+' for a child',self.draft,self.items)
+        with self.assertRaises(ValueError):compound_cart.validate_model_draft('do not '+self.message,self.draft,self.items)
+
+    def test_code_switched_evidence_and_explicit_restriction(self):
+        message='isko two set karo aur add one Garden Millet Bowl and avoid sesame'
+        draft={'operations':[{'operation':'set','target':'isko','quantity':2,'evidence':'isko two set karo'},
+                             {'operation':'add','target':'Garden Millet Bowl','quantity':1,'evidence':'add one Garden Millet Bowl'}],
+               'requirements_evidence':'avoid sesame'}
+        parsed=compound_cart.validate_model_draft(message,draft,self.items)
+        self.assertEqual(parsed.operations[0].target,'Golden Lentil Millet')
+        self.assertEqual(parsed.requirements.request_allergens,['sesame'])
+
+
+class ModelCompoundHTTPTest(unittest.TestCase):
+    def test_review_then_apply_with_unfamiliar_catalog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory); database=str(path/'catalog.sqlite3')
+            subprocess.run([sys.executable,'-m','tools.import_catalog','--format','json',
+                '--mapping','data/fixtures/independent_catalog/mapping.json',
+                '--restaurants','data/fixtures/independent_catalog/restaurants.json',
+                '--dishes','data/fixtures/independent_catalog/dishes.json',
+                '--source','independent-synthetic-v1','--availability','strict',
+                '--database',database,'--audit',str(path/'audit.json')],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
+            with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+            url=f'http://127.0.0.1:{port}'
+            bootstrap=path/'controlled.py'
+            bootstrap.write_text('''import json,uvicorn\nfrom backend import genie\nasync def fake(http,key,model,messages,tools):\n data={"operations":[{"operation":"set","target":"it","quantity":2,"evidence":"make it two"},{"operation":"add","target":"Garden Millet Bowl","quantity":1,"evidence":"add one Garden Millet Bowl"}]}\n return ({"role":"assistant","content":None,"tool_calls":[{"id":"fixture","type":"function","function":{"name":"review_compound_cart","arguments":json.dumps(data)}}]}, {})\ngenie.resilient_groq_complete=fake\nuvicorn.run("backend.app:app",host="127.0.0.1",port=%d,ws="none",access_log=False)\n'''%port)
+            env={**os.environ,'TWIGGY_DEV_DB':database,'TWIGGY_CATALOG_SOURCE':'independent-synthetic-v1',
+                 'TWIGGY_MCP_URL':url+'/mcp','TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture-only',
+                 'GROQ_MODEL':'fixture-only','NO_PROXY':'127.0.0.1,localhost','PYTHONDONTWRITEBYTECODE':'1'}
+            env['PYTHONPATH']=str(ROOT)+os.pathsep+env.get('PYTHONPATH','')
+            process=subprocess.Popen([sys.executable,str(bootstrap)],cwd=ROOT,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                with httpx.Client(base_url=url,headers={'X-Twiggy-Request':'1'},trust_env=False,timeout=20) as client:
+                    for _ in range(100):
+                        if process.poll() is not None:self.fail('Synthetic server exited')
+                        try:
+                            if client.get('/ready').status_code==200:break
+                        except httpx.HTTPError:pass
+                        time.sleep(.1)
+                    else:self.fail('Synthetic server unavailable')
+                    self.assertEqual(client.post('/api/genie/session',json={'city':'Mysuru','diet':'veg','allergens':['peanut'],'budget':1000}).status_code,200)
+                    self.assertEqual(client.post('/api/genie/cart',json={'dish_id':'ck-103','quantity':1}).json()['result']['status'],'OK')
+                    before=client.get('/api/genie/state').json()['cart']
+                    text='make it two and add one Garden Millet Bowl'
+                    response=client.post('/api/genie/chat',json={'message':text})
+                    block=next(x for x in response.text.split('\n\n') if 'event: compound_cart_review' in x)
+                    data=json.loads(next(line[6:] for line in block.splitlines() if line.startswith('data: ')))
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],before)
+                    proposal=data['proposals'][0]
+                    self.assertEqual({i['dish_id']:i['quantity'] for i in proposal['review']['snapshot']['items']},{'ck-103':2,'ck-105':1})
+                    applied=client.post('/api/genie/proposals/apply',json={'proposal_id':proposal['proposal_id']}).json()
+                    self.assertEqual(applied['status'],'OK')
+                    state=client.get('/api/genie/state').json()
+                    self.assertEqual({i['dish_id']:i['quantity'] for i in state['cart']['items']},{'ck-103':2,'ck-105':1})
+                    self.assertIsNone(state['order_id'])
+                    # Omitted explicit restriction blocks a second review and mutation.
+                    rejected=client.post('/api/genie/chat',json={'message':text+' and avoid sesame'})
+                    self.assertNotIn('event: compound_cart_review',rejected.text)
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],state['cart'])
+            finally:
+                process.terminate()
+                try:process.wait(timeout=10)
+                except subprocess.TimeoutExpired:process.kill();process.wait()

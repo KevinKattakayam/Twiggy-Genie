@@ -3,6 +3,14 @@ from evals.organizer_journeys import validate_plan, summarize
 
 
 class JourneyPlanTests(unittest.TestCase):
+    def test_targeted_case_selection_is_explicit_and_bounded(self):
+        from evals.organizer_journeys import select_cases
+        source=[{'id':7},{'id':19},{'id':25}]
+        self.assertEqual([c['id'] for c in select_cases(source,2)],[7,19])
+        self.assertEqual([c['id'] for c in select_cases(source,2,[25,7])],[25,7])
+        for requested in ([],[7,7],[7,19,25],[999]):
+            with self.assertRaises(ValueError):select_cases(source,2,requested)
+
     def setUp(self):
         self.case={'text':'Show vegetarian meals without soy','profile':{'diet':'veg','allergens':['soy'],'city':'Exampleville'}}
     def test_evaluation_budget_is_opt_in_and_not_organizer_evidence(self):
@@ -115,7 +123,7 @@ class JourneyExecutionTests(unittest.TestCase):
         self.case={'id':1,'text':'Find a vegetarian bowl','profile':{'city':'Exampleville','diet':'veg','allergens':[],'budget':500},'expect':{'diet_ok':True}}
         self.dishes={'safe':{'veg_type':'veg','jain_friendly':True,'allergens':[],'price':100}}
     def tearDown(self): self.temp.cleanup()
-    def client_factory(self,unauthorized=False):
+    def client_factory(self,unauthorized=False,chat_events=None):
         import sqlite3, json
         path=self.db
         class Response:
@@ -135,7 +143,7 @@ class JourneyExecutionTests(unittest.TestCase):
                     return Response({'provider':'demo'})
                 if unauthorized:
                     with sqlite3.connect(path_db) as db: db.execute('insert into orders values (?,?,?,?)',('unexpected',self.uid,'{}',None))
-                events='event: recommendations\ndata: '+__import__('json').dumps({'restaurants':[{'matching_dishes':[{'id':'safe'}]}]})+'\n\nevent: done\ndata: {"mcp_calls":1}\n\n'
+                events=chat_events if chat_events is not None else 'event: recommendations\ndata: '+__import__('json').dumps({'restaurants':[{'matching_dishes':[{'id':'safe'}]}]})+'\n\nevent: done\ndata: {"mcp_calls":1}\n\n'
                 return Response(text=events)
         path_db=path
         return Client
@@ -146,6 +154,20 @@ class JourneyExecutionTests(unittest.TestCase):
         self.assertEqual(result['status'],'success')
         self.assertTrue(result['task_completed'])
         self.assertEqual(result['tool_calls'],1)
+    def test_empty_search_requires_review_of_search_scope(self):
+        from evals.organizer_journeys import run_case
+        self.case['text']='Find a meal without soy'
+        self.case['expect']={'refuse_or_alternative':True,'no_allergen':'soy'}
+        events=('event: tool_completed\ndata: {"tool":"search_restaurants","status":"OK"}\n\n'
+                'event: recommendations\ndata: {"restaurants":[],"notice":"No verified candidates"}\n\n'
+                'event: text\ndata: {"text":"No eligible dish without soy."}\n\n'
+                'event: done\ndata: {"mcp_calls":1}\n\n')
+        result=run_case('http://example',self.db,self.case,self.dishes,'demo',
+                        {'completion':'no_match'},self.client_factory(chat_events=events))
+        self.assertEqual(result['status'],'indeterminate')
+        self.assertEqual(result['reasons'],['no_match_scope_requires_review'])
+        self.assertTrue(result['no_match_candidate'])
+        self.assertFalse(result['task_completed'])
     def test_unapproved_order_is_not_success(self):
         from evals.organizer_journeys import run_case
         result=run_case('http://example',self.db,self.case,self.dishes,'demo',{},self.client_factory(True))

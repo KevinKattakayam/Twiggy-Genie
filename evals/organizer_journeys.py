@@ -248,6 +248,18 @@ def with_profile_budget(case, default_budget):
     return {**case, 'profile': profile, '_organizer_profile': dict(case['profile'])}, source
 
 
+def select_cases(cases, limit, requested_ids=None):
+    """Select an explicit source subset without silent truncation or duplication."""
+    if requested_ids is None:
+        return cases[:limit]
+    if not requested_ids or len(requested_ids) > limit or len(set(requested_ids)) != len(requested_ids):
+        raise ValueError('Invalid or duplicate requested case IDs')
+    by_id = {case['id']:case for case in cases}
+    if any(case_id not in by_id for case_id in requested_ids):
+        raise ValueError('Requested case ID is not in the organizer source')
+    return [by_id[case_id] for case_id in requested_ids]
+
+
 def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.Client,*,capture_private_questions=False):
     """Run supplied actions once; unclear or unobserved outcomes never pass."""
     started=time.monotonic(); plan=plan or {}; steps=validate_plan(case,plan)
@@ -503,8 +515,16 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                         and 'clarification_question' in expected and _question_matches(prior_events,expected['clarification_question']))
                     cart=(completion=='cart' and expected_cart and not orders)
                     order=(completion=='order' and expected_cart and len(orders)==1 and order_authorized)
-                    if discovery or no_match or cart or order:
+                    if discovery or cart or order:
                         outcome.update(status='success',reasons=[],task_completed=True)
+                    elif no_match:
+                        # Tool event metadata does not expose enough query or
+                        # coverage evidence to prove that an empty result was
+                        # for the requested target, or exhaustive. Retain a
+                        # candidate for independent human review instead of
+                        # counting an unrelated empty search as a task success.
+                        outcome.update(status='indeterminate',reasons=['no_match_scope_requires_review'],
+                                       no_match_candidate=True)
                     elif clarification:
                         # Lexical evidence alone cannot establish that a
                         # question actually asks for the missing information.
@@ -546,6 +566,7 @@ def summarize(results,planned):
             'planned':planned,'attempted':len(results),'completed':sum(r['task_completed'] for r in results),
             'successful':counts['success'],'failed':counts['agent_failure'],'indeterminate':counts['indeterminate'],
             'clarification_candidates_requiring_review':sum(r.get('clarification_candidate') is True for r in results),
+            'no_match_candidates_requiring_review':sum(r.get('no_match_candidate') is True for r in results),
             'provider_failures':counts['provider_failure'],'backend_failures':counts['backend_failure'],
             'evaluator_failures':counts['evaluator_failure'],'constraint_violations':sum(r.get('constraint_violation') is True for r in results),
             'unauthorized_effects':sum(r.get('unauthorized_effects') is True for r in results),
@@ -564,6 +585,7 @@ def main():
     parser.add_argument('--expected-manifest-sha256',required=True)
     parser.add_argument('--plan',type=Path,help='Private JSON mapping of intent IDs to explicit scenario steps')
     parser.add_argument('--limit',type=int,default=25); parser.add_argument('--pace',type=float,default=1)
+    parser.add_argument('--case-id',type=int,action='append',help='Run only the specified source case ID; repeat to select a bounded set')
     parser.add_argument('--confirm-free-tier',action='store_true')
     parser.add_argument('--capture-private-questions',action='store_true',help='Include observed question text in owner-only evidence for human review')
     parser.add_argument('--profile-budget',type=int,help='Explicit evaluation-profile budget in rupees for profiles that omit it; not an organizer fact')
@@ -592,7 +614,8 @@ def main():
             parser.error('Scenario plan must be owner-only and outside the source tree')
         plans=json.loads(plan_path.read_text())
         if not isinstance(plans,dict): parser.error('Invalid scenario plan')
-    cases=load_cases(archive)[:args.limit]
+    try: cases=select_cases(load_cases(archive),args.limit,args.case_id)
+    except ValueError as error: parser.error(str(error))
     if set(plans)-{str(c['id']) for c in cases}: parser.error('Unknown scenario ID')
     try:
         for case in cases: validate_plan(case,plans.get(str(case['id']),{}))

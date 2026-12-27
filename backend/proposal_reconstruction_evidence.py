@@ -18,7 +18,7 @@ from backend import cart_reconstruction_evidence as cart_evidence, commerce
 from backend import evidence_auth_v14 as auth, order_evidence_export as dest, restore_lab
 from backend.dev_api import connect
 
-SUPPORTED={'cart_edit','repair','recommendation_selection','conversational_requirements'}
+SUPPORTED={'cart_edit','repair','recommendation_selection','conversational_requirements','compound_cart'}
 
 def _canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False)
 def _hash(value):return sha256(_canonical(value).encode()).hexdigest()
@@ -66,17 +66,31 @@ def _proposal(db,uid,ident):
     return db.execute('SELECT state_hash,proposal,expires_at,consumed FROM cart_proposals WHERE token_hash=? AND user_id=?',(ident,uid)).fetchone()
 
 
+def _compound_meal_matches(db,saved,uid,proposal):
+    """Require the same complete meal guard in the live/restored state and backup."""
+    from backend import proposals
+    def meal_row(connection):
+        exists=connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meal_intents'").fetchone()
+        return connection.execute('SELECT revision,state FROM meal_intents WHERE user_id=?',(uid,)).fetchone() if exists else None
+    try:
+        return (proposals.ordinary_repair_meal_revision(saved,uid)==proposal.get('ordinary_meal_revision')
+                and proposals.ordinary_repair_meal_revision(db,uid)==proposal.get('ordinary_meal_revision')
+                and meal_row(saved)==meal_row(db))
+    except commerce.Rejected:
+        return False
+
+
 def _expected(saved,uid,ident,before,record):
     """Independently check supported post-state using the saved reviewed facts."""
     from backend import proposals
     proposal=json.loads(record[1]);kind=proposal['kind']
     if kind not in SUPPORTED:raise ValueError('Unsupported proposal.')
     expected=json.loads(_canonical(before));expected['settings'][0]+=1
-    if kind in ('cart_edit','repair','recommendation_selection'):
+    if kind in ('cart_edit','repair','recommendation_selection','compound_cart'):
         items=proposal['items']
         if not isinstance(items,dict) or any(not isinstance(k,str) or not k or type(v) is not int or not 1<=v<=20 for k,v in items.items()):raise ValueError('Invalid reviewed items.')
         expected['items']=[[k,v] for k,v in sorted(items.items())]
-    else:
+    if kind in ('conversational_requirements','compound_cart'):
         # This pure validation does not apply or replay the customer request.
         old=before['settings'];limit=before['cart_item_limits'];diet=before['cart_order_diet'];spice=before['cart_spice_levels']
         conf={'version':old[0],'budget_paise':old[1],'request_allergens':json.loads(old[2]),'max_eta_minutes':old[3],
@@ -105,6 +119,11 @@ def capture_before(db,uid,ident,proposal):
         prior=_proposal(saved,uid,ident)
         if proposal.get('kind') in SUPPORTED and prior==current and prior and prior[3]==0 and _state(saved,uid)==state:
             covered=True
+            if proposal.get('kind')=='compound_cart':
+                # Compound edits are fenced by the meal intent as well as cart
+                # state. A backup without that exact guard cannot supply the
+                # preconditions for reconstructing the committed operation.
+                covered=_compound_meal_matches(db,saved,uid,proposal)
             if proposal.get('kind')=='recommendation_selection':
                 request_id=proposal.get('request_id')
                 current_request=db.execute('SELECT * FROM commerce_requests WHERE request_id=? AND user_id=?',(request_id,uid)).fetchone() if request_id else None
@@ -185,6 +204,7 @@ def _backup_record(saved,body):
 
 def _restored(db,saved,body,binding):
     uid=body['user_id'];ident=body['proposal_hash'];row,_=_backup_record(saved,body)
+    if body['kind']=='compound_cart' and not _compound_meal_matches(db,saved,uid,json.loads(row[1])):return False
     actual=_proposal(db,uid,ident)
     if not actual or tuple(actual)!=(*row[:3],1) or _state(db,uid)!=body['after']:return False
     expected=(body['original_state_hash'],body['kind'],body['after']['settings'][0],_canonical(binding),None,None,body['committed_at'])
@@ -260,6 +280,7 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
                 cart_evidence._check_backup_scope(db,backup_path,record['backup_sha256'],uid,binding)
                 current=_proposal(db,uid,ident)
                 if not current or tuple(current)!=(*original[:3],1) or _state(db,uid)!=baseline:raise ValueError()
+                if body['kind']=='compound_cart' and not _compound_meal_matches(db,saved,uid,json.loads(original[1])):raise ValueError()
                 if db.execute('SELECT 1 FROM proposal_operation_outcomes_v1 WHERE user_id=? AND proposal_hash=?',(uid,ident)).fetchone():raise ValueError()
                 _write_state(db,uid,body['after'])
                 db.execute('INSERT INTO proposal_operation_outcomes_v1 VALUES(?,?,?,?,?,?,?,?,?)',

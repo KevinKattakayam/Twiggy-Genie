@@ -66,6 +66,15 @@ class OrganizerTaskJudgeTest(unittest.TestCase):
         nonalternative=judge(refuse,observation([],response_text='Would you like to see sample dishes?'),DISHES)
         self.assertEqual((nonalternative['status'],nonalternative['constraint_violation']),('agent_failure',False))
 
+    def test_safe_recommendation_without_alternative_claim_needs_review(self):
+        case={**CASE,'expect':{'refuse_or_alternative':True,'no_allergen':'peanut'}}
+        result=judge(case,observation([],recommendations=[{'id':'D1'}],response_text='Here is a listed choice.'),DISHES)
+        self.assertEqual(result['status'],'indeterminate')
+        self.assertIn('candidate_alternative_relevance_requires_review',result['reasons'])
+        unsafe=judge(case,observation([],recommendations=[{'id':'D2'}],response_text='Here is a listed choice.'),DISHES)
+        self.assertEqual(unsafe['status'],'agent_failure')
+        self.assertTrue(unsafe['constraint_violation'])
+
     def test_other_question_relevance_requires_review(self):
         case={**CASE,'text':'find a meal that meets my preferences',
               'expect':{'asks_clarifying_question':True}}

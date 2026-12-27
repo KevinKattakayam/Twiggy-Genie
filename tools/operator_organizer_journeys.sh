@@ -9,6 +9,18 @@ case "$expected" in *[!0-9a-f]*|'') echo 'Invalid manifest.' >&2; exit 2;; esac
 [ "${#expected}" -eq 64 ] || exit 2
 for n in "$limit" "$pace" "$budget"; do case "$n" in *[!0-9]*|'') echo 'Invalid numeric argument.' >&2; exit 2;; esac; done
 [ "$limit" -ge 1 ] && [ "$limit" -le 40 ] && [ "$pace" -ge 1 ] && [ "$pace" -le 3600 ] && [ "$budget" -le 10000000 ] || { echo 'Argument outside supported bounds.' >&2; exit 2; }
+case_ids=${TWIGGY_ORGANIZER_CASE_IDS:-}
+if [ -n "$case_ids" ]; then
+ set -f
+ case_count=0; seen_ids=' '
+ for case_id in $case_ids; do
+  case "$case_id" in *[!0-9]*|'') echo 'Invalid case ID.' >&2; exit 2;; esac
+  case "$seen_ids" in *" $case_id "*) echo 'Duplicate case ID.' >&2; exit 2;; esac
+  seen_ids="$seen_ids$case_id "; case_count=$((case_count+1))
+ done
+ set +f
+ [ "$case_count" -ge 1 ] && [ "$case_count" -le "$limit" ] || { echo 'Invalid selected case count.' >&2; exit 2; }
+fi
 [ "${TWIGGY_GROQ_FREE_TIER_CONFIRMED:-}" = YES ] && [ -n "${GROQ_API_KEY:-}" ] && [ -n "${GROQ_MODEL:-}" ] || { echo 'Configure the key and model, and confirm account limits and no-paid-billing conditions.' >&2; exit 2; }
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 [ -f "$archive_input" ] && [ ! -L "$archive_input" ] || { echo 'Archive must be a regular non-symlink file.' >&2; exit 2; }
@@ -67,4 +79,7 @@ print('Configured model appeared in the authenticated account model list.')
 PY
 set -- "$archive" --provider groq --output "$bundle/results" --expected-manifest-sha256 "$expected" --limit "$limit" --pace "$pace" --profile-budget "$budget" --confirm-free-tier
 if [ -n "$plan" ]; then set -- "$@" --plan "$plan"; fi
+set -f
+for case_id in $case_ids; do set -- "$@" --case-id "$case_id"; done
+set +f
 "$PY" -m evals.organizer_journeys "$@" > "$bundle/summary.log" 2>&1

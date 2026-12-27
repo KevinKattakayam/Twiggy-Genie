@@ -85,6 +85,54 @@ class ProposalReconstructionTest(unittest.TestCase):
             self.assertEqual(db.execute('SELECT max_spice_level FROM cart_spice_levels WHERE user_id=1').fetchone(),(3,))
             self.assertEqual(db.execute('SELECT budget_paise FROM cart_settings WHERE user_id=1').fetchone(),(70000,))
 
+    def test_compound_cart_and_restrictions_restore_without_replaying_approval(self):
+        operations=[{'operation':'set','target':'Menu fern','quantity':2,'replacement':None},
+                    {'operation':'replace','target':'Menu sun','quantity':None,'replacement':'Menu cloud'}]
+        requirements={'requested_diet':'jain','request_allergens':['sesame'],
+                      'budget_paise':70000,'budget_scope':'food_subtotal','max_spice_level':3}
+        review=proposals.create(self.db,1,'compound_cart',compound_operations=operations,compound_requirements=requirements)
+        token=review['proposals'][0]['proposal_id'];self.enroll();_,after,result,path=self.capture(token)
+        self.assertEqual(result['status'],'EXPORTED');self.restore()
+        with patch.object(proposals,'apply',side_effect=AssertionError('must not replay proposal')):
+            self.assertEqual(evidence.reconstruct_fenced(self.db,str(self.ref),path,str(self.backup),str(self.keys))['status'],'RECONSTRUCTED')
+            self.assertEqual(evidence.reconstruct_fenced(self.db,str(self.ref),path,str(self.backup),str(self.keys))['status'],'ALREADY_RECONSTRUCTED')
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(dict(db.execute('SELECT dish_id,quantity FROM cart_items WHERE user_id=1')),
+                             {i['dish_id']:i['quantity'] for i in after['items']})
+            self.assertEqual(db.execute('SELECT budget_paise,request_allergens FROM cart_settings WHERE user_id=1').fetchone(),(70000,'["sesame"]'))
+            self.assertEqual(db.execute('SELECT request_diet FROM cart_order_diet WHERE user_id=1').fetchone(),('jain',))
+            self.assertEqual(db.execute('SELECT max_spice_level FROM cart_spice_levels WHERE user_id=1').fetchone(),(3,))
+
+    def test_compound_records_gap_when_backup_has_different_meal_guard(self):
+        operations=[{'operation':'set','target':'Menu fern','quantity':2,'replacement':None},
+                    {'operation':'remove','target':'Menu sun','quantity':None,'replacement':None}]
+        token=proposals.create(self.db,1,'compound_cart',compound_operations=operations)['proposals'][0]['proposal_id']
+        from backend import meal_intent
+        with closing(connect(self.db)) as db,db:
+            meal_intent.setup(db)
+            db.execute('INSERT INTO meal_intents VALUES(?,?,?)',(1,0,json.dumps({'slots':[]})))
+        self.enroll()
+        with closing(connect(self.db)) as db,db: db.execute('DELETE FROM meal_intents WHERE user_id=1')
+        _,_,result,path=self.capture(token)
+        self.assertEqual(result['status'],'GAP_RECORDED')
+        self.restore()
+        with self.assertRaises(restore_lab.RecoveryBlocked):
+            evidence.reconstruct_fenced(self.db,str(self.ref),path,str(self.backup),str(self.keys))
+
+    def test_compound_recovery_rejects_restored_meal_state_change(self):
+        operations=[{'operation':'set','target':'Menu fern','quantity':2,'replacement':None},
+                    {'operation':'remove','target':'Menu sun','quantity':None,'replacement':None}]
+        token=proposals.create(self.db,1,'compound_cart',compound_operations=operations)['proposals'][0]['proposal_id']
+        self.enroll();_,_,result,path=self.capture(token)
+        self.assertEqual(result['status'],'EXPORTED');self.restore()
+        with closing(sqlite3.connect(self.db)) as db,db:
+            db.execute('CREATE TABLE IF NOT EXISTS meal_intents (user_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL)')
+            db.execute('INSERT INTO meal_intents VALUES(?,?,?)',(1,0,json.dumps({'slots':[]})))
+        with self.assertRaises(restore_lab.RecoveryBlocked):
+            evidence.reconstruct_fenced(self.db,str(self.ref),path,str(self.backup),str(self.keys))
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(dict(db.execute('SELECT dish_id,quantity FROM cart_items WHERE user_id=1')),{'sun':1,'fern':1})
+
     def test_reviewed_recommendation_selection_is_reconstructed(self):
         from backend import food_continuation,request_intelligence,request_store
         intent=food_continuation.FoodContinuation(quantity=1)

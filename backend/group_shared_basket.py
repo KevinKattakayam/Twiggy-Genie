@@ -321,6 +321,9 @@ def apply(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
 
 def capture(db,uid,group_id,revision,row,quote,now):
     from backend import allocation_verifier,group_decision_receipts,group_fractional_checkout as checkout
+    from backend import group_mixed_basket
+    if not group_mixed_basket.verify_committed(db,group_id,row[0],row[1],quote):
+        raise groups.GroupConflict('Mixed basket consent evidence is unavailable.')
     review=db.execute('SELECT quote_id,quote_json,state,expires_at FROM group_shared_reviews_v1 WHERE review_id=? AND group_id=?',(row[1],group_id)).fetchone()
     if not review or review[2]!='PREPARED' or now>=review[3]:raise groups.GroupConflict('Basket approval expired.')
     try:

@@ -987,3 +987,32 @@ invalid individual and shared selection repair, active-selection departure
 repair, selective approval preservation and authenticated group-mutation
 reconstruction remain open. The earlier A–M roadmap and preservation entries
 remain in scope.
+
+## V33 — Compound proposal recovery coverage
+
+Backup-bound proposal evidence also covers an eligible committed compound-cart
+proposal when the enrolled backup contains the exact unconsumed review and
+matching preconditions. Recovery restores the recorded cart and tightened
+requirements without replaying approval or reopening admission. Changes whose
+reviews or preconditions are absent from the backup still record a gap; the
+unobserved tail and cross-operation ordering remain unresolved. This does not
+establish independent disaster recovery.
+
+## V33 — Reviewed mixed-basket execution
+
+The host can prepare a complete manually selected repair of individual and
+shared dishes in one revision-bound review. Every current participant must
+approve; a participant may revoke approval before application. Verification
+uses a rollback-only hypothetical candidate and the existing checkout
+verifier. Application changes the reviewed selections and derived shared
+consent in one SQLite transaction, and checkout rechecks the original mixed
+consents. Locks, purchased quantities and shared weights are preserved by the
+customer interface. This does not grant checkout authorization.
+
+Automatic mixed candidate generation, reviewed departure with active
+selections, selective approval preservation and authenticated group-mutation
+reconstruction remain open. This SQLite implementation does not establish
+PostgreSQL parity or independent disaster recovery. Model-assisted compound
+interpretation remains review-only and unsupported or ambiguous language
+requires clarification. Local tests do not establish live-provider, browser
+or external HTTPS acceptance.

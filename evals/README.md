@@ -121,6 +121,19 @@ journey. A run without a plan is a diagnostic: cases lacking independently
 verified completion remain indeterminate and must not be counted as passes.
 The wrapper does not prove model quota, free billing, or official scoring.
 
+For a previously reviewed subset, repeat `--case-id ID` on the evaluator; the
+requested IDs must be unique source IDs and their count must not exceed
+`--limit`. The guarded wrapper accepts the same selection as whitespace-separated
+numeric IDs in `TWIGGY_ORGANIZER_CASE_IDS`; unset it to retain the normal
+source-order prefix. A private plan must contain only selected IDs. This avoids
+spending provider quota on unselected cases, but does not establish success for
+other scenarios. The wrapper validates its runtime and model before dispatch.
+
+An empty search result with a relevant refusal is reported as a no-match
+candidate requiring independent review. Current tool traces do not establish
+the search arguments or exhaustive coverage, so such a result alone is not
+counted as a completed task.
+
 ## Reviewed questions and independent customer scripts
 
 A source-grounded `followup` is sent only if the private scenario plan contains

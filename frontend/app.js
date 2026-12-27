@@ -2553,6 +2553,65 @@ function providerLabel(provider) {
       }
     }catch(_){announce('Combined shared basket unavailable.');}finally{basketOpen.disabled=false;}};
     root.append(basketOpen,basketArea);
+    const mixedBase=`groups/${encodeURIComponent(state.group_id)}/mixed-basket/reviews`,mixedArea=node('div');
+    if(state.role==='HOST'){
+      const editor=node('details');editor.append(node('summary','Review personal and shared replacements together'),
+        node('p','Enter listed dish references for the selections to repair. Quantities and existing shared weights stay unchanged. Each participant reviews their own before-and-after cost and must approve; no order is placed.','fine'));
+      const prepare=node('button','Prepare replacement fields','secondary'),fields=node('div');prepare.type='button';
+      prepare.onclick=async()=>{prepare.disabled=true;try{
+        const response=await fetch('/api/genie/'+basketBase,{cache:'no-store'});if(!response.ok)throw Error();const current=await response.json();
+        if(scope!==currentCartScope||!groupReady()||groupState.revision!==state.revision)return;
+        if(!['ACTIVE','STALE'].includes(current.status)||!Array.isArray(current.items)||!current.items.length)throw Error();
+        fields.replaceChildren();const people=[];
+        for(const [index,member] of state.members.entries()){
+          const choices=[];for(const item of (member.items||[])){
+            const label=node('label',`${member.mine?'Your':'Participant '+(index+1)+'’s'} ${groupDishLabel(item.dish_id)} × ${item.quantity}${item.locked?' (locked)':''}: listed replacement reference `),input=node('input');
+            input.value=item.dish_id;input.required=true;input.disabled=Boolean(item.locked);label.append(input);fields.append(label);choices.push({item,input});
+          }people.push({member,choices});
+        }
+        const shared=current.items.map(item=>{const label=node('label',`Shared ${groupDishLabel(item.dish_id)} × ${item.quantity}${item.lock_count?' (participant locked)':''}: listed replacement reference `),input=node('input');
+          input.value=item.dish_id;input.required=true;input.disabled=Boolean(item.lock_count);label.append(input);fields.append(label);return {item,input};});
+        const submit=node('button','Request mixed basket review','secondary');submit.type='button';submit.onclick=async()=>{submit.disabled=true;try{
+          if(scope!==currentCartScope||!groupReady()||groupState.revision!==state.revision)return;
+          const personal=people.map(({member,choices})=>({member_id:member.member_id,items:choices.map(({item,input})=>({dish_id:input.value.trim(),quantity:item.quantity}))}));
+          const replacements=shared.map(({item,input})=>({selection_id:item.selection_id,dish_id:input.value.trim()}));
+          const review=await post(mixedBase,{expected_revision:state.revision,personal,shared:replacements});
+          if(review.status!=='PREPARED')throw Error();announce('Mixed review prepared. Every participant must inspect and approve it.');
+        }catch(_){announce('The complete replacement could not be verified. Check dish references, locks and budgets.');}finally{submit.disabled=false;}};fields.append(submit);
+      }catch(_){announce('An existing shared basket is needed for mixed repair.');}finally{prepare.disabled=false;}};
+      editor.append(prepare,fields);root.append(editor);
+    }
+    const showMixed=node('button','Show mixed basket reviews','secondary');showMixed.type='button';
+    showMixed.onclick=async()=>{showMixed.disabled=true;try{
+      const response=await fetch('/api/genie/'+mixedBase,{cache:'no-store'});if(!response.ok)throw Error();const data=await response.json();mixedArea.replaceChildren();
+      if(!Array.isArray(data.review_ids))throw Error();if(!data.review_ids.length)mixedArea.append(node('p','No pending mixed reviews.','fine'));
+      for(const id of data.review_ids){const open=node('button','Inspect mixed review','secondary');open.type='button';open.onclick=async()=>{try{
+        const result=await fetch('/api/genie/'+mixedBase+'/'+encodeURIComponent(id),{cache:'no-store'});if(!result.ok)throw Error();const review=await result.json();
+        if(scope!==currentCartScope||review.status!=='PREPARED')return;
+        mixedArea.replaceChildren(node('p',`Proposed group subtotal ${money(review.total_paise)}. Your cost: ${review.my_before_paise==null?'unavailable':money(review.my_before_paise)} → ${review.my_after_paise==null?'unavailable':money(review.my_after_paise)}. Earlier personal amounts use current listings; shared amounts use the previous review.`));
+        for(const [label,items] of [['Your previous selections',review.before_personal],['Your proposed selections',review.after_personal]]){
+          mixedArea.append(node('strong',label));for(const item of items)mixedArea.append(node('p',`${groupDishLabel(item.dish_id)} × ${item.quantity}${item.locked?' · locked':''}`,'fine'));
+        }
+        for(const change of (review.personal_changes||[]).filter(change=>!change.mine)){
+          const index=state.members.findIndex(member=>member.member_id===change.member_id);
+          const describe=items=>items.length?items.map(item=>`${groupDishLabel(item.dish_id)} × ${item.quantity}${item.locked?' (locked)':''}`).join(', '):'none';
+          mixedArea.append(node('p',`Participant ${index+1}: ${describe(change.before_items)} → ${describe(change.after_items)}.`,'fine'));
+        }
+        for(const [label,items] of [['Previous shared',review.before_shared],['Proposed shared',review.after_shared]])for(const item of items)
+          mixedArea.append(node('p',`${label}: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise)+' · your weight '+item.my_share.weight+' of '+item.total_weight:''}`,'fine'));
+        if(review.approval_required){const approve=node('button','Approve this complete mixed basket','secondary');approve.type='button';approve.onclick=async()=>{approve.disabled=true;try{
+          await post(mixedBase+'/'+encodeURIComponent(id)+'/approve');announce('Mixed basket approval recorded.');await open.onclick();
+        }catch(_){announce('Approval is unavailable; review the current basket.');}finally{approve.disabled=false;}};mixedArea.append(approve);}
+        else {const revoke=node('button','Revoke my mixed basket approval','secondary');revoke.type='button';revoke.onclick=async()=>{revoke.disabled=true;try{
+          const response=await fetch('/api/genie/'+mixedBase+'/'+encodeURIComponent(id)+'/approval',{method:'DELETE',headers:{'X-Twiggy-Request':'1'}});
+          if(!response.ok)throw Error();announce('Mixed basket approval revoked.');await open.onclick();
+        }catch(_){announce('Approval could not be revoked.');}finally{revoke.disabled=false;}};mixedArea.append(revoke);}
+        if(state.role==='HOST'&&review.all_approved){const apply=node('button','Apply approved mixed basket','secondary');apply.type='button';apply.onclick=async()=>{apply.disabled=true;try{
+          await post(mixedBase+'/'+encodeURIComponent(id)+'/apply');await showGroup(state.group_id);announce('Mixed basket applied. Review checkout separately.');
+        }catch(_){announce('The mixed review changed or needs renewed approval.');}finally{apply.disabled=false;}};mixedArea.append(apply);}
+      }catch(_){announce('Mixed review is unavailable or stale.');}};mixedArea.append(open);}
+    }catch(_){announce('Mixed reviews are unavailable.');}finally{showMixed.disabled=false;}};
+    root.append(showMixed,mixedArea);
     if(state.role==='HOST'){
       const editor=node('details');editor.append(node('summary','Propose multiple shared dishes'),node('p','Each row purchases the listed quantity once. Weights divide cost, not nutritional portions. All group members review the complete basket.','fine'));
       const rows=node('div'),add=node('button','Add shared dish','secondary'),submit=node('button','Request combined basket review','secondary');add.type='button';submit.type='button';const entries=[];
