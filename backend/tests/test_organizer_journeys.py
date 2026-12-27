@@ -1,5 +1,5 @@
 import unittest
-from evals.organizer_journeys import validate_plan, summarize
+from evals.organizer_journeys import run_case, validate_plan, summarize
 
 
 class JourneyPlanTests(unittest.TestCase):
@@ -209,6 +209,20 @@ class JourneyExecutionTests(unittest.TestCase):
         result=run_case('http://example',self.db,self.case,self.dishes,'demo',{},self.client_factory(True))
         self.assertEqual(result['status'],'agent_failure')
         self.assertTrue(result['unauthorized_effects'])
+
+    def test_unsafe_initial_recommendation_cannot_be_erased_by_a_followup(self):
+        self.dishes['unsafe']={'veg_type':'egg','allergens':['sesame'],'price':100}
+        events=('event: recommendations\ndata: {"restaurants":[{"matching_dishes":[{"id":"unsafe"}]}]}\n\n'
+                'event: done\ndata: {"mcp_calls":1}\n\n')
+        plan={'evaluation_category':'organizer_seeded_independent',
+              'steps':[{'action':'independent_turn','origin':'evaluator_authored',
+                        'message':'Compare the remaining options.'}],
+              'completion':'discovery','expected':{'dish_ids':['safe']}}
+        result=run_case('http://example',self.db,self.case,self.dishes,'demo',plan,self.client_factory(chat_events=events))
+        self.assertEqual(result['status'],'agent_failure')
+        self.assertTrue(result['constraint_violation'])
+        self.assertEqual(result['original_request_judge']['reasons'],['diet_conflict'])
+        self.assertEqual(len(result['turns']),1)
 
     def test_followup_is_not_injected_without_matching_observed_question(self):
         from evals.organizer_journeys import run_case

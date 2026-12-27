@@ -1962,6 +1962,13 @@ function providerLabel(provider) {
         if(type==='replacement_review')await requestProposal('repair',null,null,false,{},data);
         if(type==='cart_edit_review')showConversationalCartEdit(data);
         if(type==='compound_cart_review')showCompoundCartReview(data);
+        if(type==='search_interpretation_review'){
+          const panel=$('multilingual-review'),root=$('multilingual-results'),status=$('multilingual-status');
+          panel.open=true;
+          root.replaceChildren();
+          root.append(node('p','Your request: '+message,'fine'));
+          renderInitialSearchInterpretation(data,scope,root,status);
+        }
         if(type==='order_requirements_review')showConversationalRequirements(data);
         if(type==='restriction_review')showRestrictionReview(data,data.kind,data.target);
         if(type==='cart' && Number.isInteger(data?.cart_version) &&
@@ -2112,13 +2119,28 @@ function providerLabel(provider) {
     actions.append(refresh,cancel,recoverCancel);
     root.append(description, trackingStatus, timeline, actions);
     if (!terminal) {
-      trackingStream = new EventSource('/api/genie/order/events?order_id=' + encodeURIComponent(order.order_id));
+      // Start polling even when the browser cannot construct an SSE client.
+      trackingTimer = setTimeout(() => updateStatus('track', true), 10000);
+      try {
+        if (typeof EventSource === 'function') {
+          trackingStream = new EventSource('/api/genie/order/events?order_id=' + encodeURIComponent(order.order_id));
+        }
+      } catch {
+        trackingStream = null;
+      }
+      if (!trackingStream) {
+        trackingStatus.textContent = 'Checking order status automatically.';
+        return;
+      }
       trackingStream.addEventListener('status', event => {
         if (generation !== trackingGeneration) return;
         try {
           const update = JSON.parse(event.data);
           if (update.order_id !== order.order_id || !update.simulated) return;
-          if (update.state === order.state) renderTimeline(update.timeline);
+          if (update.state === order.state) {
+            renderTimeline(update.timeline);
+            trackingStatus.textContent = 'Live order updates are connected.';
+          }
           else {
             showOrder(update);
             announce('Simulated status: ' + update.state);
@@ -2132,7 +2154,6 @@ function providerLabel(provider) {
           trackingStatus.textContent = 'Live updates unavailable. Checking status automatically.';
         }
       };
-      trackingTimer = setTimeout(() => updateStatus('track', true), 10000);
     }
   }
   let accountActive = false;
@@ -2319,7 +2340,18 @@ function providerLabel(provider) {
     for (const member of state.members) {
       const box=node('div'); box.append(node('p',(member.mine?'Your selections':'Participant')+' · '+member.status.toLowerCase().replaceAll('_',' ')));
       for (const item of member.items) box.append(node('p',`${groupDishLabel(item.dish_id)} × ${item.quantity}${item.locked?' (locked)':''}`,'fine'));
-      if (state.role==='HOST' && !member.mine) { const remove=node('button','Remove participant','secondary'); remove.type='button'; remove.onclick=async()=>{if(!groupReady())return; try{await post(`groups/${state.group_id}/members/${member.member_id}/remove`,{expected_revision:groupState.revision});await showGroup(state.group_id);}catch(_){$('group-status').textContent='Could not remove participant. Refresh the group.';}}; box.append(remove); }
+      if (state.role==='HOST' && !member.mine) {
+        const reviewRemoval=node('button','Review participant removal','secondary');
+        reviewRemoval.type='button';reviewRemoval.onclick=()=>requestDepartureReview(reviewRemoval,member.member_id);
+        const remove=node('button','Remove participant','secondary');remove.type='button';
+        remove.onclick=async()=>{if(!groupReady())return;remove.disabled=true;try{
+          await post(`groups/${encodeURIComponent(state.group_id)}/members/${encodeURIComponent(member.member_id)}/remove`,
+            {expected_revision:groupState.revision});
+          await showGroup(state.group_id);
+          announce('Participant removed. Review the remaining basket again before checkout.');
+        }catch(error){$('group-status').textContent=error.message||'Could not remove participant. Refresh the group.';}finally{remove.disabled=false;}};
+        box.append(reviewRemoval,remove);
+      }
       root.append(box);
     }
     const requirementForm=node('form',undefined,'form-grid'), savedRequirements=state.own_requirements?.values || {};
@@ -2618,6 +2650,12 @@ function providerLabel(provider) {
         const result=await fetch('/api/genie/'+mixedBase+'/'+encodeURIComponent(id),{cache:'no-store'});if(!result.ok)throw Error();const review=await result.json();
         if(scope!==currentCartScope||review.status!=='PREPARED')return;
         mixedArea.replaceChildren(node('p',`Proposed group subtotal ${money(review.total_paise)}. Your cost: ${review.my_before_paise==null?'unavailable':money(review.my_before_paise)} → ${review.my_after_paise==null?'unavailable':money(review.my_after_paise)}. Earlier personal amounts use current listings; shared amounts use the previous review.`));
+        if(review.host_removal){
+          const index=state.members.findIndex(member=>member.member_id===review.departure_member_id);
+          if(index>=0) mixedArea.append(node('p',state.members[index].mine?
+            'The host requested this reallocation before removing you from the group.':
+            `The host requested this reallocation before removing participant ${index+1} from the group.`));
+        }
         for(const [label,items] of [['Your previous selections',review.before_personal],['Your proposed selections',review.after_personal]]){
           mixedArea.append(node('strong',label));for(const item of items)mixedArea.append(node('p',`${groupDishLabel(item.dish_id)} × ${item.quantity}${item.locked?' · locked':''}`,'fine'));
         }
@@ -2645,20 +2683,29 @@ function providerLabel(provider) {
       }catch(_){announce('Mixed review is unavailable or stale.');}};mixedArea.append(open);}
     }catch(_){announce('Mixed reviews are unavailable.');}finally{showMixed.disabled=false;}};
     root.append(showMixed,mixedArea);
-    if(state.role==='PARTICIPANT'){
-      const departure=node('button','Review my departure allocations','secondary');departure.type='button';
-      departure.onclick=async()=>{departure.disabled=true;try{
+    async function requestDepartureReview(button,targetMemberId){
+      button.disabled=true;try{
         if(scope!==currentCartScope||!groupReady()||groupState.revision!==state.revision)return;
-        const result=await post(`groups/${encodeURIComponent(state.group_id)}/mixed-basket/departure-repair`,{expected_revision:state.revision});
+        const request={expected_revision:state.revision};
+        if(targetMemberId)request.target_member_id=targetMemberId;
+        const result=await post(`groups/${encodeURIComponent(state.group_id)}/mixed-basket/departure-repair`,request);
+        if(scope!==currentCartScope||!groupReady()||groupState.revision!==state.revision)return;
         mixedArea.replaceChildren();
-        if(!Array.isArray(result.alternatives)||!result.alternatives.length){mixedArea.append(node('p',result.message||'No reallocation is required or the group needs another decision.','fine'));return;}
-        mixedArea.append(node('p','Choose a reallocation to review. All current participants must approve; leaving remains a separate action.','fine'));
+        if(!Array.isArray(result.alternatives)||!result.alternatives.length){
+          announce(result.message||'No reallocation is required or the group needs another decision.');return;
+        }
+        mixedArea.append(node('p','Choose a reallocation to review. All current participants must approve. Membership changes separately after the approved review is applied.','fine'));
         for(const [index,option] of result.alternatives.entries()){
           const button=node('button',`Inspect departure option ${index+1} · ${money(option.total_paise)}`,'secondary');button.type='button';
           button.onclick=async()=>{await showMixed.onclick();const open=[...mixedArea.querySelectorAll('button')].find(item=>item.dataset.reviewId===option.review_id);if(open)await open.onclick();else announce('This review is no longer available.');};
           mixedArea.append(button);
         }
-      }catch(_){announce('Departure reallocation could not be verified. Check your locks and the current basket.');}finally{departure.disabled=false;}};
+        mixedArea.scrollIntoView({block:'nearest'});
+      }catch(error){announce(error.message||'Departure reallocation could not be verified. Check the participant locks and the current basket.');}finally{button.disabled=false;}
+    }
+    if(state.role==='PARTICIPANT'){
+      const departure=node('button','Review my departure allocations','secondary');departure.type='button';
+      departure.onclick=()=>requestDepartureReview(departure);
       root.append(departure);
     }
     if(state.role==='HOST'){
@@ -2958,6 +3005,44 @@ function providerLabel(provider) {
   const multilingualFollowupLabel=node('label',' Interpret as a follow-up to my saved search draft ');
   const multilingualFollowup=node('input');multilingualFollowup.type='checkbox';multilingualFollowupLabel.prepend(multilingualFollowup);
   $('multilingual-form').append(multilingualFollowupLabel);
+  function renderInitialSearchInterpretation(draft,scope,root,status) {
+    root.append(node('p','This is an AI interpretation, not an order. Check the original wording and edit or omit every incorrect detail.','fine'));
+    const unresolved=(draft.state.unresolved||[]).filter(x=>x!=='interpretation_review');
+    if(unresolved.length)root.append(node('p','Additional clarification remains: '+unresolved.join(', ')+'. This draft may need a new search.','fine'));
+    const form=node('form',undefined,'form-grid'),fields=[];
+    for(const item of draft.review_items){
+      const req=item.requirement,box=node('div');
+      const labelNames={diet:'diet',required_kind:'dish type',allergens:'allergen exclusions',quantity:'portions',budget_paise:'food budget in ₹',budget_scope:'budget scope (food_subtotal or per_item)',min_spice_level:'minimum spice',max_spice_level:'maximum spice',max_eta_minutes:'maximum ETA in minutes',cuisine:'cuisine',restaurant:'restaurant'};
+      box.append(node('p',`Proposed ${item.action}: ${labelNames[req.field]||req.field} · Your words: ${item.evidence}`,'fine'));
+      if(item.action!=='add'){box.append(node('p','A change or removal needs separate review; it will not be applied here.','fine'));form.append(box);continue;}
+      const selected=node('input');selected.type='checkbox';selected.checked=false;
+      const label=node('label',' Include after review ');label.append(selected);
+      const input=node('input');input.value=Array.isArray(req.value)?req.value.join(', '):req.field==='budget_paise' ? (req.value/100).toFixed(2) : String(req.value);
+      input.maxLength=500;input.setAttribute('aria-label','Reviewed '+(labelNames[req.field]||req.field));box.append(label,input);form.append(box);fields.push({field:req.field,selected,input});
+    }
+    const foodLabel=node('label','Dish or food to search (optional) '),food=node('input');food.maxLength=80;foodLabel.append(food);
+    const restaurantLabel=node('label','Restaurant to search (optional) '),restaurant=node('input');restaurant.maxLength=120;restaurantLabel.append(restaurant);
+    form.append(foodLabel,restaurantLabel,node('button','Save reviewed search draft','secondary'));
+    form.onsubmit=async saveEvent=>{
+      saveEvent.preventDefault();if(scope!==currentCartScope){status.textContent='Your session changed. Interpret again.';return;}
+      try {
+        const numeric=new Set(['quantity','min_spice_level','max_spice_level','max_eta_minutes']);
+        const requirements=fields.filter(x=>x.selected.checked).map(x=>{
+          let value=x.input.value.trim();
+          if(x.field==='allergens')value=value.split(',').map(a=>a.trim()).filter(Boolean);
+          else if(x.field==='budget_paise'){if(!/^\d+(?:\.\d{1,2})?$/.test(value))throw Error('Enter a valid food budget.');value=Math.round(Number(value)*100);}
+          else if(numeric.has(x.field)){if(!/^(0|[1-9]\d*)$/.test(value))throw Error('Enter a whole number for '+x.field+'.');value=Number(value);}
+          return {field:x.field,value};
+        });
+        const result=await post('multilingual/review',{review_id:draft.review_id,requirements,food_query:food.value,restaurant_query:restaurant.value});
+        if(scope!==currentCartScope)return;
+        try{localStorage.setItem(requestMarker(),result.request_id);}catch(_){}
+        root.replaceChildren();status.textContent='Search draft saved. It did not change your cart or authorize an order.';
+        await restoreRequestDraft(true,result.request_id);
+      }catch(error){status.textContent=error.message||'Could not save this review.';}
+    };
+    root.append(form);status.textContent='Review the interpretation and select each detail you want to keep.';
+  }
   $('multilingual-form').addEventListener('submit', async event=>{
     event.preventDefault();const scope=currentCartScope,root=$('multilingual-results'),status=$('multilingual-status');
     if(!scope){status.textContent='Start a session first.';return;}
@@ -2999,42 +3084,7 @@ function providerLabel(provider) {
         };
         root.append(form);status.textContent='Select only the changes you approve.';return;
       }
-      root.append(node('p','This is an AI interpretation, not an order. Check the original wording and edit or omit every incorrect detail.','fine'));
-      const unresolved=(draft.state.unresolved||[]).filter(x=>x!=='interpretation_review');
-      if(unresolved.length)root.append(node('p','Additional clarification remains: '+unresolved.join(', ')+'. This draft may need a new search.','fine'));
-      const form=node('form',undefined,'form-grid'),fields=[];
-      for(const item of draft.review_items){
-        const req=item.requirement,box=node('div');
-        const labelNames={diet:'diet',required_kind:'dish type',allergens:'allergen exclusions',quantity:'portions',budget_paise:'food budget in ₹',budget_scope:'budget scope (food_subtotal or per_item)',min_spice_level:'minimum spice',max_spice_level:'maximum spice',max_eta_minutes:'maximum ETA in minutes',cuisine:'cuisine',restaurant:'restaurant'};
-        box.append(node('p',`Proposed ${item.action}: ${labelNames[req.field]||req.field} · Your words: ${item.evidence}`,'fine'));
-        if(item.action!=='add'){box.append(node('p','A change or removal needs separate review; it will not be applied here.','fine'));form.append(box);continue;}
-        const selected=node('input');selected.type='checkbox';selected.checked=false;
-        const label=node('label',' Include after review ');label.append(selected);
-        const input=node('input');input.value=Array.isArray(req.value)?req.value.join(', '):req.field==='budget_paise' ? (req.value/100).toFixed(2) : String(req.value);
-        input.maxLength=500;input.setAttribute('aria-label','Reviewed '+(labelNames[req.field]||req.field));box.append(label,input);form.append(box);fields.push({field:req.field,selected,input});
-      }
-      const foodLabel=node('label','Dish or food to search (optional) '),food=node('input');food.maxLength=80;foodLabel.append(food);
-      const restaurantLabel=node('label','Restaurant to search (optional) '),restaurant=node('input');restaurant.maxLength=120;restaurantLabel.append(restaurant);
-      form.append(foodLabel,restaurantLabel,node('button','Save reviewed search draft','secondary'));
-      form.onsubmit=async saveEvent=>{
-        saveEvent.preventDefault();if(scope!==currentCartScope){status.textContent='Your session changed. Interpret again.';return;}
-        try {
-          const numeric=new Set(['quantity','min_spice_level','max_spice_level','max_eta_minutes']);
-          const requirements=fields.filter(x=>x.selected.checked).map(x=>{
-            let value=x.input.value.trim();
-            if(x.field==='allergens')value=value.split(',').map(a=>a.trim()).filter(Boolean);
-            else if(x.field==='budget_paise'){if(!/^\d+(?:\.\d{1,2})?$/.test(value))throw Error('Enter a valid food budget.');value=Math.round(Number(value)*100);}
-            else if(numeric.has(x.field)){if(!/^(0|[1-9]\d*)$/.test(value))throw Error('Enter a whole number for '+x.field+'.');value=Number(value);}
-            return {field:x.field,value};
-          });
-          const result=await post('multilingual/review',{review_id:draft.review_id,requirements,food_query:food.value,restaurant_query:restaurant.value});
-          if(scope!==currentCartScope)return;
-          try{localStorage.setItem(requestMarker(),result.request_id);}catch(_){}
-          root.replaceChildren();status.textContent='Search draft saved. It did not change your cart or authorize an order.';
-          await restoreRequestDraft(true,result.request_id);
-        }catch(error){status.textContent=error.message||'Could not save this review.';}
-      };
-      root.append(form);status.textContent='Review the interpretation and select each detail you want to keep.';
+      renderInitialSearchInterpretation(draft,scope,root,status);
     }catch(error){status.textContent=error.message||'Interpretation unavailable. You can use the normal text interface.';}
     finally{button.disabled=false;}
   });

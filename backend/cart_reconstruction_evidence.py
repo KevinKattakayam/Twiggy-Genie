@@ -26,6 +26,10 @@ def _digest(value):
     return sha256(_canonical(value).encode()).hexdigest()
 
 
+def _id(uid, operation_id):
+    return sha256(('cart-evidence-v1:' + str(uid) + ':' + operation_id).encode()).hexdigest()[:32]
+
+
 def _binding(db):
     return getattr(db,'recovery_binding',None)
 
@@ -131,9 +135,15 @@ def capture_committed(db,uid,operation_id,workflow,dish,quantity,action,version,
           'before':before,'after':{'version':after_settings[1],'items':[list(x) for x in after_items]},'rows':rows}
     _verify_body(body)
     raw=_canonical(body)
+    checksum = sha256(raw.encode()).hexdigest()
     cursor=db.execute('INSERT INTO cart_reconstruction_evidence_v1(user_id,operation_id,request_hash,payload,payload_sha256,created_at) VALUES(?,?,?,?,?,?)',
-               (uid,operation_id,request_hash,raw,sha256(raw.encode()).hexdigest(),time.time()))
+               (uid,operation_id,request_hash,raw,checksum,time.time()))
     db.execute("INSERT INTO cart_evidence_delivery_v1(sequence,state) VALUES(?,'PENDING')",(cursor.lastrowid,))
+    from backend import ordered_reconstruction
+    ordered_reconstruction.capture(
+        db, 'cart', cursor.lastrowid, _id(uid, operation_id), checksum,
+        {'binding': before['binding'], 'backup_sha256': before['backup_sha256']}, False,
+    )
 
 
 def _verify_body(body):
@@ -192,7 +202,7 @@ def export(path,uid,operation_id):
         if not policy or not row:raise destination.EvidenceError('Committed cart evidence unavailable.')
         body=json.loads(row[0]);_verify_body(body)
         if sha256(row[0].encode()).hexdigest()!=row[1] or policy[5]!=_canonical(_binding(db)):raise destination.EvidenceError('Evidence or recovery binding changed.')
-        identifier=sha256(('cart-evidence-v1:'+str(uid)+':'+operation_id).encode()).hexdigest()[:32]
+        identifier = _id(uid, operation_id)
         payload=destination._json({'body':body,'sha256':row[1],'authenticity':'UNSIGNED'})+b'\n'
     reference=os.environ.get('TWIGGY_RECOVERY_REFERENCE')
     if not reference:raise destination.EvidenceError('Recovery reference unavailable; export outcome is unknown.')
@@ -325,7 +335,8 @@ def inspect_coverage(reference,directory,*,key_directory=None,require_authentica
                 **({'authenticated_exports':authenticated,'unsigned_legacy_exports':unsigned,'invalid_authentication':auth_invalid} if auth is not None else {})}
 
 
-def reconstruct_fenced(database,reference,evidence_path,backup_path,*,key_directory=None,require_authenticated=False,allow_unsigned_legacy=False):
+def reconstruct_fenced(database,reference,evidence_path,backup_path,*,key_directory=None,require_authenticated=False,allow_unsigned_legacy=False,
+                       ordered_successor=None, verify_only=False):
     """Apply one evidenced cart transition only to a fenced restored database.
 
     The external reference must contain the previously anchored digest. This
@@ -343,7 +354,7 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,*,key_direct
         body=envelope['body'];_verify_body(body)
         if _digest(body)!=envelope['sha256']:raise ValueError()
         uid=body['user_id'];op=body['operation_id']
-        identifier=sha256(('cart-evidence-v1:'+str(uid)+':'+op).encode()).hexdigest()[:32]
+        identifier = _id(uid, op)
         if evidence.name!=identifier+'.json':raise ValueError()
     except (OSError,ValueError,TypeError,KeyError,destination.EvidenceError):
         raise restore_lab.RecoveryBlocked('Cart evidence unavailable or invalid') from None
@@ -404,11 +415,19 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,*,key_direct
                 raise restore_lab.RecoveryBlocked('Cart settings differ from backup')
             current={'version':settings[1],
                      'items':[list(x) for x in db.execute('SELECT dish_id,quantity FROM cart_items WHERE user_id=? ORDER BY dish_id',(uid,)).fetchall()]}
-            prior=db.execute('SELECT request_hash FROM cart_reconstruction_evidence_v1 WHERE user_id=? AND operation_id=?',(uid,op)).fetchone()
+            prior=db.execute('SELECT request_hash,payload,payload_sha256 FROM cart_reconstruction_evidence_v1 WHERE user_id=? AND operation_id=?',(uid,op)).fetchone()
             if prior:
-                if prior[0]!=body['request_hash'] or current!=body['after']:
+                # The coordinator supplies only a successor whose ordered
+                # anchor and source digest it has independently verified.
+                # This path never applies a transition.
+                superseded = (verify_only and require_authenticated and ordered_successor is not None
+                              and ordered_successor['user_id'] == uid
+                              and ordered_successor['before'] == {**body['before'], **body['after']})
+                if prior != (body['request_hash'], _canonical(body), envelope['sha256']) or (not superseded and current!=body['after']):
                     raise restore_lab.RecoveryBlocked('Previously reconstructed state differs')
                 return {'status':'ALREADY_RECONSTRUCTED','admission':'BLOCKED','authenticity':authenticity}
+            if verify_only:
+                raise restore_lab.RecoveryBlocked('Earlier cart transition is missing.')
             if current!={key:body['before'][key] for key in ('version','items')}:
                 raise restore_lab.RecoveryBlocked('Restored cart precondition differs')
             if db.execute('SELECT 1 FROM cart_operations_v1 WHERE user_id=? AND operation_id=?',(uid,op)).fetchone() or db.execute('SELECT 1 FROM cart_edit_dispatch_v1 WHERE user_id=? AND operation_id=?',(uid,op)).fetchone():

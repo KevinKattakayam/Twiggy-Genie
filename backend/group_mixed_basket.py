@@ -174,7 +174,7 @@ def _candidate(db,host,group_id,revision,before,after,items,previous):
         db.execute('ROLLBACK TO mixed_candidate');db.execute('RELEASE mixed_candidate')
 
 
-def _payload(db,host,group_id,revision,personal,items,*,departure_member_id=None):
+def _payload(db,host,group_id,revision,personal,items,*,departure_member_id=None,host_removal=False):
     groups._group(db,host,group_id,revision,host=True)
     members=_members(db,group_id);before=_personal(db,group_id,members);after=_desired(before,personal)
     previous=basket._active(db,group_id)
@@ -221,6 +221,7 @@ def _payload(db,host,group_id,revision,personal,items,*,departure_member_id=None
             any(share['member_id']==departure_member_id for item in candidate['items'] for share in item['shares'])):
             raise groups.GroupConflict('Departure review must remove only the requesting participant’s selections and shares.')
         result['departure_member_id']=departure_member_id
+        if host_removal:result['host_removal']=True
         if conversions:result['conversions']=conversions
     return result
 
@@ -389,25 +390,31 @@ def automatic_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
                 'scope':'BOUNDED_CURRENT_CATALOG','checkout_authorization':'NOT_GRANTED'}
 
 
-def departure_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
-    """The departing participant requests review, not departure or cost transfer.
+def departure_repair(path,uid,group_id,revision,*,target_member_id=None,bearer_digest=None,now=None):
+    """A participant or host can request a review without changing membership.
 
     All current members must approve one complete mixed review. Application
-    clears only the requester's unlocked personal items and reviewed shares;
-    the requester must separately leave after application.
+    clears only the departing member's unlocked items and reviewed shares.
     """
     stamp=time.time() if now is None else now
     limit=basket._repair_limit('TWIGGY_MIXED_DEPARTURE_CANDIDATES',128,1000)
     alternative_limit=basket._repair_limit('TWIGGY_MIXED_REPAIR_ALTERNATIVES',3,5)
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
-        group=groups._group(db,uid,group_id,revision)
-        if group[4]!='PARTICIPANT':raise groups.GroupConflict('Only a departing participant may request this review.')
-        member_id=group[5];host=group[0];members=_members(db,group_id);before=_personal(db,group_id,members)
+        group=groups._group(db,uid,group_id,revision,host=target_member_id is not None)
+        if target_member_id is None:
+            if group[4]!='PARTICIPANT':raise groups.GroupConflict('Choose a participant for this review.')
+            member_id=group[5]
+        else:
+            member_id=groups._id(target_member_id)
+            if not db.execute("SELECT 1 FROM collaborative_members_v1 WHERE group_id=? AND member_id=? AND role='PARTICIPANT'",
+                              (group_id,member_id)).fetchone():
+                raise groups.GroupConflict('Participant unavailable.')
+        host=group[0];members=_members(db,group_id);before=_personal(db,group_id,members)
         person=next((entry for entry in before if entry['member_id']==member_id),None)
         if not person:raise groups.GroupConflict('Participant unavailable.')
         if any(item['locked'] for item in person['items']) or any(lock['member_id']==member_id for lock in basket._locks(db,group_id)):
-            raise groups.GroupConflict('Unlock your protected selections before requesting departure.')
+            raise groups.GroupConflict('The participant must unlock their protected selections before departure review.')
         previous=basket._active(db,group_id)
         if not previous:raise groups.GroupConflict('An active shared basket is required.')
         try:
@@ -447,7 +454,8 @@ def departure_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             if checked>=limit:break
             checked+=1
             try:
-                payload=_payload(db,host,group_id,revision,personal,items,departure_member_id=member_id)
+                payload=_payload(db,host,group_id,revision,personal,items,departure_member_id=member_id,
+                                 host_removal=target_member_id is not None)
                 alternatives.append(_store_review(db,host,group_id,revision,payload,stamp))
                 if len(alternatives)>=alternative_limit:break
             except groups.GroupConflict:continue
@@ -468,7 +476,7 @@ def _review(db,uid,group_id,review_id,now,*,host=False):
         if payload['schema']!=SCHEMA or basket.digest(payload)!=row[3]:raise ValueError()
         request=[{'member_id':p['member_id'],'items':[{'dish_id':i['dish_id'],'quantity':i['quantity']} for i in p['items']]} for p in payload['after_personal']]
         current=_payload(db,row[0],group_id,row[1],request,basket._request_items(payload['candidate']['items']),
-                         departure_member_id=payload.get('departure_member_id'))
+                         departure_member_id=payload.get('departure_member_id'),host_removal=payload.get('host_removal') is True)
         if current!=payload:raise ValueError()
         return member,row,payload
     except (KeyError,TypeError,ValueError,groups.GroupConflict):raise groups.GroupConflict('Mixed review is stale or unavailable.') from None
@@ -499,6 +507,7 @@ def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         approved={x[0] for x in db.execute('SELECT member_id FROM group_mixed_approvals_v1 WHERE review_id=?',(review_id,)).fetchall()}
         return {'status':'PREPARED','review_id':review_id,'before_personal':before['items'],'after_personal':after['items'],
                 'departure_member_id':payload.get('departure_member_id'),
+                'host_removal':payload.get('host_removal') is True,
                 'conversions':[{key:value for key,value in item.items() if key!='previous_shares'}
                                for item in payload.get('conversions',[])],
                 'personal_changes':[{'member_id':old['member_id'],'mine':old['member_id']==member[1],

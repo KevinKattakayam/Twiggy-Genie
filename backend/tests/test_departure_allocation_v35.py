@@ -140,6 +140,11 @@ class DepartureAllocationTest(unittest.TestCase):
         revision=basket.set_lock(self.db,2,self.gid,revision,selection,True,bearer_digest=self.digests[2])['group_revision']
         with self.assertRaises(groups.GroupConflict):
             mixed.departure_repair(self.db,2,self.gid,revision,bearer_digest=self.digests[2])
+        member=groups.inspect(self.db,2,self.gid,bearer_digest=self.digests[2])['member_id']
+        with self.assertRaises(groups.GroupConflict):
+            mixed.departure_repair(self.db,1,self.gid,revision,target_member_id=member,bearer_digest=self.digests[1])
+        with self.assertRaises(groups.GroupConflict):
+            groups.remove_member(self.db,1,self.gid,member,revision,bearer_digest=self.digests[1])
         current=basket.inspect_active(self.db,2,self.gid,bearer_digest=self.digests[2])
         self.assertTrue(current['items'][0]['my_lock'])
 

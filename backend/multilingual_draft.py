@@ -115,6 +115,25 @@ def review_draft(message: str, provider_arguments: dict, *, revision: int) -> di
             'message': 'Review every interpreted requirement before using it.'}
 
 
+def review_tool_arguments(message: str, encoded: str, *, revision: int) -> dict:
+    """Validate one complete tool call before creating a review draft."""
+    import json
+
+    if not isinstance(encoded, str) or len(encoded) > 16384:
+        raise ValueError('Invalid provider response')
+
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('Duplicate field')
+            result[key] = value
+        return result
+
+    arguments = json.loads(encoded, object_pairs_hook=unique_pairs)
+    return review_draft(message, arguments, revision=revision)
+
+
 async def interpret(message: str, revision: int, complete) -> dict:
     """Ask a caller-supplied, already-authorized and metered provider once.
 
@@ -124,7 +143,6 @@ async def interpret(message: str, revision: int, complete) -> dict:
     adapter format. Provider text and argument strings are never persisted or
     returned in errors. This function deliberately offers no commerce tools.
     """
-    import json
     if not isinstance(message, str) or not message.strip() or len(message) > MAX_MESSAGE_LENGTH:
         raise ValueError('Invalid customer message')
     if type(revision) is not int or revision < 1:
@@ -144,16 +162,6 @@ async def interpret(message: str, revision: int, complete) -> dict:
         function=call.get('function')
         if not isinstance(function,dict) or function.get('name')!='propose_customer_requirements':
             raise ValueError('Invalid provider response')
-        encoded=function.get('arguments')
-        if not isinstance(encoded,str) or len(encoded)>16384:
-            raise ValueError('Invalid provider response')
-        def unique_pairs(pairs):
-            result={}
-            for key,value in pairs:
-                if key in result: raise ValueError('Duplicate field')
-                result[key]=value
-            return result
-        arguments=json.loads(encoded,object_pairs_hook=unique_pairs)
-        return review_draft(message,arguments,revision=revision)
+        return review_tool_arguments(message,function.get('arguments'),revision=revision)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise ValueError('Could not verify the proposed interpretation') from None

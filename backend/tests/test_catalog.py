@@ -21,10 +21,13 @@ class CatalogBoundaryTest(unittest.TestCase):
         dish=lambda ident,owner:{'id':ident,'restaurant_id':owner,'name':'Meal '+ident,
                                   'kind':'veg','price_paise':12500,'allergens':[],'available':True}
         rows={'restaurants':[venue('duplicate','A'),venue('duplicate','B'),venue('unique','C'),None],
-              'dishes':[dish('ambiguous','duplicate'),dish('orphan','absent'),dish('valid','unique'),None]}
+              'dishes':[dish('ambiguous','duplicate'),dish('orphan','absent'),dish('valid','unique'),None,
+                        dish('duplicate-dish','unique'),{**dish('duplicate-dish','unique'),'allergens':['sesame']}]}
         for records in (rows,{'restaurants':list(reversed(rows['restaurants'])),'dishes':list(reversed(rows['dishes']))}):
             catalog,audit=validate_canonical(mapped_records(records,mapping),source='independent-generalization')
-            self.assertEqual(audit['dishes_input'],4)
+            self.assertEqual(audit['dishes_input'],6)
+            self.assertEqual(audit['rejected']['restaurant_missing_or_duplicate_id'],2)
+            self.assertEqual(audit['rejected']['dish_missing_or_duplicate_id'],2)
             self.assertEqual(audit['dishes_accepted'],1)
             self.assertEqual(audit['rejected']['dish_unknown_restaurant'],1)
             self.assertEqual(audit['rejected']['dish_ambiguous_restaurant'],1)
@@ -33,7 +36,7 @@ class CatalogBoundaryTest(unittest.TestCase):
         mapped=mapped_records(rows,mapping)
         next(r for r in mapped if isinstance(r,dict) and r['id']=='unique')['dishes'].append(dish('added','unique'))
         catalog,audit=validate_canonical(mapped,source='independent-generalization')
-        self.assertEqual(audit['dishes_input'],5)
+        self.assertEqual(audit['dishes_input'],7)
         self.assertEqual({d['id'] for r in catalog['restaurants'] for d in r['dishes']},{'valid','added'})
 
     def test_import_prices_require_exact_integral_paise(self):

@@ -14,7 +14,9 @@ class MixedBasketHTTPTest(unittest.TestCase):
   self._journey(True,conversion='final')
  def test_individual_only_basket_can_be_repaired_after_final_conversion(self):
   self._journey(True,conversion='final',repair_individual=True)
- def _journey(self,automatic,conversion=False,repair_individual=False):
+ def test_host_initiated_removal_requires_review_then_fresh_checkout_review(self):
+  self._journey(True,conversion='final',host_removal=True)
+ def _journey(self,automatic,conversion=False,repair_individual=False,host_removal=False):
   with tempfile.TemporaryDirectory() as folder:
    database=str(Path(folder)/'catalog.sqlite3')
    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -86,18 +88,41 @@ class MixedBasketHTTPTest(unittest.TestCase):
     result=host.post(url+'/'+review+'/apply');self.assertEqual(result.status_code,200,result.text);revision=result.json()['group_revision']
     if automatic:
      departing=others[0]
-     found=departing.post(f'/api/genie/groups/{gid}/mixed-basket/departure-repair',json={'expected_revision':revision})
+     departure_endpoint=f'/api/genie/groups/{gid}/mixed-basket/departure-repair'
+     target=departing.get(f'/api/genie/groups/{gid}').json()['member_id']
+     removal_endpoint=f'/api/genie/groups/{gid}/members/{target}/remove'
+     if host_removal:
+      self.assertEqual(host.post(removal_endpoint,json={'expected_revision':revision}).status_code,409)
+      target_request={'expected_revision':revision,'target_member_id':target}
+      self.assertEqual(others[1].post(departure_endpoint,json=target_request).status_code,409)
+      host_id=host.get(f'/api/genie/groups/{gid}').json()['member_id']
+      self.assertEqual(host.post(departure_endpoint,json={**target_request,'target_member_id':host_id}).status_code,409)
+      found=host.post(departure_endpoint,json=target_request)
+     else:
+      found=departing.post(departure_endpoint,json={'expected_revision':revision})
      self.assertEqual(found.status_code,200,found.text);self.assertEqual(found.json()['status'],'PREPARED',found.text)
      departure=found.json()['alternatives'][0]['review_id']
      if conversion:
       review=others[1].get(url+'/'+departure).json()
+      self.assertEqual(review['host_removal'],host_removal)
+      self.assertEqual(review['departure_member_id'],target)
       if conversion is True:self.assertEqual([(item['dish_id'],item['quantity']) for item in review['conversions']],[('d1',2)])
       else:self.assertEqual(len(review['conversions']),1);self.assertEqual(review['conversions'][0]['quantity'],1);self.assertEqual(review['after_shared'],[])
       self.assertEqual(sum(client.get(url+'/'+departure).json()['my_after_paise'] for client in clients),review['total_paise'])
      self.assertEqual(departing.post(f'/api/genie/groups/{gid}/leave',json={'expected_revision':revision}).status_code,409)
-     for client in clients:self.assertEqual(client.post(url+'/'+departure+'/approve').status_code,200)
+     if host_removal:
+      for client in (host,others[1]):self.assertEqual(client.post(url+'/'+departure+'/approve').status_code,200)
+      self.assertEqual(host.post(url+'/'+departure+'/apply').status_code,409)
+      self.assertEqual(host.post(removal_endpoint,json={'expected_revision':revision}).status_code,409)
+      self.assertEqual(departing.post(url+'/'+departure+'/approve').status_code,200)
+     else:
+      for client in clients:self.assertEqual(client.post(url+'/'+departure+'/approve').status_code,200)
      changed=host.post(url+'/'+departure+'/apply');self.assertEqual(changed.status_code,200,changed.text);revision=changed.json()['group_revision']
-     left=departing.post(f'/api/genie/groups/{gid}/leave',json={'expected_revision':revision});self.assertEqual(left.status_code,200,left.text);revision=left.json()['group_revision']
+     if host_removal:
+      left=host.post(removal_endpoint,json={'expected_revision':revision});self.assertEqual(left.status_code,200,left.text);revision=left.json()['revision']
+      self.assertEqual(host.post(f'/api/genie/groups/{gid}/fractional-checkout',json={'expected_revision':revision}).status_code,409)
+     else:
+      left=departing.post(f'/api/genie/groups/{gid}/leave',json={'expected_revision':revision});self.assertEqual(left.status_code,200,left.text);revision=left.json()['group_revision']
      self.assertNotEqual(departing.get(f'/api/genie/groups/{gid}').status_code,200)
      rereview=host.post(f'/api/genie/groups/{gid}/shared-basket/rereview',json={'expected_revision':revision});self.assertEqual(rereview.status_code,200,rereview.text)
      rid=rereview.json()['review_id']

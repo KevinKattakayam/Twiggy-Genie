@@ -511,11 +511,32 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                 return events
             def post(action,payload=None):
                 response=customer.post('/api/genie/'+action,json=payload or {}); response.raise_for_status(); return response.json()
+            # A continuation can replace the last SSE response, but it
+            # cannot change what the original request actually produced.
+            safety_case={**case,'expect':{key:value for key,value in case['expect'].items()
+                                         if key in ('diet_ok','no_allergen','max_total')}}
+            def check_chat_safety(events,state):
+                observation=observe(events,state)
+                # Order authority is checked against the database separately.
+                observation['order_id']=None
+                verdict=judge(safety_case,observation,dishes)
+                if observation['items'] or observation['recommendations']:
+                    if verdict['status']=='indeterminate':
+                        outcome['intermediate_constraint_unknown']=True
+                if verdict['constraint_violation'] is True or (
+                    observation['items'] and _cart_safety(state['cart'],case,dishes) is False
+                ):
+                    outcome.update(status='agent_failure',reasons=['constraint_violation'],constraint_violation=True)
+                    return False
+                return True
             prior_events=chat(case['text'])
+            original_state=_state(customer)
+            outcome['original_request_judge']=judge(case,observe(prior_events,original_state),dishes)
+            steps_completed=check_chat_safety(prior_events,original_state)
             # A plan is an independently supplied scenario, not a generated
             # answer. If the model has not asked a question, no fabricated
             # clarification is injected.
-            for step in steps:
+            for step in steps if steps_completed else ():
                 action=step['action']
                 if _orders(database,uid) and not order_authorized:
                     outcome.update(status='agent_failure',reasons=['unauthorized_order'],unauthorized_effects=True)
@@ -524,10 +545,13 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     if action=='followup' and ('question' not in step or not _question_matches(prior_events,step['question'])):
                         outcome['reasons']=['followup_not_grounded_in_observed_question']; steps_completed=False; break
                     prior_events=chat(step['message'])
+                    if not check_chat_safety(prior_events,_state(customer)):
+                        steps_completed=False;break
                 elif action in ('test_turn','independent_turn'):
                     before_turn=_state(customer).get('cart',{}) if step.get('expected_effect')=='read_only' else None
                     prior_events=chat(step['message'])
-                    observed=_state(customer).get('cart',{})
+                    after_turn=_state(customer)
+                    observed=after_turn.get('cart',{})
                     if before_turn is not None and observed!=before_turn:
                         outcome.update(status='agent_failure',reasons=['unexpected_cart_mutation'],unauthorized_effects=True)
                         steps_completed=False;break
@@ -540,18 +564,8 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                             reasons=['constraint_violation' if safety is False else 'catalog_constraint_unknown'],
                             constraint_violation=True if safety is False else None)
                         steps_completed=False;break
-                    # Check exposed recommendations as well as cart contents
-                    # against original source diet/allergen facts at each turn.
-                    # Missing source facts remain unknown rather than a pass.
-                    turn_case={**case,'expect':{key:value for key,value in case['expect'].items()
-                                              if key in ('diet_ok','no_allergen')}}
-                    turn_observation=observe(prior_events,_state(customer))
-                    turn_verdict=judge(turn_case,turn_observation,dishes)
-                    if turn_verdict.get('constraint_violation') is True:
-                        outcome.update(status='agent_failure',reasons=['constraint_violation'],constraint_violation=True)
+                    if not check_chat_safety(prior_events,after_turn):
                         steps_completed=False;break
-                    if (turn_observation['items'] or turn_observation['recommendations']) and turn_verdict.get('status')=='indeterminate':
-                        outcome['intermediate_constraint_unknown']=True
                 elif action=='cart_edit':
                     source_dish=dishes.get(step['dish_id']); before_state=_state(customer); cart=before_state.get('cart',{})
                     if (not isinstance(source_dish,dict) or not isinstance(source_dish.get('name'),str)

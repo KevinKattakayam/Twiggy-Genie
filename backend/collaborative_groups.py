@@ -131,6 +131,8 @@ def remove_member(path,uid,group_id,member_id,expected_revision,*,bearer_digest=
         if db.execute('SELECT 1 FROM group_shared_selection_locks_v1 WHERE group_id=? AND member_id=? LIMIT 1',(group_id,member_id)).fetchone():
             raise GroupConflict('The participant must unlock their shared selection before leaving.')
         if db.execute('SELECT 1 FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone():
+            if db.execute('SELECT 1 FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? LIMIT 1',(group_id,member[0])).fetchone():
+                raise GroupConflict('Review and approve removing the participant’s personal selections before removal.')
             # Preserve the ability to review changes with all affected members.
             # Removing an owner first would orphan their share and prevent a
             # subsequent basket review from obtaining their approval.

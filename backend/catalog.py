@@ -30,7 +30,7 @@ def validate_canonical(restaurants, *, source, availability_policy='strict'):
     if not _text(source):
         raise ValueError('Catalog source label is required')
     issues, rejected, details = Counter(), Counter(), []
-    accepted, restaurant_ids, dish_ids = [], set(), set()
+    accepted = []
     restaurant_counts=Counter(raw['id'] for raw in restaurants
                               if isinstance(raw,dict) and _text(raw.get('id')))
     def record(bucket, reason, kind, identifier=None):
@@ -40,9 +40,8 @@ def validate_canonical(restaurants, *, source, availability_policy='strict'):
         if not isinstance(raw, dict):
             record(rejected, 'restaurant_not_object', 'restaurant'); continue
         rid = raw.get('id')
-        if not _text(rid) or rid in restaurant_ids:
+        if not _text(rid) or restaurant_counts[rid] != 1:
             record(rejected, 'restaurant_missing_or_duplicate_id', 'restaurant', rid); continue
-        restaurant_ids.add(rid)
         if not all(_text(raw.get(k)) for k in ('name','city','cuisine')) or type(raw.get('open')) is not bool:
             record(rejected, 'restaurant_required_field_invalid', 'restaurant', rid); continue
         if raw.get('rating') is not None and not _number(raw['rating'], 0, 5):
@@ -69,17 +68,18 @@ def validate_canonical(restaurants, *, source, availability_policy='strict'):
         if isinstance(restaurant, dict):
             flat.extend(restaurant.get('dishes', []) if isinstance(restaurant.get('dishes', []), list) else [])
     if isinstance(restaurants,MappedCatalog):flat.extend(restaurants.unassigned_dishes)
+    dish_counts = Counter(raw['id'] for raw in flat
+                          if isinstance(raw, dict) and _text(raw.get('id')))
     for raw in flat:
         if not isinstance(raw, dict):
             record(rejected, 'dish_not_object', 'dish'); continue
         did, rid = raw.get('id'), raw.get('restaurant_id')
-        if not _text(did) or did in dish_ids:
+        if not _text(did) or dish_counts[did] != 1:
             record(rejected, 'dish_missing_or_duplicate_id', 'dish', did); continue
-        dish_ids.add(did)
+        if _text(rid) and restaurant_counts[rid] > 1:
+            record(rejected, 'dish_ambiguous_restaurant', 'dish', did); continue
         if not _text(rid) or rid not in indexed:
             record(rejected, 'dish_unknown_restaurant', 'dish', did); continue
-        if restaurant_counts[rid]!=1:
-            record(rejected, 'dish_ambiguous_restaurant', 'dish', did); continue
         if not _text(raw.get('name')):
             record(rejected, 'dish_required_field_invalid', 'dish', did); continue
         kind = raw.get('kind')

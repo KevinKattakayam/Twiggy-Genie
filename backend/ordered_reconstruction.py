@@ -24,6 +24,8 @@ SOURCES={
                     'backend.cancellation_reconstruction_evidence',('user_id','operation_id'),False),
     'proposal':('proposal_reconstruction_policy_v1','proposal_reconstruction_evidence_v1',
                 'backend.proposal_reconstruction_evidence',('user_id','proposal_hash'),False),
+    'cart': ('cart_evidence_policy_v1', 'cart_reconstruction_evidence_v1',
+             'backend.cart_reconstruction_evidence', ('user_id', 'operation_id'), False),
 }
 TYPES=frozenset(SOURCES)
 TABLES={name:spec[1] for name,spec in SOURCES.items()}
@@ -183,7 +185,7 @@ def _source_before(body):
     return {'binding':before['binding'],'backup_sha256':before['backup_sha256']}
 
 
-def _source_path(directory,body):
+def _source_record(directory,body):
     path=Path(directory)/(body['source_id']+'.json')
     try:
         fd,_=dest._directory(str(path.parent))
@@ -192,13 +194,17 @@ def _source_path(directory,body):
         if set(envelope)!={'body','sha256','authenticity'} or envelope['authenticity']!='UNSIGNED' or envelope['sha256']!=body['source_sha256'] or digest(envelope['body'])!=body['source_sha256']:
             raise ValueError()
         if _source_before(envelope['body'])!=body['before']:raise ValueError()
-        return path
+        return path, envelope['body']
     except (OSError,TypeError,KeyError,ValueError,dest.EvidenceError):raise restore_lab.RecoveryBlocked('Source evidence differs from ordered capture.') from None
 
 
-def _dispatch(database,reference,source,backup_path,key_directory,kind):
+def _dispatch(database,reference,source,backup_path,key_directory,kind,*,ordered_successor=None,verify_only=False):
     if kind not in SOURCES:raise restore_lab.RecoveryBlocked('Ordered operation is unsupported.')
     handler=import_module(SOURCES[kind][2])
+    if kind == 'cart':
+        return handler.reconstruct_fenced(database, reference, source, backup_path,
+                                         key_directory=key_directory, require_authenticated=True,
+                                         ordered_successor=ordered_successor, verify_only=verify_only)
     return handler.reconstruct_fenced(database,reference,source,backup_path,key_directory)
 
 
@@ -242,10 +248,27 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
                 if existing and (existing[1]!=checksum or existing[0]!=canonical(body)):raise restore_lab.RecoveryBlocked('Ordered operation conflicts.')
         # The separate coordinator lock is held across each handler, while the
         # reference lock is released because the existing handlers acquire it.
-        for item in prior:
-            prior_result=_dispatch(database,reference,_source_path(evidence.parent,item),backup_path,key_directory,item['kind'])
+        records = [(item, *_source_record(evidence.parent, item)) for item in prior]
+        source, target_payload = _source_record(evidence.parent, body)
+        # A consecutive cart chain may supersede earlier snapshots. Verify
+        # its tail against current state and verify each preceding link
+        # against the next authenticated before-state, without applying it.
+        successor = None
+        if body['kind'] == 'cart':
+            with closing(restore_lab._connect(database)) as db:
+                applied = db.execute(
+                    'SELECT payload_sha256 FROM cart_reconstruction_evidence_v1 WHERE user_id=? AND operation_id=?',
+                    (target_payload['user_id'], target_payload['operation_id']),
+                ).fetchone()
+            if applied == (body['source_sha256'],):
+                _dispatch(database, reference, source, backup_path, key_directory, 'cart', verify_only=True)
+                successor = target_payload
+        for item, prior_source, payload in reversed(records):
+            prior_result=_dispatch(database,reference,prior_source,backup_path,key_directory,item['kind'],
+                                   ordered_successor=successor, verify_only=True)
             if prior_result.get('status')!='ALREADY_RECONSTRUCTED':raise restore_lab.RecoveryBlocked('Earlier operation could not be verified.')
-        result=_dispatch(database,reference,_source_path(evidence.parent,body),backup_path,key_directory,body['kind'])
+            successor = payload if item['kind'] == 'cart' else None
+        result=_dispatch(database,reference,source,backup_path,key_directory,body['kind'])
         if result.get('status') not in ('RECONSTRUCTED','ALREADY_RECONSTRUCTED'):raise restore_lab.RecoveryBlocked('Ordered operation outcome unavailable.')
         with restore_lab._lock(reference,True) as ref:
             fresh=restore_lab._read(ref)
@@ -271,7 +294,7 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
 
 def main():
     import argparse
-    parser=argparse.ArgumentParser(description='Order eligible signed placement and group checkout reconstructions; never reopens admission.')
+    parser=argparse.ArgumentParser(description='Order eligible signed commerce reconstructions; never reopens admission.')
     parser.add_argument('action',choices=('enable','export','reconstruct'));parser.add_argument('--database',required=True)
     parser.add_argument('--reference',required=True);parser.add_argument('--key-directory',required=True)
     parser.add_argument('--backup');parser.add_argument('--sequence',type=int);parser.add_argument('--evidence')
