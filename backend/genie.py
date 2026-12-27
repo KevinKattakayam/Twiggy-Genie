@@ -305,7 +305,7 @@ async def cancel_provider_workflow(workflow_id: str, request: Request,
     if not re.fullmatch(r'[A-Za-z0-9_-]{16,100}',workflow_id):
         raise HTTPException(404,'Workflow unavailable.')
     try:
-        status=durable_provider_attempts.cancel(DB,workflow_id,s['uid'])
+        status=durable_provider_attempts.cancel(DB,workflow_id,s['uid'],bearer_digest=sha256(s['token'].encode()).hexdigest())
     except durable_provider_attempts.AdmissionError:
         raise HTTPException(404,'Workflow unavailable.') from None
     except Exception:
@@ -4545,6 +4545,16 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
         execution.journal_session=twiggy_session
         token=workflow_context.CURRENT.set(execution)
         try:
+            # Publish only an already-persisted cancellation target. A client
+            # can stop future admissions while an already dispatched call may
+            # still finish. PostgreSQL durable workflows are not wired here.
+            cancellation_available=False
+            if os.environ.get('TWIGGY_STORAGE_BACKEND','sqlite').strip().lower()=='sqlite':
+                try: cancellation_available=execution.ensure_journal()
+                except Exception:
+                    diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
+            yield event('workflow_status',{'cancellation_available':cancellation_available,
+                        **({'workflow_id':execution.workflow_id} if cancellation_available else {})})
             async for chunk in stream():yield chunk
         finally:
             try:execution.finish_journal()

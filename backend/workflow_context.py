@@ -110,9 +110,9 @@ class Workflow:
             raise provider_orchestration.Exhausted('Estimated provider token budget exhausted')
         self.pre_dispatch_reservations+=1
 
-    def begin_attempt(self,provider,model):
-        """Persist before dispatch; lack of a journal prevents network dispatch."""
-        if self.journal_path is None:return
+    def ensure_journal(self):
+        """Publish an owner-scoped cancellation target before work is admitted."""
+        if self.journal_path is None:return False
         from backend import durable_provider_attempts as journal
         try:
             if not self.journal_started:
@@ -127,6 +127,16 @@ class Workflow:
             else:
                 from backend import workflow_lease
                 workflow_lease.renew(self.journal_path,self.workflow_id,self.owner_id,self.recovery_binding,self.worker_id,self.lease_fence,seconds=120)
+            return True
+        except Exception as error:
+            raise provider_orchestration.Exhausted('Durable workflow admission unavailable') from error
+
+    def begin_attempt(self,provider,model):
+        """Persist before dispatch; lack of a journal prevents network dispatch."""
+        if self.journal_path is None:return
+        from backend import durable_provider_attempts as journal
+        try:
+            self.ensure_journal()
             self.journal_attempt=journal.reserve(self.journal_path,self.workflow_id,self.owner_id,self.journal_session,self.recovery_binding,
                                                   provider,model,self.estimated_input,self.provider_output_limit(1000 if provider=='openai' else 1024),lease=self.lease_identity())
         except Exception as error:

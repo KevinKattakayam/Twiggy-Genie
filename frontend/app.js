@@ -468,7 +468,7 @@ function providerLabel(provider) {
     try {
       const payload={dish_id,quantity,operation,expected_cart_version:cart.cart_version,cart_scope:currentCartScope};
       if (recommendationContext) payload.recommendation_context=recommendationContext;
-      if (operation !== 'add') { const saved=JSON.parse(marker); payload.operation_id=saved.id; payload.workflow_id=saved.workflow; }
+      { const saved=JSON.parse(marker); payload.operation_id=saved.id; payload.workflow_id=saved.workflow; }
       const data=await post('cart',payload);
       if (!data.result || !data.cart) throw Error('Unconfirmed cart response');
       // A rejected edit does not advance the version. Fence it before
@@ -1718,6 +1718,16 @@ function providerLabel(provider) {
       renderCart(state.cart); return true;
     } catch (_) { return false; } finally { clearTimeout(timer); }
   }
+  let activeChatStop=null;
+  $('chat-stop').onclick=async()=>{
+    const active=activeChatStop;if(!active)return;
+    $('chat-stop').disabled=true;
+    const status=await active.stop();
+    if(active!==activeChatStop)return;
+    announce(status==='REQUESTED' ? 'Stop requested. Already dispatched work may still finish; check your cart and recent requests.' :
+      status==='ALREADY_FINISHED' ? 'The request already ended. Check your cart and recent requests.' :
+      'The response was stopped, but server cancellation was not confirmed. Check your cart and recent requests.');
+  };
   $('composer').onsubmit=async e=>{
     e.preventDefault();if(busy)return;
     const message=$('message').value.trim();if(!message)return;
@@ -1726,11 +1736,24 @@ function providerLabel(provider) {
     bubble(message,'user');const reply=bubble('','genie');$('proposal').hidden=true;$('preview').hidden=true;approval=null;
     busy=true;$('composer').setAttribute('aria-busy','true');$('composer').querySelector('button').disabled=true;$('review').disabled=true;
     let finished=false;
+    const controller=new AbortController();
+    let stopStatus=null;
+    const cancellation=window.createTwiggyChatCancellation(async id=>{
+      const cancelController=new AbortController(), timer=setTimeout(()=>cancelController.abort(),5000);
+      try {
+        const response=await fetch('/api/genie/provider-workflows/'+encodeURIComponent(id)+'/cancel',{
+          method:'POST',headers:{'Content-Type':'application/json','X-Twiggy-Request':'1'},body:'{}',signal:cancelController.signal});
+        if(!response.ok)throw Error('Stop unavailable');return await response.json();
+      } finally {clearTimeout(timer);}
+    },()=>controller.abort());
+    const active={stop:async()=>{stopStatus=await cancellation.stop();return stopStatus;}};
+    activeChatStop=active;$('chat-stop').disabled=false;
     try {
-      const response=await fetch('/api/genie/chat',{method:'POST',headers:{'Content-Type':'application/json','X-Twiggy-Request':'1'},body:JSON.stringify({message})});
+      const response=await fetch('/api/genie/chat',{method:'POST',headers:{'Content-Type':'application/json','X-Twiggy-Request':'1'},body:JSON.stringify({message}),signal:controller.signal});
       if(!response.ok)throw Error('Chat unavailable.');
       const result=await window.readTwiggyChatStream(response.body,async(type,data)=>{
         if (scope!==currentCartScope) throw Error('Session changed');
+        if(type==='workflow_status')cancellation.register(data);
         if(type==='text')reply.textContent+=data.text;
         if(type==='tool_started'){$('trace').append(node('li',data.label+'…'));announce(data.label+'…');}
         if(type==='tool_completed')$('trace').append(node('li',data.label+': '+(data.status==='OK'?'done':data.status==='UNKNOWN'?'outcome unconfirmed':'not completed')));
@@ -1757,11 +1780,13 @@ function providerLabel(provider) {
         void refreshPendingCartOperations();
       }
     } finally {
+      cancellation.close();
+      if(activeChatStop===active){activeChatStop=null;$('chat-stop').disabled=true;}
       if(scope===currentCartScope){
         const synchronized=await syncChatCart(scope);
         busy=false;$('composer').querySelector('button').disabled=false;$('composer').setAttribute('aria-busy','false');
         if(cart)renderCart(cart);
-        announce(!finished?'Response interrupted. Check the cart and recent requests before trying again.':
+        announce(!finished?(stopStatus==='REQUESTED'?'Stop requested. Already dispatched work may still finish; check the cart and recent requests.':'Response interrupted. Check the cart and recent requests before trying again.'):
           synchronized?'Response ready.':'Response finished, but the cart could not be refreshed. Check it before continuing.');
       } else { busy=false;$('composer').querySelector('button').disabled=false;$('composer').setAttribute('aria-busy','false'); }
     }
@@ -2193,11 +2218,58 @@ function providerLabel(provider) {
           for(const share of result.shares){const index=members.findIndex(row=>row.member.member_id===share.member_id);if(index<0)throw Error('Unexpected participant');
             quoteResult.append(node('p',`${members[index].member.mine?'You':'Participant '+(index+1)}: ${money(share.cost_paise)}`,'fine'));}
           quoteResult.append(node('p','Quote only. Your basket is unchanged and shared-dish checkout is not available from this preview.','fine'));
+          const requestReview=node('button','Request participant planning review','secondary');requestReview.type='button';
+          requestReview.onclick=async()=>{if(!groupReady()||scope!==currentCartScope||groupState.group_id!==state.group_id||groupState.revision!==revision)return;requestReview.disabled=true;let created=false;
+            try{const saved=await post(`groups/${encodeURIComponent(state.group_id)}/shared-dish/reviews`,{...body,quote_id:result.quote_id,expected_bindings:result.bindings});
+              if(scope!==currentCartScope)return;
+              if(saved.status!=='PREPARED')throw Error('Review unavailable');
+              created=true;
+              quoteResult.append(node('p','Planning review created. Participants can review their own cost below. The basket is unchanged; shared-dish checkout is not available.','fine'));
+            }catch(_){quoteResult.append(node('p','Review could not be created or the quote changed. Check the group before trying again.','fine'));}
+            finally{requestReview.disabled=created;}};
+          quoteResult.append(requestReview);
         }catch(_){quoteResult.replaceChildren(node('p','The quote is unavailable. Check the dish, at least two positive whole-number weights, and the current group state.','fine'));}
         finally{submit.disabled=!dishIds.length;}
       };
       sharedQuote.append(quoteForm);root.append(sharedQuote);
     }
+    const sharedReviews=node('div'),listShared=node('button','Show shared-dish planning reviews','secondary');listShared.type='button';
+    const sharedBase=`groups/${encodeURIComponent(state.group_id)}/shared-dish/reviews`;
+    async function showSharedReview(id){
+      const response=await fetch('/api/genie/'+sharedBase+'/'+encodeURIComponent(id),{cache:'no-store'});
+      if(!response.ok)throw Error('Review unavailable');const value=await response.json();
+      if(scope!==currentCartScope||!groupReady()||groupState.group_id!==state.group_id)return;
+      sharedReviews.replaceChildren(node('p',`Planning review ${value.status}. This review does not change the basket or authorize checkout.`, 'fine'),
+        node('p',`${groupDishLabel(value.dish_id)} × ${value.quantity} · subtotal ${money(value.subtotal_paise)}`));
+      const own=(value.shares||[]).find(share=>share.mine);
+      if(own)sharedReviews.append(node('p',`Your cost share ${money(own.cost_paise)}${own.approved?' · approved':''}. Cost weights are not nutritional serving sizes.`, 'fine'));
+      if(value.approval_required){const approve=node('button','Approve my planning share','secondary');approve.type='button';approve.onclick=async()=>{approve.disabled=true;try{
+        await post(sharedBase+'/'+encodeURIComponent(id)+'/approve');await showSharedReview(id);
+      }catch(_){$('group-status').textContent='The review changed or approval could not be confirmed. Open it again.';}finally{approve.disabled=false;}};sharedReviews.append(approve);}
+      if(own?.approved){const revoke=node('button','Revoke my planning approval','secondary');revoke.type='button';revoke.onclick=async()=>{revoke.disabled=true;try{
+        const response=await fetch('/api/genie/'+sharedBase+'/'+encodeURIComponent(id)+'/approval',{method:'DELETE',headers:{'X-Twiggy-Request':'1'}});
+        if(!response.ok)throw Error();await showSharedReview(id);
+      }catch(_){$('group-status').textContent='Approval could not be revoked. Check the review again.';}finally{revoke.disabled=false;}};sharedReviews.append(revoke);}
+      if(state.role==='HOST' && value.status==='PREPARED'){const withdraw=node('button','Withdraw planning review','secondary');withdraw.type='button';withdraw.onclick=async()=>{withdraw.disabled=true;try{
+        const outcome=await post(sharedBase+'/'+encodeURIComponent(id)+'/withdraw');
+        if(outcome.status!=='WITHDRAWN')throw Error();
+        if(scope===currentCartScope&&groupReady()&&groupState.group_id===state.group_id)
+          sharedReviews.replaceChildren(node('p','Planning review withdrawn. The basket is unchanged.','fine'));
+      }catch(_){$('group-status').textContent='Review could not be withdrawn. Check it again.';}finally{withdraw.disabled=false;}};sharedReviews.append(withdraw);}
+    }
+    listShared.onclick=async()=>{listShared.disabled=true;try{
+      const response=await fetch('/api/genie/'+sharedBase,{cache:'no-store'});if(!response.ok)throw Error();const value=await response.json();
+      if(scope!==currentCartScope||!groupReady()||groupState.group_id!==state.group_id)return;sharedReviews.replaceChildren();
+      if(!Array.isArray(value.review_ids))throw Error();
+      if(!value.review_ids.length)sharedReviews.append(node('p','No shared-dish planning reviews.','fine'));
+      for(const id of value.review_ids){const open=node('button','Open shared-dish review','secondary');open.type='button';open.onclick=()=>showSharedReview(id).catch(()=>{$('group-status').textContent='Review unavailable or stale.';});sharedReviews.append(open);
+        const revoke=node('button','Revoke my approval for this review','secondary');revoke.type='button';revoke.onclick=async()=>{revoke.disabled=true;try{
+          const response=await fetch('/api/genie/'+sharedBase+'/'+encodeURIComponent(id)+'/approval',{method:'DELETE',headers:{'X-Twiggy-Request':'1'}});
+          if(!response.ok)throw Error();$('group-status').textContent='Your planning approval was revoked, if present. The basket is unchanged.';
+        }catch(_){$('group-status').textContent='Approval could not be revoked. Check your group session.';}finally{revoke.disabled=false;}};sharedReviews.append(revoke);
+      }
+    }catch(_){$('group-status').textContent='Shared-dish planning reviews are unavailable.';}finally{listShared.disabled=false;}};
+    root.append(listShared,sharedReviews);
     const reviews=node('div'),listReviews=node('button','Show group reviews','secondary');listReviews.type='button';
     async function showReview(proposalId){
       const response=await fetch(`/api/genie/groups/${encodeURIComponent(state.group_id)}/proposals/${encodeURIComponent(proposalId)}`,{cache:'no-store'});

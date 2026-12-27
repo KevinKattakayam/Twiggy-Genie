@@ -156,12 +156,16 @@ def reserve(path, workflow_id, owner_id, session_id, recovery_binding, provider,
             db.rollback();raise
 
 
-def cancel(path, workflow_id, owner_id):
+def cancel(path, workflow_id, owner_id, *, bearer_digest=None):
     """Block future admissions, without claiming to stop already admitted work."""
     with closing(_connect(path)) as db:
         _schema(db)
         db.execute('BEGIN IMMEDIATE')
         try:
+            if bearer_digest is not None:
+                from backend import transaction_authority
+                if not transaction_authority.valid(db,owner_id,bearer_digest):
+                    raise AdmissionError('Workflow unavailable')
             row=db.execute('SELECT state FROM provider_workflows_v1 WHERE workflow_id=? AND owner_id=?',
                            (workflow_id,owner_id)).fetchone()
             if row is None:raise AdmissionError('Workflow unavailable')
