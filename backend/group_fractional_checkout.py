@@ -219,6 +219,8 @@ def approve(path,uid,bearer,session,group_id,checkout_id,stage,acknowledgement=N
             return {'status':'HIGH_VALUE_APPROVAL_REQUIRED','checkout_id':checkout_id,'total_paise':total,'simulated':True}
         if stage=='high_value' and (total<=commerce.HIGH_VALUE_PAISE or type(acknowledgement) is not int or acknowledgement!=total):
             raise groups.GroupConflict('Confirm the exact high-value total.')
+        from backend import group_checkout_reconstruction
+        reconstruction=group_checkout_reconstruction.capture_before(db,uid,group_id,checkout_id,row[1],current,now)
         order=secrets.token_urlsafe(18)
         db.execute('INSERT INTO orders(id,user_id,confirmation_hash,snapshot,placed_at) VALUES(?,?,?,?,?)',(order,uid,row[8],row[2],now))
         from backend.group_checkout import _child_id
@@ -234,6 +236,7 @@ def approve(path,uid,bearer,session,group_id,checkout_id,stage,acknowledgement=N
             raise groups.GroupConflict('Group changed.')
         if db.execute("UPDATE group_fractional_checkouts_v1 SET state='COMMITTED',order_id=? WHERE checkout_id=? AND state=?",(order,checkout_id,row[9])).rowcount!=1:
             raise groups.GroupConflict('Checkout changed.')
+        group_checkout_reconstruction.capture_committed(db,uid,group_id,checkout_id,order,row[8],now,reconstruction)
         return {'status':'COMMITTED','order_id':order,'checkout_id':checkout_id,'replayed':False,'simulated':True}
 
 

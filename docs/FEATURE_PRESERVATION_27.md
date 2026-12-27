@@ -883,3 +883,26 @@ successful placement, cancellation, direct MCP compatibility and the existing
 cart lease path. Cross-operation recovery ordering and authenticated group
 effect reconstruction remain unimplemented; independent stream sequence
 numbers do not establish their order.
+
+## V27 — Backup-bound group checkout reconstruction (partial)
+
+An operator can explicitly enable, export and reconstruct eligible combined
+fractional group checkout evidence with `python -m
+backend.group_checkout_reconstruction --help`. Capture occurs in the checkout
+transaction. Eligibility requires the enrolled backup to contain the exact
+still-valid reviewed group checkout, matching confirmation and independently
+verified basket facts. Checkouts outside that scope record a coverage gap;
+they remain usable commerce operations but cannot be reconstructed by this
+path. Evidence is bound to the backup and recovery epoch and authenticated by
+the existing signing infrastructure. Raw backups and evidence remain private.
+
+Reconstruction restores the committed parent order, deterministic restaurant
+partitions, participant membership and historical attribution from the enrolled
+backup and signed committed identifiers. It does not replay checkout or restore
+fresh approval. The group closes, the old confirmation remains consumed, both
+local delivery streams are fenced as `RECOVERY_DELIVERY_UNKNOWN`, and admission
+remains blocked. The group-checkout stream requires its authenticated interior
+prefix, but does not establish causal ordering against cart, proposal, placement,
+cancellation or group mutation streams. An unobserved tail is unknown. Shared
+basket application, repair, departure and group cancellation are not covered.
+Local same-host loss simulation is not independent disaster recovery.
