@@ -19,20 +19,55 @@ confirmation IDs and private evaluation outputs out of logs and screenshots.
 
 ## Feature and evidence status
 
-| Area | Status and evidence |
+The labels below describe evidence, not an official score. Orders and delivery
+are simulated; real-world stock and kitchen cross-contact are not verified.
+
+| Requirement | Implementation and evidence |
 | --- | --- |
-| Accounts, profiles, cart and simulated orders | Implemented. Authenticated external MCP checkout, tracking, cancellation and restart persistence have been verified. |
-| MCP and confirmation | All eight required tools were verified with an official client. Checkout is validated by backend code; totals above ₹2,000 require additional acknowledgement. |
-| Chat and constraints | A live Groq chat journey completed with Jain, peanut-excluding and whole-order budget requirements, explicit review and approval, tracking and cancellation. This does not establish correctness for every input. |
-| Tracking and streaming | Simulated tracking events were verified. The isolated staged candidate streamed a live Groq response under the production token limits and durably recorded usage; public integrated-release acceptance remains pending. |
-| Personalization, multilingual and collaboration | Implemented with focused evidence; full external collaborative checkout and broad multilingual acceptance remain open. |
-| Voice | Implemented and controlled checks passed. Physical microphone use and intelligible Hindi/Hinglish transcription remain unverified. |
-| Novel intent assurance, clarification, repair and evidence | Integrated in the release candidate; final deployed acceptance remains pending. |
+| M1 · Accounts and data | Accounts, profiles, dietary preferences, persistent carts and orders are implemented; external authentication and isolation have focused verification. |
+| M2 · Commerce | Catalog discovery, cart edits, preview, simulated checkout, tracking and cancellation are implemented and externally exercised. |
+| M3 · MCP | All eight tools and typed schemas were checked with the official client over HTTPS, including fresh isolated evaluation users. |
+| M4 · Agent | Grounded chat, clarification and cart review are implemented; a live Groq ordering journey passed. General language coverage is not established. |
+| M5 · Guardrails | Backend checks enforce diet, allergens, budgets, availability, owner-bound confirmation and high-value approval. Focused controlled and external checks passed. |
+| M6 · Evaluation | The provisional 40-intent run recorded 26 verified and 14 indeterminate outcomes; one verified journey involved live Groq. Details and limits are below. |
+| G1 · Streaming and transparency | SSE exposes tool activity, provisional text and cart updates. Public Groq streaming and durable usage recording were verified; reconnection has focused controlled evidence. |
+| G2 · Personalization | Authorized preferences and order history can inform recommendations; current restrictions take precedence. Focused checks do not prove all recommendation behavior. |
+| G3 · Tracking | Simulated order state, cancellation and tracking events are implemented; external tracking and cancellation passed. |
+| B1 · Voice | Microphone, editable transcription and playback paths exist with controlled checks. Physical microphone acceptance and intelligible Hindi/Hinglish transcription remain open. |
+| B2 · Hinglish | Typed Hindi and Hinglish paths have focused checks; broad multilingual accuracy and physical speech acceptance remain open. |
+| B3 · Collaboration | Shared links, participant restrictions, selection, allocation and consent-aware checkout are implemented. Public group creation and invitation passed; full external collaborative checkout remains open. |
+| B4 · Time and weather | Opt-in local-time and source-labelled weather context are implemented; prior live weather observation and controlled checks do not establish all weather-driven recommendations. |
+
+### Distinctive mechanisms
+
+- **Intent Assurance Graph:** tracks dependencies among requirements, basket
+  selections and decisions. It provides conservative evidence; it does not
+  authorize checkout or replace backend revalidation.
+- **Constraint-aware repair:** proposes bounded alternatives when a basket no
+  longer fits dietary, allergen, budget, availability or other constraints.
+  Customers review a state-bound proposal before it is applied.
+- **Collaborative allocation and consent:** group selections and fractional
+  shares retain participant restrictions, locks and consent boundaries; the host
+  has a separate checkout approval.
+- **Decision evidence and recovery:** receipts and independent consistency
+  checks support review; durable workflow and transaction records help reconcile
+  interruptions. Confirmation reuse returns the existing order instead of
+  creating a duplicate.
+- **Grounded discovery:** preferences, current requirements and authorized
+  time or weather context can inform recommendations. Unknown catalog facts are
+  not invented, and merchant text is untrusted.
+
+The latest public discovery check started with an empty vegetarian cart and a
+peanut exclusion. After a compound spice and budget clarification, all 20
+returned candidates had listed prices at or below ₹200, spice levels 3–4 and
+compatible peanut metadata. The cart remained empty, and approval without a
+review was rejected. This is a focused production check, not a general accuracy
+measurement.
 
 Desktop and mobile screenshots below were captured from the integrated candidate
 using an isolated synthetic catalog and demo provider. Food images are generated
-illustrations, not restaurant photography. External acceptance and complete
-bonus acceptance remain pending.
+illustrations, not restaurant photography. Complete bonus acceptance remains
+pending.
 
 ![Desktop home page with synthetic catalog](docs/screenshots/desktop-home.png)
 

@@ -67,6 +67,27 @@ cart changes and enforces confirmation ownership and freshness. Merchant text
 does not confer tool authority. The model is not offered a checkout tool by the
 Genie chat workflow.
 
+### Intent assurance and decision evidence
+
+```mermaid
+flowchart LR
+  R[Account and current requirements] --> G[Intent Assurance Graph]
+  C[Catalog facts and cart version] --> G
+  S[Meal and group selections] --> G
+  G --> P[Bounded repair or allocation proposal]
+  P --> V[Independent consistency checks]
+  V --> Review[Customer review and consent]
+  Review --> Checkout[Backend checkout revalidation]
+```
+
+The graph reconstructs dependencies among account policy, requirements, basket
+budgets, selections and active decisions. It helps describe which evidence is
+affected by a change; it is not an authorization token or a replacement for
+conservative invalidation. The independent verifiers check proposals against
+current facts, and decision receipts record scoped evidence. Bounded searches
+can be incomplete, so a proposed repair is not proof that no other solution
+exists. Missing or stale facts require clarification, recomputation or refusal.
+
 ### Ask, act and recover
 
 The application can ask for clarification when a request lacks the information
@@ -77,6 +98,13 @@ consent separately from host checkout. Repairs and allocation operate against
 bounded candidates and state-bound reviews; they do not establish that every
 possible alternative was examined. See the later implementation notes for the
 scope of individual mechanisms.
+
+Current request constraints override saved preferences. The application can
+use authorized previous preferences, typed multilingual input and optional
+consented local-time or weather context. Weather is provider-sourced and
+time-limited, not a safety or delivery fact. Optional speech uses a configured
+transcription provider and editable text; physical-device and broad multilingual
+accuracy are not established by mocked tests.
 
 Versioned carts and durable journals support reconciliation after interruption.
 The server must not blindly retry a potentially committed placement. The
