@@ -423,7 +423,7 @@ class PrivateAPIResponses:
 
     async def __call__(self, scope, receive, send):
         if (postgres_enabled() and scope['type']=='http' and scope['path'].startswith('/api/genie/')
-                and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout','/api/genie/profile','/api/genie/state','/api/genie/chat','/api/genie/cart','/api/genie/cart/settle')
+                and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout','/api/genie/profile','/api/genie/state','/api/genie/chat','/api/genie/cart','/api/genie/cart/settle','/api/genie/preview','/api/genie/decline','/api/genie/approve','/api/genie/approve/retry','/api/genie/recover','/api/genie/order/events','/api/genie/order/track','/api/genie/order/cancel')
                 and not re.fullmatch(r'/api/genie/cart/operations/[A-Za-z0-9_-]{16,80}/reconcile',scope['path'])):
             return await JSONResponse({'detail':'This customer capability is not yet available for PostgreSQL.'},status_code=503)(scope,receive,send)
         if scope['type'] != 'http' or not scope['path'].startswith(('/api/', '/mcp')):
@@ -568,6 +568,48 @@ async def v19_reconcile(operation_id: str, request: Request, x_twiggy_request: s
         from backend import postgres_genie_v19
         return await postgres_genie_v19.reconcile(operation_id,request,x_twiggy_request,twiggy_session)
     return await genie_module.reconcile_cart_operation(operation_id,request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/preview')
+async def v20_preview(request: Request, x_twiggy_request: str | None=Header(default=None), twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.preview(request,x_twiggy_request,twiggy_session)
+    return await genie_module.preview(request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/decline')
+async def v20_decline(request: Request, body: genie_module.Decline | None=None, x_twiggy_request: str | None=Header(default=None), twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.decline(body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.decline(request,body,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/approve')
+async def v20_approve(body: genie_module.Approval, request: Request, x_twiggy_request: str | None=Header(default=None), twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.approve(body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.approve(body,request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/approve/retry')
+async def v20_approve_retry(body: genie_module.ApprovalRetry, request: Request, x_twiggy_request: str | None=Header(default=None), twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.recover(request,x_twiggy_request,twiggy_session,review=body.review_id)
+    return await genie_module.retry_approved_order(body,request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/recover')
+async def v20_recover(request: Request, x_twiggy_request: str | None=Header(default=None), twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.recover(request,x_twiggy_request,twiggy_session)
+    return await genie_module.recover(request,x_twiggy_request,twiggy_session)
+
+@app.post('/api/genie/order/{action}')
+async def v20_order(action: str,body: genie_module.OrderAction,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    if postgres_enabled():
+        from backend import postgres_genie_v19
+        return await postgres_genie_v19.order(action,body,request,x_twiggy_request,twiggy_session)
+    return await genie_module.order(action,body,request,x_twiggy_request,twiggy_session)
 
 app.include_router(genie_router)
 app.mount('/assets', StaticFiles(directory=ROOT / 'frontend'), name='assets')

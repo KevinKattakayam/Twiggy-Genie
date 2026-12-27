@@ -100,3 +100,112 @@ async def reconcile(operation_id,request,marker,sid):
         except storage.Rejected:raise HTTPException(422,'Invalid operation or unavailable session.') from None
         except HTTPException:raise
         except Exception:raise HTTPException(503,'Operation outcome unavailable.') from None
+
+
+async def preview(request,marker,sid):
+    """Create a customer review through official MCP; preview grants no approval."""
+    from backend import postgres_genie_checkout as checkout
+    genie.guard(request,marker);s=genie.session_for(sid)
+    async with s['lock']:
+        uid,digest=owner(s)
+        if checkout.pending(uid,digest):return {'status':'BLOCKED','message':'Check the earlier order outcome first.'}
+        genie.clear_pending(s)
+        try:
+            async with genie.client(s['token']) as mcp: result=await genie.call(mcp,'preview_order',{})
+        except Exception:raise HTTPException(503,'Preview unavailable. Check the cart before retrying.') from None
+        if result.get('status')!='OK':return {'status':'REJECTED','message':result.get('message','Preview unavailable.')}
+        import secrets
+        s['pending']={**result['data'],'review_id':secrets.token_urlsafe(18)};s['approval']='AWAITING_ORDER_APPROVAL'
+        return {'status':'OK','approval':s['approval'],'preview':genie.public_data(s['pending'])}
+
+
+async def decline(body,request,marker,sid):
+    from backend import postgres_genie_checkout as checkout
+    genie.guard(request,marker);s=genie.session_for(sid)
+    async with s['lock']:
+        uid,digest=owner(s)
+        if checkout.pending(uid,digest):return {'status':'BLOCKED','message':'Check the earlier order outcome first.'}
+        if body and body.review_id and body.review_id!=(s.get('pending') or {}).get('review_id'):
+            return {'status':'REJECTED','message':'This review is no longer current.'}
+        genie.clear_pending(s);return {'status':'OK'}
+
+
+async def approve(body,request,marker,sid):
+    """Persist a dispatch fence, then place only after an explicit customer action."""
+    import asyncio,secrets
+    from backend import postgres_genie_checkout as checkout
+    genie.guard(request,marker);s=genie.session_for(sid)
+    async with s['lock']:
+        uid,digest=owner(s)
+        if s['approval'] not in {'AWAITING_ORDER_APPROVAL','AWAITING_HIGH_VALUE_APPROVAL'} or genie.expired(s):
+            genie.clear_pending(s);return {'status':'REJECTED','message':'No current preview to approve.'}
+        stage='order' if s['approval']=='AWAITING_ORDER_APPROVAL' else 'high_value'
+        if body.stage!=stage or not body.review_id or body.review_id!=s['pending'].get('review_id'):
+            return {'status':'REJECTED','message':'This approval step is no longer current.'}
+        pending=s['pending']
+        if stage=='order' and pending['high_value_acknowledgement_required']:
+            pending['review_id']=secrets.token_urlsafe(18);s['approval']='AWAITING_HIGH_VALUE_APPROVAL'
+            return {'status':'OK','approval':s['approval'],'preview':genie.public_data(pending)}
+        try:checkout.prepare(uid,digest,pending['confirmation_id'],body.review_id,sid)
+        except storage.Rejected:return {'status':'REJECTED','message':'The preview is unavailable or an earlier order needs checking.'}
+        except Exception:return {'status':'REJECTED','message':'Could not record the approval. No placement was attempted.'}
+        s['approval']='PLACING_ORDER';args={'confirmation_id':pending['confirmation_id']}
+        if stage=='high_value':args['high_value_acknowledged_total_paise']=pending['preview']['total_paise']
+        try:
+            async with genie.client(s['token']) as mcp:
+                result=await genie.call(mcp,'place_order',args)
+                if result.get('status')!='OK':
+                    outcome=checkout.reconcile(uid,digest,review=body.review_id,stage_session=sid)
+                    if outcome.get('status')=='NOT_COMMITTED':
+                        genie.clear_pending(s);return {'status':'REJECTED','message':'Placement was not committed. Review the cart again.'}
+                    s['approval']='PLACEMENT_UNKNOWN';return {'status':'UNKNOWN','message':'Check the order outcome before continuing.'}
+                observed=checkout.reconcile(uid,digest,review=body.review_id,stage_session=sid)
+                if observed.get('status')!='OK' or observed.get('order_id')!=result.get('data',{}).get('order_id'):
+                    s['approval']='PLACEMENT_UNKNOWN';return {'status':'UNKNOWN','message':'Check the order outcome before continuing.'}
+                order=await genie.call(mcp,'track_order',{'order_id':observed['order_id']})
+                if order.get('status')!='OK':
+                    s['approval']='PLACEMENT_UNKNOWN';return {'status':'UNKNOWN','message':'Check the order outcome before continuing.'}
+                s['order_id']=observed['order_id'];s['approval']='ORDER_PLACED';s['pending']=None
+                try:cart=await genie.view(mcp)
+                except Exception:cart=None
+                return {'status':'OK','approval':'ORDER_PLACED','order':genie.public_data(order['data']),'cart':cart}
+        except asyncio.CancelledError:
+            s['approval']='PLACEMENT_UNKNOWN';raise
+        except Exception:
+            s['approval']='PLACEMENT_UNKNOWN';return {'status':'UNKNOWN','message':'The placement response was interrupted. Check its outcome.'}
+
+
+async def recover(request,marker,sid,*,review=None):
+    """Recover by authoritative confirmation hash, never dispatch placement."""
+    from backend import postgres_genie_checkout as checkout
+    genie.guard(request,marker);s=genie.session_for(sid)
+    async with s['lock']:
+        uid,digest=owner(s)
+        try:
+            result=checkout.reconcile(uid,digest,review=review,stage_session=sid if review is not None else None)
+            if result['status']=='NOT_COMMITTED':
+                genie.clear_pending(s)
+                return {'status':'NOT_COMMITTED','message':'The earlier placement was fenced without an order. Review the cart again.'}
+            if result['status']!='OK':return {'status':result['status'],'message':'Order outcome is unavailable or remains unknown.'}
+            async with genie.client(s['token']) as mcp: observed=await genie.call(mcp,'track_order',{'order_id':result['order_id']})
+            if observed.get('status')!='OK':return {'status':'UNKNOWN','message':'Order status is unavailable. Check again.'}
+            s['order_id']=result['order_id'];s['approval']='ORDER_PLACED';s['pending']=None
+            return {'status':'OK','order':genie.public_data(observed['data']),'read_only':True}
+        except Exception:return {'status':'UNKNOWN','message':'Order outcome is unavailable. Check again before placing another order.'}
+
+
+async def order(action,body,request,marker,sid):
+    import secrets
+    genie.guard(request,marker);s=genie.session_for(sid)
+    if action not in ('track','cancel'):raise HTTPException(404,'Unknown action')
+    async with s['lock']:
+        owner(s)
+        try:
+            async with genie.client(s['token']) as mcp:
+                args={'order_id':body.order_id}
+                if action=='cancel':args['operation_id']=secrets.token_urlsafe(18)
+                result=await genie.call(mcp,action+'_order',args)
+            return genie.public_data(result)
+        except Exception:
+            if action=='cancel':return {'status':'UNKNOWN','message':'Cancellation may have completed. Check order status before trying again.'}
+            raise HTTPException(503,'Order status unavailable.') from None

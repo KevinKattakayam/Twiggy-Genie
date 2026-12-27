@@ -134,6 +134,8 @@ def update_profile(uid,digest,profile):
         _,_,_,catalog=_catalog(db)
         row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
         if not row:raise Rejected('Cart unavailable.')
+        from backend.postgres_genie_checkout import require_clear
+        require_clear(db,uid,epoch)
         version=int(row[0][0]);conf=_conf(version+1,row[0][1])
         user={'id':uid,'diet':profile.diet,'allergens':profile.allergens,'city':profile.city,
               'budget':profile.budget,'address':profile.address,'latitude':profile.latitude,'longitude':profile.longitude}
@@ -212,6 +214,8 @@ def restrict(uid,digest,expected,request_allergens,request_diet,max_eta_minutes,
         _guard(db,epoch);user=_auth(db,uid,digest);_,_,_,catalog=_catalog(db)
         row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
         if not row:raise Rejected('Cart unavailable.')
+        from backend.postgres_genie_checkout import require_clear
+        require_clear(db,uid,epoch)
         version=int(row[0][0])
         if expected is not None and version!=expected:raise Rejected('Cart version changed.')
         conf=_conf(version+1,row[0][1])
@@ -270,6 +274,8 @@ def fence_cart(uid,digest,operation_id=None):
         _guard(db,epoch);user=_auth(db,uid,digest);_,_,_,catalog=_catalog(db)
         row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
         if not row:raise Rejected('Cart unavailable.')
+        from backend.postgres_genie_checkout import require_clear
+        require_clear(db,uid,epoch)
         version=int(row[0][0]); status=None
         if operation_id is not None:
             old=db.params('SELECT recovery_epoch FROM twiggy_app_v1.cart_operations WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
@@ -299,6 +305,8 @@ def add(uid,digest,dish,quantity,operation_id,expected):
         _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
         row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
         if not row:raise Rejected('Cart unavailable.')
+        from backend.postgres_genie_checkout import require_clear
+        require_clear(db,uid,epoch)
         version=int(row[0][0])
         if expected is None:expected=version
         request_hash=sha256(_json({'dish_id':dish,'quantity':quantity,'expected_cart_version':expected}).encode()).hexdigest()
@@ -335,6 +343,8 @@ def edit(uid,digest,dish,quantity,operation,operation_id,expected):
         _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
         cart_row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
         if not cart_row:raise Rejected('Cart unavailable.')
+        from backend.postgres_genie_checkout import require_clear
+        require_clear(db,uid,epoch)
         version=int(cart_row[0][0]);expected=version if expected is None else expected
         request_hash=sha256(_json({'operation':operation,'dish_id':dish,'quantity':quantity,'expected_cart_version':expected}).encode()).hexdigest()
         old=db.params('SELECT request_hash,result::text,recovery_epoch FROM twiggy_app_v1.cart_operations WHERE user_id=$1 AND operation_id=$2',(uid,operation_id))
@@ -370,6 +380,8 @@ def preview(uid,digest):
         _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
         row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
         if not row:raise Rejected('Cart unavailable.')
+        from backend.postgres_genie_checkout import require_clear
+        require_clear(db,uid,epoch)
         version=int(row[0][0]);items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
         snapshot=commerce.snapshot(user,_conf(version,row[0][1]),items,catalog)
         token=secrets.token_urlsafe(32);now=time.time();expiry=now+commerce.PREVIEW_TTL_SECONDS
@@ -387,6 +399,9 @@ def place(uid,digest,confirmation,acknowledgement):
     with connection(dsn) as db,transaction(db):
         _guard(db,epoch);user=_auth(db,uid,digest);generation,revision,_,catalog=_catalog(db)
         cart_row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        marker=db.params('SELECT confirmation_hash,recovery_epoch,state FROM twiggy_app_v1.genie_checkout_v1 WHERE user_id=$1',(uid,))
+        if marker and (int(marker[0][1])!=epoch or (marker[0][2]=='DISPATCHED' and marker[0][0]!=token_hash)):
+            raise Rejected('An earlier order requires reconciliation.')
         row=db.params('SELECT snapshot::text,expires_at,consumed,cart_version,catalog_generation,catalog_revision,recovery_epoch FROM twiggy_app_v1.confirmations WHERE token_hash=$1 AND user_id=$2 FOR UPDATE',(token_hash,uid))
         if not row or not cart_row:raise Rejected('Confirmation is invalid.')
         saved,expiry,consumed,version,saved_generation,saved_revision,saved_epoch=row[0]

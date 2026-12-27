@@ -1840,16 +1840,18 @@ async def state(twiggy_session: str | None = Cookie(default=None)):
     async with s['lock']:
         ensure_active(s)
         if os.environ.get('TWIGGY_STORAGE_BACKEND','sqlite').strip().lower()=='postgresql':
-            from backend import postgres_app_storage
+            from backend import postgres_app_storage,postgres_genie_checkout
             profile=postgres_app_storage.token_profile(s['token'])
             if profile is None:raise HTTPException(401,'Session unavailable.')
             try:
                 async with client(s['token']) as mcp:cart=await view(mcp)
                 scope=postgres_app_storage.customer_scope(s['uid'],sha256(s['token'].encode()).hexdigest())
+                if postgres_genie_checkout.pending(s['uid'],sha256(s['token'].encode()).hexdigest()):s['approval']='PLACEMENT_UNKNOWN'
             except Exception:raise HTTPException(503,'Cart is unavailable.') from None
+            if s.get('pending') and s['approval']!='PLACEMENT_UNKNOWN' and expired(s):clear_pending(s)
             s['profile']=profile
             return {'account':'expires_at' in s,'profile':profile,'cart':cart,'cart_scope':scope,
-                    'approval':s['approval'],'preview':None,'order_id':s['order_id'],
+                    'approval':s['approval'],'preview':public_data(s['pending']) if s.get('pending') and s['approval']!='PLACEMENT_UNKNOWN' else None,'order_id':s['order_id'],
                     'contract_recovery':'UNAVAILABLE','provider':os.environ.get('TWIGGY_PROVIDER','unconfigured')}
         if s['pending'] and expired(s) and s['approval'] != 'PLACEMENT_UNKNOWN': clear_pending(s)
         try:
