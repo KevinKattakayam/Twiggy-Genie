@@ -40,8 +40,8 @@ def active_rules(context, rules, *, now=None):
         age=now-timestamp.timestamp()
         if age<0 or age>TTL_SECONDS:return []
         zone=ZoneInfo(context['timezone'])
+        if _meal_period(timestamp.astimezone(zone).hour)!=context['meal_period']:return []
         current=_meal_period(datetime.fromtimestamp(now,timezone.utc).astimezone(zone).hour)
-        if current!=context['meal_period']:return []
         weather=context.get('weather',{})
         rain=False
         if isinstance(weather,dict) and weather.get('status')=='FRESH' and weather.get('usable_for_context') is True:

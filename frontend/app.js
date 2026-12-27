@@ -182,7 +182,10 @@ function providerLabel(provider) {
   function checkCartMarker(scope) {
     const scopeChanged = scope !== currentCartScope;
     currentCartScope = scope;
-    if (scopeChanged) voice?.sessionChanged();
+    if (scopeChanged) {
+      voice?.sessionChanged();
+      clearContextDisplay();
+    }
     try {
       if (scope && localStorage.getItem(cartMarker())) { showCartRecovery(); return true; }
       if (Object.keys(localStorage).some(key => key.startsWith('twiggy-cart-edit:') && key !== cartMarker())) {
@@ -1919,10 +1922,27 @@ function providerLabel(provider) {
       const response=await fetch('/api/genie/state',{cache:'no-store',signal:controller.signal});
       if (!response.ok) return false;
       const state=await response.json();
-      if (scope!==currentCartScope || state.cart_scope!==scope || !state.cart) return false;
-      renderCart(state.cart); return true;
+      if (scope!==currentCartScope || state.cart_scope!==scope || !Number.isInteger(state.cart?.cart_version)) return false;
+      if (!Number.isInteger(cart?.cart_version) || state.cart.cart_version>=cart.cart_version) renderCart(state.cart);
+      return true;
     } catch (_) { return false; } finally { clearTimeout(timer); }
   }
+  let cartRefreshPending=null, cartRefreshRetry=null, cartRefreshing=false;
+  async function refreshCartAfterReconnect() {
+    const scope=cartRefreshPending;
+    if (!scope || scope!==currentCartScope || cartRefreshing || busy || navigator.onLine===false) return;
+    cartRefreshing=true;
+    try {
+      if (await syncChatCart(scope) && cartRefreshPending===scope) {
+        cartRefreshPending=null;
+        await refreshPendingCartOperations();
+      }
+    } finally { cartRefreshing=false; }
+  }
+  window.addEventListener('online',()=>void refreshCartAfterReconnect());
+  document.addEventListener('visibilitychange',()=>{
+    if (document.visibilityState==='visible') void refreshCartAfterReconnect();
+  });
   let activeChatStop=null;
   $('chat-stop').onclick=async()=>{
     const active=activeChatStop;if(!active)return;
@@ -1967,6 +1987,8 @@ function providerLabel(provider) {
         if(type==='text')reply.textContent+=data.text;
         if(type==='tool_started'){$('trace').append(node('li',data.label+'…'));announce(data.label+'…');}
         if(type==='tool_completed')$('trace').append(node('li',data.label+': '+(data.status==='OK'?'done':data.status==='UNKNOWN'?'outcome unconfirmed':'not completed')));
+        if(type==='mcp_started')$('trace').append(node('li','MCP · '+data.tool+' started'));
+        if(type==='mcp_completed')$('trace').append(node('li','MCP · '+data.tool+': '+(data.status==='OK'?'done':data.status==='UNKNOWN'?'outcome unconfirmed':'not completed')));
         if(type==='city_recommendations'){$('city-check').open=true;renderCityCheck(data);}
         if(type==='recommendations')recommendations(data);
         if(type==='grounded_recommendations')groundedRecommendations(data);
@@ -2000,7 +2022,6 @@ function providerLabel(provider) {
       if(scope===currentCartScope){
         $('proposal').hidden=true;$('preview').hidden=true;approval=null;
         reply.textContent+=(reply.textContent?'\n\n':'')+'The response did not finish. Check the cart and recent requests before trying again; work already sent may still complete.';
-        void refreshPendingCartOperations();
       }
     } finally {
       cancellation.close();
@@ -2009,6 +2030,10 @@ function providerLabel(provider) {
         const synchronized=await syncChatCart(scope);
         busy=false;$('composer').querySelector('button').disabled=false;$('composer').setAttribute('aria-busy','false');
         if(cart)renderCart(cart);
+        clearTimeout(cartRefreshRetry);
+        cartRefreshPending=!finished || !synchronized ? scope : null;
+        if (cartRefreshPending) cartRefreshRetry=setTimeout(()=>void refreshCartAfterReconnect(),1000);
+        if (!finished) void refreshPendingCartOperations();
         announce(!finished?(stopStatus==='REQUESTED'?'Stop requested. Already dispatched work may still finish; check the cart and recent requests.':'Response interrupted. Check the cart and recent requests before trying again.'):
           synchronized?'Response ready.':'Response finished, but the cart could not be refreshed. Check it before continuing.');
       } else { busy=false;$('composer').querySelector('button').disabled=false;$('composer').setAttribute('aria-busy','false'); }
@@ -2291,30 +2316,48 @@ function providerLabel(provider) {
       }
     } catch (error) { announce(error.message); }
   };
-  $('context-location').onclick=async()=>{
-    const button=$('context-location'),form=$('context-form');button.disabled=true;
+  const contextForm=$('context-form');
+  const contextSubmit=contextForm.querySelector('button[type=submit]');
+  const contextLocation=$('context-location');
+  const contextWithdraw=$('context-withdraw');
+  let contextGeneration=0;
+  function clearContextDisplay() {
+    contextGeneration++;
+    contextForm.reset();
+    contextForm.elements.timezone.value=window.twiggyContextLocation.localTimezone(window.Intl);
+    contextLocation.disabled=false;
+    contextSubmit.disabled=false;
+    contextWithdraw.disabled=false;
+    $('context-result').textContent='';
+  }
+  clearContextDisplay();
+  contextLocation.onclick=async()=>{
+    const generation=++contextGeneration;
+    contextLocation.disabled=true;
     $('context-result').textContent='Requesting approximate device location…';
     try {
       const position=await window.twiggyContextLocation.approximate(navigator.geolocation);
-      form.elements.latitude.value=String(position.latitude);form.elements.longitude.value=String(position.longitude);
+      if(generation!==contextGeneration)return;
+      contextForm.elements.latitude.value=String(position.latitude);contextForm.elements.longitude.value=String(position.longitude);
       $('context-result').textContent='Approximate coordinates are ready. Select Request weather and submit to send them to the provider.';
-    } catch (_) {$('context-result').textContent='Device location unavailable. You can enter coordinates or continue without weather.';}
-    finally {button.disabled=false;}
+    } catch (_) {
+      if(generation===contextGeneration)$('context-result').textContent='Device location unavailable. You can enter coordinates or continue without weather.';
+    } finally {if(generation===contextGeneration)contextLocation.disabled=false;}
   };
-  const contextForm=$('context-form');
-  contextForm.elements.timezone.value=window.twiggyContextLocation.localTimezone(window.Intl);
-  const contextSubmit=contextForm.querySelector('button[type=submit]');
-  $('context-withdraw').addEventListener('click', async () => {
-    const button=$('context-withdraw'), timezone=contextForm.elements.timezone.value.trim();
-    if(!timezone){$('context-result').textContent='Enter your time zone to withdraw context preferences.';return;}
-    button.disabled=true;contextSubmit.disabled=true;
+  contextWithdraw.addEventListener('click', async () => {
+    const generation=++contextGeneration;
+    contextWithdraw.disabled=true;contextSubmit.disabled=true;contextLocation.disabled=true;
     try {
-      await post('context',{timezone_name:timezone,weather_consent:false,latitude:null,longitude:null,ranking_rules:[]});
+      await post('context',{timezone_name:'UTC'});
+      if(generation!==contextGeneration)return;
       contextForm.elements.weather.checked=false;contextForm.elements.rank.checked=false;
       contextForm.elements.latitude.value='';contextForm.elements.longitude.value='';
       $('context-result').textContent='Weather consent and temporary context preferences withdrawn.';
-    } catch (_) {$('context-result').textContent='Could not withdraw context preferences. Check your time zone and try again.';}
-    finally {button.disabled=false;contextSubmit.disabled=false;}
+    } catch (_) {
+      if(generation===contextGeneration)$('context-result').textContent='Could not confirm withdrawal. Try again.';
+    } finally {
+      if(generation===contextGeneration){contextWithdraw.disabled=false;contextSubmit.disabled=false;contextLocation.disabled=false;}
+    }
   });
   $('context-form').addEventListener('submit', async event => {
     event.preventDefault(); const form=event.currentTarget, weather=form.elements.weather.checked;
@@ -2322,11 +2365,13 @@ function providerLabel(provider) {
     if (weather && (lat === '' || lon === '')) { $('context-result').textContent='Enter both coordinates to request weather.'; return; }
     const cuisine=form.elements.cuisine.value.trim();
     if (form.elements.rank.checked && !cuisine) { $('context-result').textContent='Enter a cuisine to use the temporary ranking rule.'; return; }
-    contextSubmit.disabled=true;$('context-withdraw').disabled=true;
+    const generation=++contextGeneration;
+    contextSubmit.disabled=true;contextWithdraw.disabled=true;contextLocation.disabled=true;
     try {
       const context=await post('context',{timezone_name:form.elements.timezone.value,weather_consent:weather,
         latitude:weather ? Number(lat) : null, longitude:weather ? Number(lon) : null,
         ranking_rules:form.elements.rank.checked ? [{trigger:form.elements.trigger.value,cuisine}] : []});
+      if(generation!==contextGeneration)return;
       let detail=`Local time: ${context.local_time}. Meal period: ${context.meal_period.replace('_',' ')}.`;
       if (weather) detail += context.weather.status === 'FRESH' ? ` Weather: ${context.weather.temperature_c}°C, provider ${context.weather.source}, reported ${context.weather.valid_at}.` : ` Weather: ${context.weather.status.toLowerCase().replaceAll('_',' ')}.`;
       if(context.ranking_rule_count) detail+=' Your temporary cuisine rule applies only when its context is current.';
@@ -2337,8 +2382,11 @@ function providerLabel(provider) {
         const license=node('a',' (CC BY 4.0)');license.href='https://creativecommons.org/licenses/by/4.0/';
         license.target='_blank';license.rel='noopener noreferrer';$('context-result').append(license);
       }
-    } catch (error) { $('context-result').textContent='Context is unavailable. You can continue ordering.'; }
-    finally {contextSubmit.disabled=false;$('context-withdraw').disabled=false;}
+    } catch (error) {
+      if(generation===contextGeneration)$('context-result').textContent='Context is unavailable. You can continue ordering.';
+    } finally {
+      if(generation===contextGeneration){contextSubmit.disabled=false;contextWithdraw.disabled=false;contextLocation.disabled=false;}
+    }
   });
   let groupState=null, groupScope=null, groupInviteId=null;
   let invitationStorage=null;
@@ -2933,34 +2981,34 @@ function providerLabel(provider) {
   }
   $('group-create').onclick=async()=>{try{const g=await post('groups',{});await showGroup(g.group_id);$('group-status').textContent='Group created. Save the group reference to return.';}catch(_){$('group-status').textContent='Sign in to create a group.';}};
   $('group-load').onclick=async()=>{try{await showGroup($('group-id').value.trim());$('group-status').textContent='Group opened.';}catch(error){$('group-status').textContent=error.message;}};
-  let groupTrackingStream=null, groupTrackingTimer=null, groupTrackingGeneration=0, groupTrackingStatus=null;
+  let closeGroupTracking=null, groupTrackingStatus=null;
   function stopGroupTracking(){
-    groupTrackingGeneration++; if(groupTrackingStream)groupTrackingStream.close();groupTrackingStream=null;
-    clearTimeout(groupTrackingTimer);groupTrackingTimer=null;
+    closeGroupTracking?.();closeGroupTracking=null;
     groupTrackingStatus=null;
   }
   function watchGroupOrder(url, status, scope, extract, onStatus=()=>{}){
     if(groupTrackingStatus && groupTrackingStatus!==status && groupTrackingStatus.isConnected)
       groupTrackingStatus.textContent='Tracking paused. Select Track this order to resume.';
-    stopGroupTracking();groupTrackingStatus=status;const generation=groupTrackingGeneration;
-    const active=()=>generation===groupTrackingGeneration && scope===currentCartScope && status.isConnected;
-    let requestSequence=0;
-    const refresh=async()=>{if(!active())return;const sequence=++requestSequence;try{
-      const response=await fetch(url,{cache:'no-store'});if(!response.ok)throw Error();
-      const result=await response.json(), value=extract(result);
-      if(!active() || sequence!==requestSequence || typeof value!=='string')return;
-      status.textContent=`Simulated order: ${value}. No payment or delivery.`;onStatus(result);
-      if(['CANCELLED','DELIVERED'].includes(value))stopGroupTracking();
-    }catch(_){if(active() && sequence===requestSequence)status.textContent='Group status unavailable. Checking again shortly.';}};
-    const poll=async()=>{await refresh();if(active()){clearTimeout(groupTrackingTimer);groupTrackingTimer=setTimeout(poll,10000);}};
-    if(typeof EventSource==='undefined'){poll();return;}
-    groupTrackingStream=new EventSource(url+'/events');
-    groupTrackingStream.addEventListener('status',event=>{if(!active()){if(generation===groupTrackingGeneration)stopGroupTracking();return;}try{
-      const value=JSON.parse(event.data);if(typeof value.state!=='string')throw Error();
-      clearTimeout(groupTrackingTimer);groupTrackingTimer=null;void poll();
-    }catch(_){if(active())status.textContent='Group status unavailable.';}});
-    groupTrackingStream.onerror=()=>{if(!active()){if(generation===groupTrackingGeneration)stopGroupTracking();return;}
-      if(!groupTrackingTimer){status.textContent='Live updates unavailable. Checking status automatically.';poll();}};
+    stopGroupTracking();groupTrackingStatus=status;
+    function showState(value){status.textContent=`Simulated order: ${value}. No payment or delivery.`;}
+    closeGroupTracking=window.watchTwiggyGroupTracking({
+      events:typeof EventSource==='undefined' ? null : new EventSource(url+'/events'),
+      isActive:()=>scope===currentCartScope && status.isConnected,
+      async read(signal){
+        const response=await fetch(url,{cache:'no-store',signal});
+        if(!response.ok)throw Error();
+        return response.json();
+      },
+      onPush:showState,
+      onSnapshot(result){
+        const value=extract(result);
+        if(typeof value!=='string')throw Error();
+        showState(value);onStatus(result);
+        if(value==='CANCELLED' || value==='DELIVERED')stopGroupTracking();
+      },
+      onFallback(){status.textContent='Live updates unavailable. Checking status automatically.';},
+      onUnavailable(){status.textContent='Group status unavailable. Checking again shortly.';}
+    });
   }
   window.addEventListener('pagehide',stopGroupTracking);
   $('group-orders').onclick=async()=>{stopGroupTracking();const root=$('group-order-results');root.replaceChildren();try{

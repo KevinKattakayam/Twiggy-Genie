@@ -6,7 +6,7 @@
 })(typeof globalThis === 'object' ? globalThis : this, async function readTwiggyChatStream(stream, onEvent) {
   'use strict';
   if (!stream || typeof stream.getReader !== 'function') throw Error('Chat response has no stream');
-  const reader=stream.getReader(), decoder=new TextDecoder();
+  const reader=stream.getReader(), decoder=new TextDecoder('utf-8',{fatal:true});
   let buffer='', completed=false, applicationError=false;
   const MAX_BUFFER=1024*1024;
   async function frame(block) {
@@ -43,5 +43,10 @@
     if (!completed) throw Error('Chat stream ended before completion');
     if (buffer.trim()) throw Error('Unexpected incomplete chat event');
     return {applicationError};
+  } catch(error) {
+    // Stop consuming after framing, decoding or presentation failure.
+    // The caller still refreshes the authoritative cart independently.
+    await reader.cancel().catch(()=>{});
+    throw error;
   } finally { reader.releaseLock(); }
 });

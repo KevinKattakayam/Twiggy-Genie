@@ -140,7 +140,7 @@ class ContextualQuantityHTTPTest(unittest.TestCase):
                         self.assertEqual(customer.post('/api/genie/cart',json={'dish_id':dish,'quantity':1}).json()['result']['status'],'OK')
                     response=customer.post('/api/genie/chat',json={'message':'set Golden Lentil Millet to two'})
                     self.assertIn('Updated',response.text)
-                    response=customer.post('/api/genie/chat',json={'message':'make it three'})
+                    response=customer.post('/api/genie/chat',json={'message':'इसे तीन कर दो।'})
                     self.assertIn('Updated',response.text)
                     current=customer.get('/api/genie/state').json()['cart']
                     self.assertEqual({item['dish_id']:item['quantity'] for item in current['items']},{'ck-103':3,'ck-105':1})

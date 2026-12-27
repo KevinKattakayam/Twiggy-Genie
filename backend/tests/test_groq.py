@@ -96,6 +96,10 @@ class GroqTest(unittest.IsolatedAsyncioTestCase):
         for name,response in (
             ('rate',httpx.Response(429,headers={'retry-after':'30'})),
             ('partial',httpx.Response(200,stream=Pieces([frame({},'length')]))),
+            ('no_journal',httpx.Response(200,stream=Pieces([
+                frame({},'length'),
+                b'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}\n\n',
+                b'data: [DONE]\n\n']))),
             ('visible',httpx.Response(200,stream=Pieces([
                 frame({'content':'A provisional answer with detail. '*10}),
                 frame({},'length'),
@@ -501,7 +505,9 @@ class GroqTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(expected=expected):
                 events, requests, _ = await self.run_turn([response])
                 self.assertEqual(len(requests), 1)
-                self.assertIn(expected, events[0][1]['message'])
+                errors = [data['message'] for kind, data in events if kind == 'error']
+                self.assertEqual(len(errors), 1)
+                self.assertIn(expected, errors[0])
                 self.assertNotIn('private-upstream-detail', str(events))
         with patch.object(groq, 'authentication_failed', False):
             rejected, requests, _ = await self.run_turn([httpx.Response(401)])
@@ -632,18 +638,23 @@ class GroqTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Your cart was updated', text)
 
     async def test_retry_after_is_bounded_and_does_not_retry(self):
-        for header, expected, forbidden in [
-            ('45', 'waiting 45 seconds', None),
-            ('untrusted private detail', 'Wait and review', 'untrusted private detail'),
-            ('999999999999999999999', 'Wait and review', '999999999999999999999'),
+        for header, delay, expected in [
+            ('45', 45, 'waiting 45 seconds'),
+            ('untrusted private detail', None, 'Wait and review'),
+            ('999999999999999999999', None, 'Wait and review'),
         ]:
             events, requests, _ = await self.run_turn([
                 httpx.Response(429, headers={'Retry-After': header})
             ])
             self.assertEqual(len(requests), 1)
-            self.assertIn(expected, events[0][1]['message'])
-            if forbidden:
-                self.assertNotIn(forbidden, str(events))
+            self.assertEqual([data for kind, data in events if kind == 'provider_limitation'], [
+                {'provider': 'groq', 'reason': 'rate_limit_or_quota', 'retry_after_seconds': delay},
+            ])
+            errors = [data['message'] for kind, data in events if kind == 'error']
+            self.assertEqual(len(errors), 1)
+            self.assertIn(expected, errors[0])
+            if delay is None:
+                self.assertNotIn(header, str(events))
 
     async def test_model_ambiguous_edit_stops_and_keeps_clarification(self):
         cart = {'status':'OK', 'data':{'cart_version':4, 'items':[

@@ -1,9 +1,19 @@
 import unittest
 from backend.food_continuation import extract, unambiguous
-from backend.food_continuation import extract_constrained_discovery
+from backend.food_continuation import extract_constrained_discovery, portion_answer
 
 
 class FoodContinuationTest(unittest.TestCase):
+    def test_named_browse_and_explicit_portion_answer(self):
+        scope=extract_constrained_discovery('Show Sea Garden Noodles for three people.')
+        self.assertEqual((scope.food_query,scope.quantity),('Sea Garden Noodles',3))
+        self.assertEqual(portion_answer('I mean three portions.'),3)
+        for message in ('three', 'I mean three portions if available.', 'not three portions'):
+            self.assertIsNone(portion_answer(message))
+        for message in ('Sea Garden Noodles without soy for three',
+                        'Add Sea Garden Noodles for three', 'Sea Garden Noodles for 21'):
+            self.assertIsNone(extract_constrained_discovery(message))
+
     def test_broad_diet_discovery_does_not_search_for_the_word_dishes(self):
         for message in ('Show Jain dishes','Find vegetarian food','search for veg options'):
             with self.subTest(message=message):

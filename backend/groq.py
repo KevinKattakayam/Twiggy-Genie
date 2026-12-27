@@ -35,7 +35,29 @@ async def _bounded_stream_lines(response):
             yield line.rstrip('\r')
         if len(buffer)>262144:raise ValueError('Stream frame too large')
     buffer+=decoder.decode(b'',final=True)
-    if buffer:yield buffer.rstrip('\r')
+    if buffer:raise ValueError('Unterminated stream line')
+
+
+async def _bounded_stream_frames(response):
+    """Decode complete SSE frames, including multiline data and comments."""
+    data = []
+    frame_size = 0
+    async for line in _bounded_stream_lines(response):
+        if not line:
+            if data:
+                yield '\n'.join(data)
+            data.clear()
+            frame_size = 0
+        elif line.startswith('data:'):
+            value = line[5:].removeprefix(' ')
+            frame_size += len(value) + 1
+            if frame_size > 262144:
+                raise ValueError('Stream frame too large')
+            data.append(value)
+        elif not line.startswith((':', 'event:', 'id:', 'retry:')):
+            raise ValueError('Invalid stream field')
+    if data:
+        raise ValueError('Unterminated stream frame')
 
 
 async def complete_stream(http, key, model, messages, tools, on_text):
@@ -67,10 +89,8 @@ async def complete_stream(http, key, model, messages, tools, on_text):
                     raise GroqError('Groq could not complete the request. Check the cart before retrying.',
                                     classification=category,http_status=response.status_code,code=code,retry_after_seconds=retry)
                 stage='framing'
-                async for line in _bounded_stream_lines(response):
-                    if not line or line.startswith(':'):continue
-                    if not line.startswith('data:'):raise ValueError('Invalid stream frame')
-                    raw=line[5:].strip()
+                async for raw in _bounded_stream_frames(response):
+                    raw=raw.strip()
                     if raw=='[DONE]':done=True;break
                     size+=len(raw);frame_bytes+=len(raw.encode('utf-8'));frame_count+=1
                     stage='frame_size'
@@ -88,15 +108,19 @@ async def complete_stream(http, key, model, messages, tools, on_text):
                         continue
                     choice=choices[0]
                     if not isinstance(choice,dict) or choice.get('index',0)!=0:raise ValueError('Invalid choice')
-                    delta=choice.get('delta') or {}
+                    delta=choice.get('delta')
+                    if delta is None:delta={}
                     if not isinstance(delta,dict) or delta.get('role','assistant') not in (None,'assistant'):raise ValueError('Invalid delta')
+                    if reason is not None and (delta or choice.get('finish_reason') is not None):
+                        raise ValueError('Choice continued after finish')
                     fragment=delta.get('content')
                     if fragment is not None:
                         if not isinstance(fragment,str):raise ValueError('Invalid text')
                         text_parts.append(fragment)
                         await on_text(fragment)
                     stage='tool_fragments'
-                    fragments=delta.get('tool_calls') or []
+                    fragments=delta.get('tool_calls')
+                    if fragments is None:fragments=[]
                     if not isinstance(fragments,list):raise ValueError('Invalid tool calls')
                     for part in fragments:
                         if not isinstance(part,dict) or type(part.get('index')) is not int or not 0<=part['index']<MAX_TOOL_CALLS:raise ValueError('Invalid tool index')
@@ -107,7 +131,8 @@ async def complete_stream(http, key, model, messages, tools, on_text):
                         if part.get('type') is not None:
                             if part['type']!='function' or item['type'] not in (None,'function'):raise ValueError('Invalid tool type')
                             item['type']='function'
-                        fn=part.get('function') or {}
+                        fn=part.get('function')
+                        if fn is None:fn={}
                         if not isinstance(fn,dict):raise ValueError('Invalid function')
                         for field in ('name','arguments'):
                             if fn.get(field) is not None:
@@ -115,7 +140,6 @@ async def complete_stream(http, key, model, messages, tools, on_text):
                                 item[field]+=fn[field]
                     stage='finish'
                     if choice.get('finish_reason') is not None:
-                        if reason is not None:raise ValueError('Duplicate finish')
                         reason=choice['finish_reason']
                     stage='framing'
         stage='terminal'
@@ -124,7 +148,8 @@ async def complete_stream(http, key, model, messages, tools, on_text):
         if bool(calls)!=(reason=='tool_calls') or sorted(calls)!=list(range(len(calls))):raise ValueError('Invalid finish')
         normalized=[];seen=set()
         stage='tool_arguments'
-        for item in calls.values():
+        for index in range(len(calls)):
+            item=calls[index]
             args=json.loads(item['arguments'])
             if (not item['id'] or item['id'] in seen or item['type']!='function' or not item['name'] or not isinstance(args,dict)):
                 raise ValueError('Incomplete tool call')

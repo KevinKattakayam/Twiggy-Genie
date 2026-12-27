@@ -121,6 +121,31 @@ journey. A run without a plan is a diagnostic: cases lacking independently
 verified completion remain indeterminate and must not be counted as passes.
 The wrapper does not prove model quota, free billing, or official scoring.
 
+The connected runner also works in a clean Python 3.12 virtual environment
+installed from `requirements.lock`. Use the same reviewed source and locked
+environment for the entire run. Load the private Groq configuration in the
+shell that starts the runner. Set `PYTHON` to the locked interpreter,
+`CASE_ID` and `PRIVATE_PLAN` to a reviewed sample case and its scenario plan,
+and `PACE_SECONDS` to the interval appropriate for the account's current limits.
+
+```sh
+umask 077
+run_dir=$(mktemp -d)
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+"$PYTHON" -m tools.check_locked_dependencies
+sha256sum -c source-manifest.sha256 --quiet
+manifest=$(sha256sum source-manifest.sha256 | cut -d ' ' -f 1)
+"$PYTHON" -m evals.organizer_journeys "$ORGANIZER_ARCHIVE" \
+  --output "$run_dir/results" --provider groq --confirm-free-tier \
+  --expected-manifest-sha256 "$manifest" --limit 1 --case-id "$CASE_ID" \
+  --pace "$PACE_SECONDS" --profile-budget "$EVALUATION_PROFILE_BUDGET_RUPEES" \
+  --plan "$PRIVATE_PLAN" --capture-private-questions --capture-private-observations
+```
+
+Read `summary.json` and the owner-only `cases.jsonl` together. Raw observation
+capture is optional and can include customer-visible text and catalog evidence.
+Keep the archive, plan, database and run output outside the source tree.
+
 For a previously reviewed subset, repeat `--case-id ID` on the evaluator; the
 requested IDs must be unique source IDs and their count must not exceed
 `--limit`. The guarded wrapper accepts the same selection as whitespace-separated

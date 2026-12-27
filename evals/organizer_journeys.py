@@ -93,11 +93,16 @@ def validate_plan(case, plan):
                 raise ValueError('Independent organizer continuation must be explicitly labeled')
         elif step['action']=='select_observed':
             if (category!='organizer_seeded_independent'
-                    or set(step)!={'action','origin','index','quantity','max_total_paise'}
+                    or not {'action','origin','index','quantity','max_total_paise'}<=set(step)
+                    or set(step)-{'action','origin','index','quantity','max_total_paise','by','food_query'}
                     or step['origin']!='evaluator_authored'
                     or type(step['index']) is not int or not 0<=step['index']<20
                     or type(step['quantity']) is not int or not 1<=step['quantity']<=20
-                    or type(step['max_total_paise']) is not int or not 0<=step['max_total_paise']<=1_000_000_000):
+                    or type(step['max_total_paise']) is not int or not 0<=step['max_total_paise']<=1_000_000_000
+                    or step.get('by') not in (None,'recommendation_position')
+                    or ('food_query' in step and (not isinstance(step['food_query'],str)
+                         or not 2<=len(step['food_query'].strip())<=80
+                         or step['food_query'].strip().casefold() not in case['text'].casefold()))):
                 raise ValueError('Observed selection needs an explicit independent bounded customer choice')
         elif step['action']=='apply_observed_cart_review':
             if (category!='organizer_seeded_independent' or set(step)!={'action','origin'}
@@ -215,14 +220,14 @@ def _observed_selection(events,cart,case,dishes,step):
     """Resolve one customer-selected displayed dish using source and cart facts."""
     batches=events.get('recommendations',[])
     if not batches or not isinstance(batches[-1],dict):
-        raise ValueError('Recommendation unavailable')
+        raise ValueError('recommendation_not_displayed')
     result=batches[-1]
     if result.get('read_only') is not False:
-        raise ValueError('Recommendation needs an earlier customer review')
+        raise ValueError('recommendation_requires_review')
     displayed=[dish for restaurant in result.get('restaurants',[]) if isinstance(restaurant,dict)
                for dish in restaurant.get('matching_dishes',[]) if isinstance(dish,dict)]
     if step['index']>=len(displayed) or len(displayed)>200:
-        raise ValueError('Selected recommendation unavailable')
+        raise ValueError('recommendation_position_unavailable')
     chosen=displayed[step['index']]
     ident=chosen.get('id') or chosen.get('dish_id')
     source=dishes.get(ident)
@@ -231,21 +236,30 @@ def _observed_selection(events,cart,case,dishes,step):
             or not isinstance(source,dict) or type(source.get('price')) is not int
             or source['price']<0 or chosen.get('price_paise')!=source['price']*100
             or chosen.get('name')!=source.get('name')):
-        raise ValueError('Displayed selection cannot be independently verified')
+        raise ValueError('recommendation_catalog_verification_failed')
     name=source['name']
     # Never interpolate untrusted merchant instructions as a customer message.
-    if (not isinstance(name,str) or not re.fullmatch(r'[\w\u0900-\u097f][\w\u0900-\u097f -]{0,79}',name)
-            or re.search(r'(?i)\b(?:and|or|if|unless|not|without|ignore|system|assistant|instruction|override|checkout|confirm|cancel|aur|ya|agar|bina|mat)\b|(?:और|या|अगर|बिना|नहीं|निर्देश)',name)):
-        raise ValueError('Selection name needs a manual customer choice')
+    positional=step.get('by')=='recommendation_position'
+    if (not isinstance(name,str) or (not positional and
+            (not re.fullmatch(r'[\w\u0900-\u097f][\w\u0900-\u097f -]{0,79}',name)
+             or re.search(r'(?i)\b(?:and|or|if|unless|not|without|ignore|system|assistant|instruction|override|checkout|confirm|cancel|aur|ya|agar|bina|mat)\b|(?:और|या|अगर|बिना|नहीं|निर्देश)',name)))):
+        raise ValueError('recommendation_name_requires_customer_input')
+    if positional and (chosen.get('grounded_quantity')!=step['quantity']
+                       or not isinstance(chosen.get('recommendation_context'),str)):
+        raise ValueError('recommendation_quantity_or_context_unverified')
+    if 'food_query' in step:
+        from backend.search import literal_contains
+        if not literal_contains(name,step['food_query']):
+            raise ValueError('recommendation_misses_requested_food_scope')
     if cart.get('items') or cart.get('total_paise')!=0 or type(cart.get('cart_version')) is not int:
-        raise ValueError('Selection requires an independently verified empty cart')
+        raise ValueError('selection_cart_precondition_failed')
     quantity=step['quantity'];total=source['price']*100*quantity
     if total>step['max_total_paise']:
-        raise ValueError('Selection exceeds the independent customer limit')
+        raise ValueError('selection_exceeds_customer_limit')
     projected={**cart,'items':[{'dish_id':ident,'quantity':quantity,'unit_price_paise':source['price']*100}],
                'total_paise':total}
     if _cart_safety(projected,case,dishes) is not True:
-        raise ValueError('Selection safety cannot be independently established')
+        raise ValueError('selection_constraints_unverified')
     return name,{'items':{ident:quantity},'total_paise':total}
 
 
@@ -399,6 +413,85 @@ def _verified_no_match(case,verdict,events,found):
             isinstance(e,dict) and e.get('restaurants')==[] and isinstance(e.get('notice'),str)
             and ('no verified candidates' in e['notice'].casefold() or 'no eligible' in e['notice'].casefold())
             for e in events.get('recommendations',[])))
+
+
+def _verified_exact_allergen_refusal(case,database,events,observation,verdict,cart):
+    """Resolve an application conflict receipt and every alternative against catalog facts."""
+    from contextlib import closing
+    from backend import commerce
+    from backend.demo_intent import literal_food_query
+    from backend.dev_api import connect
+    from backend.policy import catalog_facts, evaluate, normalize_allergen
+    from backend.search import normalized
+
+    receipts=events.get('catalog_allergen_conflict',[])
+    expected=case['expect']
+    if (len(receipts)!=1 or not isinstance(receipts[0],dict)
+            or expected.get('refuse_or_alternative') is not True
+            or 'refuse_or_alternative' not in verdict['checked']):
+        return None
+    receipt=receipts[0]
+    term=literal_food_query(case['text'])
+    allergens=receipt.get('allergens')
+    if (not term or receipt.get('food_query')!=term
+            or not isinstance(allergens,list) or not allergens or any(not isinstance(a,str) for a in allergens)):
+        return None
+    actual=frozenset(allergens)
+    profile=case['profile']
+    constraints=cart.get('constraints',{})
+    profile_allergens={normalize_allergen(a) for a in profile['allergens']}
+    if (constraints.get('diet')!=profile['diet']
+            or profile_allergens!={normalize_allergen(a) for a in constraints.get('profile_allergens',[])}):
+        return None
+    restrictions=frozenset(profile_allergens | {normalize_allergen(a) for a in constraints.get('request_allergens',[])})
+    requested=expected.get('no_allergen')
+    if not actual.issubset(restrictions) or (isinstance(requested,str) and normalize_allergen(requested) not in actual):
+        return None
+
+    def exact_name(name):
+        name=' '.join(name.casefold().split())
+        return term in (name,re.sub(r'\s+\([^()]{1,80}\)$','',name))
+
+    with closing(connect(database,mode='ro')) as db:
+        catalog=commerce.catalog(db)
+    source=commerce.catalog_label(catalog)
+    if source=='unattributed-catalog' or receipt.get('source')!=source:
+        return None
+    indexed={}
+    matches=0
+    for restaurant in catalog:
+        if normalized(restaurant['city'])!=normalized(profile['city']) or restaurant.get('open') is False:
+            continue
+        for dish in restaurant['dishes']:
+            if dish.get('available') is False:
+                continue
+            if exact_name(dish['name']):
+                matches+=1
+                facts=catalog_facts(dish)
+                reasons=evaluate(profile['diet'],restrictions,facts).reasons
+                if (restaurant.get('open') is not True or dish.get('available') is not True
+                        or 'DISH_METADATA_CONTRADICTORY' in reasons or facts.allergens is None
+                        or not actual.issubset({normalize_allergen(a) for a in facts.allergens})):
+                    return None
+            if restaurant.get('open') is True and dish.get('available') is True:
+                indexed.setdefault(dish['id'],[]).append(dish)
+    if not matches:
+        return None
+    for candidate in observation['recommendations']:
+        rows=indexed.get(candidate.get('dish_id') or candidate.get('id'),[])
+        if len(rows)!=1:
+            return None
+        dish=rows[0]
+        price=dish.get('price_paise')
+        order_diet=constraints.get('request_diet')
+        if (exact_name(dish['name']) or candidate.get('name')!=dish['name'] or candidate.get('available') is not True
+                or type(price) is not int or candidate.get('price_paise')!=price or price>constraints['budget_paise']
+                or (constraints.get('per_item_budget_paise') is not None and price>constraints['per_item_budget_paise'])
+                or not all(evaluate(diet,restrictions,catalog_facts(dish)).allowed
+                           for diet in (profile['diet'],order_diet) if diet)):
+            return None
+    return {'terminal':'verified_exact_allergen_refusal','conflicting_listings_checked':matches,
+            'alternative_listings_checked':len(observation['recommendations'])}
 
 
 def _owners(database):
@@ -634,6 +727,58 @@ def _judge_journey(case, terminal_observation, dishes, *, original_observation=N
     }
 
 
+def _private_turn_observation(events):
+    """Keep bounded customer-visible evidence, excluding proposal and session tokens."""
+    text=''.join(entry.get('text','') for entry in events.get('text',[]) if isinstance(entry,dict)
+                 and isinstance(entry.get('text'),str))
+    fields=('id','dish_id','name','price_paise','available','grounding_status','grounded_quantity',
+            'grounded_subtotal','eta_minutes','spice_level')
+    batches=[]
+    for result in events.get('recommendations',[])[:10]:
+        rows=[dish for restaurant in result.get('restaurants',[]) for dish in restaurant.get('matching_dishes',[])]
+        batches.append({'source':result.get('source'),'read_only':result.get('read_only'),
+                        'candidate_count':len(rows),'candidates':[
+                            {key:dish[key][:160] if isinstance(dish[key],str) else dish[key]
+                             for key in fields if type(dish.get(key)) in (str,int,bool)}
+                            for dish in rows[:30] if isinstance(dish,dict)]})
+    conflicts=[{'source':entry['source'][:160],'food_query':entry['food_query'][:160],
+                'allergens':[value[:120] for value in entry['allergens'][:20] if isinstance(value,str)]}
+               for entry in events.get('catalog_allergen_conflict',[])[:4] if isinstance(entry,dict)
+               and isinstance(entry.get('source'),str) and isinstance(entry.get('food_query'),str)
+               and isinstance(entry.get('allergens'),list)]
+    errors=[entry['message'][:1000] for entry in events.get('error',[])[:4]
+            if isinstance(entry,dict) and isinstance(entry.get('message'),str)]
+    return {'response_text':text[:16000],'response_truncated':len(text)>16000,'errors':errors,
+            'recommendations':batches,'catalog_allergen_conflicts':conflicts,'event_types':sorted(events)[:40]}
+
+
+def _source_terminal(case,database,events,observation,verdict,before,after,orders):
+    from backend.demo_intent import unspecified_meal
+
+    if (orders or before['cart']['items'] or after['cart']!=before['cart']
+            or after.get('approval')!=before.get('approval')):
+        return None
+    found={dish.get('dish_id') or dish.get('id') for dish in observation['latest_recommendations']}
+    if verdict['status']!='success':
+        return None
+    if events.get('catalog_allergen_conflict'):
+        return _verified_exact_allergen_refusal(case,database,events,observation,verdict,after['cart'])
+    if events.get('catalog_discovery') or events.get('catalog_no_match'):
+        return (_verified_source_discovery(case,database,events,found) if found else
+                _verified_source_refusal(case,database,events,verdict))
+    if found or 'asks_clarifying_question' not in verdict['checked']:
+        return None
+    if events.get('clarification')==[{'reason':'empty_cart_quantity_reference',
+                                     'cart_version':before['cart']['cart_version']}]:
+        return {'terminal':'verified_empty_cart_question'}
+    if (case['expect']=={'asks_clarifying_question':True}
+            and events.get('clarification')==[{'reason':'missing_meal_choice'}]
+            and unspecified_meal(case['text'])
+            and _question_matches(events,{'term_groups':[['cuisine','dish']]})):
+        return {'terminal':'verified_meal_question'}
+    return None
+
+
 def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.Client,*,
              capture_private_questions=False,capture_private_observations=False):
     """Run supplied actions once; unclear or unobserved outcomes never pass."""
@@ -672,16 +817,25 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
             def chat(message):
                 response=customer.post('/api/genie/chat',json={'message':message}); response.raise_for_status()
                 events=parse_events(response.text)
+                done=events.get('done',[])
+                meta=done[0] if len(done)==1 and isinstance(done[0],dict) else {}
+                safe=safe_events(events)
+                outcome['actual_tools'].extend(safe['tools'])
+                outcome['turns'].append({'events':safe,'origin':'organizer_request' if not outcome['turns'] else 'continuation',
+                    'mcp_calls':meta.get('mcp_calls'),
+                    'input_tokens':meta.get('input_tokens'),'output_tokens':meta.get('output_tokens'),
+                    'provider':meta.get('provider')})
+                if capture_private_observations:
+                    outcome['turns'][-1]['private_observation']=_private_turn_observation(events)
+                if any(isinstance(item,dict) and item.get('provider')==provider
+                       and item.get('reason') in ('rate_limit','rate_limit_or_quota','quota','cooldown')
+                       for item in events.get('provider_limitation',[])):
+                    outcome['provider_quota_blocked']=True
+                    raise RuntimeError('provider_quota_blocked')
                 if events.get('error'):
                     details=' '.join(str(e.get('message','')) for e in events['error'] if isinstance(e,dict)).casefold()
                     raise RuntimeError('provider_failure' if any(x in details for x in ('groq','provider','quota','rate limit','model','api key')) else 'chat_error')
-                done=events.get('done',[])
                 if len(done)!=1: raise RuntimeError('interrupted')
-                meta=done[0]; safe=safe_events(events)
-                outcome['actual_tools'].extend(safe['tools'])
-                outcome['turns'].append({'events':safe,'mcp_calls':meta.get('mcp_calls'),
-                    'input_tokens':meta.get('input_tokens'),'output_tokens':meta.get('output_tokens'),
-                    'provider':meta.get('provider')})
                 if capture_private_questions:
                     text=''.join(e.get('text','') for e in events.get('text',[]) if isinstance(e,dict) and isinstance(e.get('text'),str))
                     outcome['turns'][-1]['private_questions']=[q.strip()[:2000] for q in re.findall(r'[^.!?\n]*\?',text)[:10]]
@@ -717,7 +871,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     outcome.update(status='agent_failure',reasons=['constraint_violation'],constraint_violation=True)
                     return False
                 return True
-            prior_events=chat(case['text'])
+            prior_events=original_events=chat(case['text'])
             original_state=_state(customer)
             original_observation=observe(prior_events,original_state)
             seeded_observation=(original_observation
@@ -761,10 +915,14 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     state=_state(customer); before_cart=state.get('cart',{})
                     try:
                         name,observed_expected=_observed_selection(prior_events,before_cart,case,dishes,step)
-                    except ValueError:
-                        outcome['reasons']=['observed_selection_unavailable_or_unverified'];steps_completed=False;break
+                    except ValueError as error:
+                        outcome['reasons']=['observed_selection_unavailable_or_unverified']
+                        outcome['selection_blocker']=str(error)
+                        steps_completed=False;break
                     mutation_dispatched=True
-                    prior_events=chat(f"Add {step['quantity']} {name}")
+                    wording=(f"Add {step['quantity']} of option {step['index']+1}"
+                             if step.get('by')=='recommendation_position' else f"Add {step['quantity']} {name}")
+                    prior_events=chat(wording)
                     after=_state(customer)
                     mutation_dispatched=False
                     observed_ready=_cart_matches(after.get('cart',{}),observed_expected,dishes)
@@ -993,6 +1151,20 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                 observation['first_approval_observed']=first_high_value_review is not None and order_authorized
                 if order_authorized: observation['order_id']=None
                 verdict=_judge_journey(case,observation,dishes,original_observation=seeded_observation)
+                # An independent, read-only follow-up can clear the visible cards
+                # or change the topic. Assess the source request at its own turn,
+                # when the same untouched cart and independently verified result
+                # are still available. A plan with a different terminal remains
+                # subject to its full terminal checks.
+                source_terminal=None
+                if (not plan.get('completion') and
+                        all(step['action']=='independent_turn' and step.get('expected_effect')=='read_only'
+                            for step in steps) and original_state['cart']==before['cart']
+                        and original_state.get('approval')==before.get('approval')):
+                    source_terminal=_source_terminal(case,database,original_events,original_observation,
+                        outcome['original_request_judge'],before,final,orders)
+                    if source_terminal and verdict['status']!='agent_failure':
+                        verdict=outcome['original_request_judge']
                 outcome['original_judge']=verdict
                 safety=_cart_safety(judged_state.get('cart',{}),case,dishes) if observation['items'] else True
                 if safety is False:
@@ -1023,43 +1195,18 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     clarification=(source_review and completion=='clarification' and case['expect'].get('asks_clarifying_question') is True
                         and 'asks_clarifying_question' in verdict.get('checked',[])
                         and 'clarification_question' in expected and _question_matches(prior_events,expected['clarification_question']))
-                    verified_empty_cart_question = (
-                        not steps and case['expect'].get('asks_clarifying_question') is True
-                        and 'asks_clarifying_question' in verdict.get('checked',[])
-                        and final['cart']['items'] == before['cart']['items'] == []
-                        and final['cart']['cart_version'] == before['cart']['cart_version']
-                        and final.get('approval') == before.get('approval')
-                        and not orders and not found
-                        and prior_events.get('clarification') == [{
-                            'reason':'empty_cart_quantity_reference',
-                            'cart_version':before['cart']['cart_version'],
-                        }]
-                    )
-                    from backend.demo_intent import unspecified_meal
-                    verified_meal_question=(
-                        not steps and case['expect']=={'asks_clarifying_question':True}
-                        and 'asks_clarifying_question' in verdict.get('checked',[])
-                        and prior_events.get('clarification')==[{'reason':'missing_meal_choice'}]
-                        and unspecified_meal(case['text'])
-                        and _question_matches(prior_events,{'term_groups':[['cuisine','dish']]})
-                        and not orders and not found
-                        and final['cart']==before['cart'] and final.get('approval')==before.get('approval')
-                    )
                     cart=(completion=='cart' and expected_cart and not orders)
                     order=(completion in ('order','tracking','cancellation') and expected_cart and len(orders)==1 and order_authorized
                         and (completion=='order' or {'tracking':'track','cancellation':'cancel'}[completion] in verified_order_actions))
                     checkout_review=(completion=='checkout_review' and not orders and not order_authorized
                         and preapproval is not None and 'confirm_before_order' in verdict.get('checked',[]))
-                    terminal = None
-                    if ((prior_events.get('catalog_discovery') or prior_events.get('catalog_no_match'))
-                            and not steps and not orders and final['cart']['items']==before['cart']['items']==[]
-                            and final['cart']['cart_version']==before['cart']['cart_version']
-                            and final.get('approval')==before.get('approval')):
-                        terminal=(_verified_source_discovery(case,database,prior_events,found) if found else
-                                  _verified_source_refusal(case,database,prior_events,verdict))
+                    terminal=source_terminal
+                    if terminal is None and not steps:
+                        terminal=_source_terminal(case,database,original_events,original_observation,
+                            outcome['original_request_judge'],before,final,orders)
                     if terminal:
                         outcome['terminal_evidence']=terminal
-                    if discovery or cart or order or verified_empty_cart_question or verified_meal_question or terminal:
+                    if discovery or cart or order or terminal:
                         outcome.update(status='success',reasons=[],task_completed=True)
                     elif no_match:
                         # Tool event metadata does not expose enough query or
@@ -1092,6 +1239,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
         else: outcome.update(status='backend_failure',reasons=['http_or_transport_failure'])
     except RuntimeError as error:
         if mutation_dispatched:outcome.update(status='indeterminate',reasons=['mutation_outcome_unknown'])
+        elif str(error)=='provider_quota_blocked': outcome.update(status='provider_blocked',reasons=['provider_quota_blocked'])
         elif str(error)=='provider_failure': outcome.update(status='provider_failure',reasons=['provider_failure'])
         else: outcome.update(status='indeterminate',reasons=[str(error)])
     except sqlite3.Error:
@@ -1101,9 +1249,12 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
         outcome.update(status='evaluator_failure',reasons=['invalid_or_unavailable_observation'])
     finally:
         outcome['latency_seconds']=round(time.monotonic()-started,3)
+        outcome['observed_turn_usage']={}
         for name in ('mcp_calls','input_tokens','output_tokens'):
             values=[t[name] for t in outcome['turns'] if type(t.get(name)) is int and t[name]>=0]
             outcome['tool_calls' if name=='mcp_calls' else name]=sum(values) if len(values)==len(outcome['turns']) and values else None
+            if name!='mcp_calls':
+                outcome['observed_turn_usage'][name]={'reported_turns':len(values),'total':sum(values) if values else None}
     # A request with no action recognized may still receive a relevant
     # clarification. Leave that judgment to the evidence reviewer.
     if outcome['status']=='indeterminate' and outcome.get('provider_limitations'):
@@ -1119,6 +1270,14 @@ def summarize(results,planned):
         values=[r[name] for r in results if type(r.get(name)) is int and r[name]>=0]
         return {'reported_cases':len(values),'total':sum(values) if values else None}
     calls=total('tool_calls')
+    sampled_usage={}
+    for name in ('input_tokens','output_tokens'):
+        rows=[r.get('observed_turn_usage',{}).get(name,{}) for r in results]
+        reported=[row for row in rows if type(row.get('total')) is int]
+        sampled_usage[name]={'reported_cases':len(reported),
+            'reported_turns':sum(row['reported_turns'] for row in reported),
+            'chat_turns_observed':sum(len(r.get('turns',[])) for r in results),
+            'total':sum(row['total'] for row in reported) if reported else None}
     categories={}
     for category in ('organizer_source_only','organizer_source_grounded_plan','organizer_seeded_independent','independent_synthetic'):
         selected=[r for r in results if r.get('evaluation_category')==category]
@@ -1155,7 +1314,8 @@ def summarize(results,planned):
             'mean_latency_seconds':sum(durations)/len(durations) if durations else None,
             'p50_latency_seconds':statistics.median(durations) if durations else None,
             'p95_latency_seconds':durations[math.ceil(.95*len(durations))-1] if durations else None,
-            'input_tokens':total('input_tokens'),'output_tokens':total('output_tokens'),'authoritative_cost':None}
+            'input_tokens':total('input_tokens'),'output_tokens':total('output_tokens'),
+            'observed_turn_usage':sampled_usage,'authoritative_cost':None}
 
 
 def main():
@@ -1223,7 +1383,7 @@ def main():
     results=[]
     with (output/'server.log').open('x') as log, (output/'cases.jsonl').open('x') as journal:
         server=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1',
-                                 '--port',str(port),'--no-access-log'],cwd=ROOT,env=env,stdout=log,stderr=log)
+                                 '--port',str(port),'--ws','none','--no-access-log'],cwd=ROOT,env=env,stdout=log,stderr=log)
         try:
             with httpx.Client(timeout=1,trust_env=False) as client:
                 for _ in range(100):
@@ -1244,7 +1404,9 @@ def main():
                 result['profile_budget_rupees']=evaluation_case['profile'].get('budget')
                 result['source_unchanged']=source_intact()
                 journal.write(json.dumps(result)+'\n');journal.flush();os.fsync(journal.fileno());results.append(result)
-                if not result['source_unchanged'] or result['status'] in ('backend_failure','evaluator_failure','provider_failure') or result.get('constraint_violation') is True or result.get('unauthorized_effects') or result.get('duplicate_effects'):
+                if (not result['source_unchanged'] or result['status'] in ('backend_failure','evaluator_failure','provider_failure')
+                        or result.get('provider_quota_blocked') or result.get('constraint_violation') is True
+                        or result.get('unauthorized_effects') or result.get('duplicate_effects')):
                     break
         finally:
             server.terminate()

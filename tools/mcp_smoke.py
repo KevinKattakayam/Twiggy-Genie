@@ -24,29 +24,46 @@ async def tool(session, name, arguments, expected='OK'):
 
 async def simulated_checkout(owner, stranger, restaurants):
     for restaurant in restaurants:
+        matching = {item['id']: item['price_paise'] for item in restaurant['matching_dishes']}
         menu = await tool(owner, 'get_menu', {'restaurant_id':restaurant['id']})
-        dish = next((item for item in menu['dishes'] if item['price_paise'] <= PROFILE['budget'] * 100), None)
+        dish = next((item for item in menu['dishes']
+                     if item['id'] in matching and matching[item['id']] == item['price_paise']
+                     and item['price_paise'] <= PROFILE['budget'] * 100), None)
         if dish is not None:
             break
     else:
         raise RuntimeError('No eligible smoke dish within the evaluator budget.')
 
     await tool(owner, 'add_to_cart', {'dish_id':dish['id']})
+    cart = await tool(owner, 'view_cart', {})
+    if (len(cart['items']) != 1 or cart['items'][0]['dish_id'] != dish['id']
+            or cart['items'][0]['quantity'] != 1 or cart['total_paise'] != dish['price_paise']):
+        raise RuntimeError('Owner cart does not match the verified menu selection.')
     if (await tool(stranger, 'view_cart', {}))['items']:
         raise RuntimeError('The second identity has a nonempty cart after the first identity edited theirs.')
     preview = await tool(owner, 'preview_order', {})
+    if preview['preview'] != cart:
+        raise RuntimeError('Checkout preview differs from the reviewed cart.')
     arguments = {'confirmation_id':preview['confirmation_id']}
     await tool(stranger, 'place_order', arguments, expected='REJECTED')
+    if preview['high_value_acknowledgement_required']:
+        await tool(owner, 'place_order', arguments, expected='REJECTED')
+        arguments = {**arguments, 'high_value_acknowledged_total_paise':cart['total_paise']}
     order = await tool(owner, 'place_order', arguments)
-    lookup = await tool(owner, 'track_order', arguments)
-    if lookup['order_id'] != order['order_id']:
-        raise RuntimeError('Owner confirmation lookup returned a different order.')
-    await tool(stranger, 'track_order', arguments, expected='NOT_FOUND')
+    if order.get('retry') or order.get('simulated') is not True or order.get('snapshot') != cart:
+        raise RuntimeError('Placement did not create the reviewed simulated order.')
+    confirmation = {'confirmation_id':preview['confirmation_id']}
+    order_ref = {'order_id':order['order_id']}
+    lookup = await tool(owner, 'track_order', confirmation)
+    if lookup['order_id'] != order['order_id'] or not lookup.get('timeline'):
+        raise RuntimeError('Owner confirmation lookup did not return the placed order and timeline.')
+    await tool(stranger, 'track_order', confirmation, expected='NOT_FOUND')
+    await tool(stranger, 'cancel_order', order_ref, expected='REJECTED')
     retry = await tool(owner, 'place_order', arguments)
     if not retry.get('retry') or retry['order_id'] != order['order_id']:
         raise RuntimeError('Placement retry returned a different order.')
-    cancelled = await tool(owner, 'cancel_order', {'order_id':order['order_id']})
-    if cancelled['state'] != 'CANCELLED':
+    cancelled = await tool(owner, 'cancel_order', order_ref)
+    if cancelled['state'] != 'CANCELLED' or (await tool(owner, 'track_order', order_ref))['state'] != 'CANCELLED':
         raise RuntimeError('Expected a cancelled simulated order.')
 
 
@@ -58,13 +75,27 @@ async def main(base, allow_http, checkout=False):
         raise ValueError('HTTPS is required, except for explicitly enabled loopback testing.')
     base = base.rstrip('/')
     async with httpx.AsyncClient(timeout=20, follow_redirects=False) as http:
+        ready = await http.get(base+'/ready')
+        ready.raise_for_status()
+        if ready.json().get('status') != 'ready':
+            raise RuntimeError('Application readiness was not confirmed.')
         tokens = []
+        user_ids = set()
         for _ in range(2):
             response = await http.post(base+'/api/eval/token',json=PROFILE)
             response.raise_for_status()
-            tokens.append(response.json()['token'])
-        if tokens[0] == tokens[1]:
-            raise RuntimeError('Evaluation tokens are not fresh.')
+            if response.status_code != 201 or response.headers.get('cache-control') != 'no-store':
+                raise RuntimeError('Unexpected evaluation token response.')
+            token = response.json()['token']
+            tokens.append(token)
+            authenticated = await http.get(base+'/api/profile', headers={'Authorization':'Bearer '+token})
+            authenticated.raise_for_status()
+            profile = authenticated.json()
+            if any(profile.get(key) != value for key, value in PROFILE.items()):
+                raise RuntimeError('Evaluation identity profile differs from the request.')
+            user_ids.add(profile['id'])
+        if tokens[0] == tokens[1] or len(user_ids) != 2:
+            raise RuntimeError('Evaluation identities are not fresh.')
         rejected = await http.post(base+'/mcp')
         if rejected.status_code not in (401,403):
             raise RuntimeError('Unauthenticated MCP request was not rejected.')
@@ -88,7 +119,7 @@ async def main(base, allow_http, checkout=False):
         restaurants = (await tool(sessions[0], 'search_restaurants', {}))['restaurants']
         if checkout:
             await simulated_checkout(*sessions, restaurants)
-    print('PASS: fresh tokens, unauthorized rejection, SDK discovery, schemas, and isolated empty carts.')
+    print('PASS: readiness, fresh eval identities, unauthorized rejection, SDK schemas, and isolated carts.')
     if checkout:
         print('PASS: simulated checkout, cross-user denial, owner lookup, idempotent retry, and cancellation.')
 

@@ -93,6 +93,7 @@ def issue(db_path, session, results, *, allow_selection=False, requirements=None
     session['recommendation_request_revision'] = request_revision
     context={'id':secrets.token_urlsafe(24), 'owner':session['uid'], 'created':now,
              'expires':now+TTL_SECONDS, 'fingerprint':fingerprint, 'intent_revision':revision,
+             'catalog_source':results.get('source'),
              'cart_version':conf['version'], 'candidates':found[:MAX_CANDIDATES],
              'requirements':requirements.model_dump() if requirements is not None else None,
              'request_state':request_state.model_dump() if request_state is not None else None,

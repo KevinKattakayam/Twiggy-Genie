@@ -168,6 +168,42 @@ test('Groq mode records on click and sends audio only when the user requests tra
   assert.deepEqual(instances,[]);
 });
 
+test('voice refuses an overlength append without dropping exclusions from the transcript',async t=>{
+  const groq=setupGroq({transcribe:async()=>({text:'three Jain wraps, without peanuts'})});
+  t.after(()=>groq.controller.dispose());
+  await tick();
+  const draft='x'.repeat(3980);
+  groq.elements.message.value=draft;
+  groq.elements.start.fire('click');
+  await tick();
+  groq.elements.stop.fire('click');
+  await tick();
+  assert.equal(groq.elements.message.value,draft);
+  assert.deepEqual(groq.elements.message.events,[]);
+  assert.match(groq.elements.status.textContent,/transcript will not fit/);
+
+  const browser=setup();
+  browser.elements.message.value=draft;
+  browser.elements.start.fire('click');
+  browser.instances[0].onresult({resultIndex:0,results:[result('three Jain wraps, without peanuts',true)]});
+  browser.instances[0].onend();
+  assert.equal(browser.elements.message.value,draft);
+  assert.deepEqual(browser.elements.message.events,[]);
+  assert.match(browser.elements.status.textContent,/transcript will not fit/);
+});
+
+test('multiline transcription preserves word boundaries in the chat composer',async t=>{
+  const {elements:e,controller}=setupGroq({transcribe:async()=>({text:'तीन wraps\r\nwithout peanuts'})});
+  t.after(()=>controller.dispose());
+  await tick();
+  e.start.fire('click');
+  await tick();
+  e.stop.fire('click');
+  await tick();
+  assert.equal(e.message.value,'तीन wraps without peanuts');
+  assert.deepEqual(e.message.events,['input']);
+});
+
 test('canceling permission or processing ignores late audio and leaves typed text editable',async t => {
   let settlePermission, settleTranscript;
   const signalList=[];

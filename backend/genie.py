@@ -1,7 +1,7 @@
 """Local Genie application: scoped sessions, real MCP client, explicit approvals."""
 import asyncio
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 from contextlib import closing
-from anyio import CapacityLimiter, to_thread
+from anyio import CancelScope, CapacityLimiter, to_thread
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -25,7 +25,7 @@ from backend.policy import catalog_facts, evaluate, normalize_allergen
 from backend.demo_intent import explicit_allergen_request, literal_cuisine_query, literal_food_query, literal_restaurant_query
 from backend import accounts, budget_intent, combined_request, commerce, contract_recovery, diagnostics, food_continuation, groq, meal_intent, order_change_intent, planning, proposals, recovery, workflow_routing, recommendation_assurance, recommendation_recomputation, request_store, request_intelligence, intent_graph
 from backend.dev_api import connect
-from backend import multilingual_draft
+from backend import chat_sse, multilingual_draft
 
 router = APIRouter(prefix='/api/genie')
 # Deliberately process-local: restart loses all sessions and pending approvals.
@@ -982,6 +982,24 @@ async def review_request_requirements(body: RequestRequirementsReview, request: 
         return public_data(result)
 
 
+def create_recommendation_selection(s, body, session_id):
+    checked=recommendation_assurance.verify(DB,s,{'context_id':body.context_id,
+              'candidate_ids':[body.candidate_id],'quantity':body.quantity})
+    ctx=s.get('recommendation_context') or {}
+    if (checked.get('status') != 'OK' or checked.get('read_only') or not ctx.get('request_id')
+            or checked.get('cart_version') != body.expected_cart_version
+            or not checked.get('candidates') or checked['candidates'][0].get('status') != 'VERIFIED'):
+        raise commerce.Rejected('This recommendation is no longer verified. Search again.')
+    scope=proposals.advance_scope(DB,s['uid'],session_id)
+    result=proposals.create(DB,s['uid'],'recommendation_selection',scope=scope,
+        expected_cart_version=body.expected_cart_version,expected_state_hash=ctx['fingerprint'],
+        recommendation={'candidate_id':body.candidate_id,'quantity':body.quantity,
+            'request_id':ctx['request_id'],'request_revision':ctx['draft_revision'],
+            'requirements':ctx['requirements'],'intent_revision':ctx['intent_revision']})
+    s['proposal_ids']={row['proposal_id'] for row in result['proposals']}
+    return public_data(result)
+
+
 @router.post('/recommendations/selection/review')
 async def review_recommendation_selection(body: RecommendationSelection, request: Request,
                                           x_twiggy_request: str | None = Header(default=None),
@@ -989,24 +1007,10 @@ async def review_recommendation_selection(body: RecommendationSelection, request
     guard(request,x_twiggy_request); s=session_for(twiggy_session)
     async with s['lock']:
         ensure_active(s); require_resolved(s)
-        checked=recommendation_assurance.verify(DB,s,{'context_id':body.context_id,
-                  'candidate_ids':[body.candidate_id],'quantity':body.quantity})
-        ctx=s.get('recommendation_context') or {}
-        if (checked.get('status') != 'OK' or checked.get('read_only') or not ctx.get('request_id')
-                or checked.get('cart_version') != body.expected_cart_version
-                or not checked.get('candidates') or checked['candidates'][0].get('status') != 'VERIFIED'):
-            raise HTTPException(409,'This recommendation is no longer verified. Search again.')
         try:
-            scope=proposals.advance_scope(DB,s['uid'],twiggy_session)
-            result=proposals.create(DB,s['uid'],'recommendation_selection',scope=scope,
-                expected_cart_version=body.expected_cart_version,expected_state_hash=ctx['fingerprint'],
-                recommendation={'candidate_id':body.candidate_id,'quantity':body.quantity,
-                    'request_id':ctx['request_id'],'request_revision':ctx['draft_revision'],
-                    'requirements':ctx['requirements'],'intent_revision':ctx['intent_revision']})
+            return create_recommendation_selection(s,body,twiggy_session)
         except (commerce.Rejected,ValueError,KeyError):
-            raise HTTPException(409,'The request or cart changed. Search again.') from None
-        s['proposal_ids']={row['proposal_id'] for row in result['proposals']}
-        return public_data(result)
+            raise HTTPException(409,'This recommendation or cart changed. Search again.') from None
 
 class Entry(BaseModel):
     diet: Literal['veg','jain','eggetarian','nonveg']
@@ -1413,9 +1417,13 @@ async def call(session, name, args):
     # do not pass through execute_tool or emit a public tool event. The private
     # collector is opt-in and receives no arguments or provider text here.
     diagnostic_tool = name if name in diagnostics.TOOLS else None
+    publish = chat_sse.PUBLISH.get() if diagnostic_tool else None
+    activity = {'tool':name, 'label':LABELS[name]} if publish is not None else None
     diagnostics.emit({'event':'mcp_transport_start','tool':diagnostic_tool})
     started=time.monotonic_ns();outcome='interrupted'
     try:
+        if publish is not None:
+            await publish(event('mcp_started', activity))
         try:
             from backend import runtime_observability
             with runtime_observability.tool_span(name):
@@ -1432,7 +1440,14 @@ async def call(session, name, args):
                           'status':status if isinstance(status,str) and status in diagnostics.STATUSES else None})
         if context is not None:context.finish_tool(name,result.structuredContent)
         outcome='success' if status=='OK' else 'rejected'
+        if publish is not None:
+            public_status = status if isinstance(status,str) and status in diagnostics.STATUSES else 'UNKNOWN'
+            await publish(event('mcp_completed', {**activity, 'status':public_status}))
         return result.structuredContent
+    except Exception:
+        if publish is not None:
+            await publish(event('mcp_completed', {**activity, 'status':'UNKNOWN'}))
+        raise
     finally:
         try:
             from backend import runtime_observability
@@ -2736,6 +2751,14 @@ async def edit_cart(body: CartEdit, request: Request, x_twiggy_request: str | No
                     if cart_lifecycle.reconcile(DB,s['uid'],body.operation_id,bearer_digest=authority)['status']!='COMMITTED':
                         raise RuntimeError('Cart outcome requires recovery.')
                 cart = await view(mcp)
+                confirmed = confirmed_cart_event(result)
+                if (body.operation_id is None and body.operation in ('add', 'set') and confirmed
+                        and cart['cart_version'] == confirmed['cart_version']
+                        and [item['dish_id'] for item in cart['items']] == [body.dish_id]):
+                    # The customer explicitly selected this sole item in the
+                    # current cart. A later reference is still version-bound.
+                    remember_cart_reference(s, {'status':'OK', '_reference_dish_id':body.dish_id,
+                        '_reference_cart_version':cart['cart_version']})
                 return {'result':public_data(result), 'cart':cart}
         except Exception:
             raise HTTPException(503, 'Cart update unavailable. Check the cart before retrying.') from None
@@ -2878,6 +2901,13 @@ async def review_proposals(body: ProposalRequest, request: Request,
         require_resolved(s)
         s['proposal_ids'] = set()
         intent = s.get('search_intent') if body.kind == 'alternatives' else None
+        context=s.get('recommendation_context') or {}
+        unresolved=(context.get('request_state') or {}).get('unresolved',[])
+        if (body.kind=='alternatives' and 'quantity_provenance' in unresolved
+                and context.get('expires',0)>time.monotonic()
+                and context.get('fingerprint')==proposals.clarification_fingerprint(DB,s['uid'])):
+            return {'status':'CLARIFY','proposals':[],
+                    'message':'How many portions of the searched dish should the budget cover?'}
         if body.kind == 'alternatives' and (not intent or not intent.get('no_match')):
             return {'status': 'CLARIFY', 'proposals': [], 'message': 'Search for a dish or cuisine first, then review its saved limits.'}
         if intent:
@@ -3931,6 +3961,10 @@ def compound_cart_edit(message):
     if removal and (not restriction or re.search(r'(?i)\b(?:and|or|then|also|but|except|instead)\b', message)):
         cart_action = removal
     quantity_action = re.search(r'(?i)\b(?:make|set|change)\s+(?!(?:(?:my|the|this)\s+)?(?:budget|spice|diet|allerg\w*|restriction)\b).{1,100}\b(?:to\s+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b', message)
+    if quantity_action and not cart_action:
+        budget = budget_intent.interpret_budget(message)
+        if budget and budget.status == 'review' and not budget.continuation_required:
+            return False
     extra_requirement = re.search(r'(?i)\b(?:and|or|then|also|but|except|instead|without|avoid|allerg\w*|budget|under|below|within|spic\w*|diet\w*)\b|₹', message)
     hinglish=(re.search(r'(?i)\b(?:aur|phir)\b',message) and
               re.search(r'(?i)\b(?:hatao|hata|badlo|badal|karo)\b',message))
@@ -4181,6 +4215,8 @@ def discard_durable_cart_review(s):
 
 def quantity_edit_intent(message):
     """Recognize a bounded subset of explicit cart quantity edits."""
+    from backend.compound_cart import literal_hindi_quantity, verify_quantity_wording
+
     number = r'(?:one|two|three|four|five|six|seven|eight|nine|ten|[0-9]{1,4})'
     text = message.strip().casefold()
     incremental = re.fullmatch(
@@ -4199,13 +4235,12 @@ def quantity_edit_intent(message):
         r'(?:please\s+)?(?:remove|take)\s+(?:the\s+)?(.+?)\s+(?:from|out of|off)\s+(?:my|the)\s+cart(?:\s+please)?[.!]?',
         text,
     )
-    hinglish = re.fullmatch(
-        r'(?:please\s+)?(ek|do|teen|char|chaar|paanch)\s+(aur|kam)(?:\s+(?:of\s+)?(?:the\s+)?(.+?))?(?:\s+please)?[.!]?',
-        text,
-    )
+    hinglish = literal_hindi_quantity(text)
     if not incremental and not absolute and not subtract and not remove and not hinglish:
         return None
-    if incremental:
+    if hinglish:
+        operation, count, target, reference = hinglish
+    elif incremental:
         word, target, operation = incremental.group(1), incremental.group(2), 'add'
     elif absolute:
         word, target, operation = absolute.group(2), absolute.group(1), 'set'
@@ -4213,23 +4248,20 @@ def quantity_edit_intent(message):
         word, target, operation = subtract.group(1), subtract.group(2), 'subtract'
     elif remove:
         word, target, operation = 'one', remove.group(1), 'remove'
-    else:
-        word, target, operation = hinglish.group(1), hinglish.group(3), 'add' if hinglish.group(2) == 'aur' else 'subtract'
-    values = {'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
-              'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
-              'ek': 1, 'do': 2, 'teen': 3, 'char': 4, 'chaar': 4, 'paanch': 5}
-    count = values[word] if word in values else int(word)
+    if not hinglish:
+        values = {'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
+                  'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10}
+        count = values[word] if word in values else int(word)
+        reference = target in {'it','that','this','isko','ise','yeh','ye','off it','off that'}
     if not 1 <= count <= 20:
         raise ValueError('Quantity must be between one and twenty.')
-    reference=target in {'it','that','this','isko','ise','yeh','ye','off it','off that'}
-    if target in {'it', 'that', 'this', 'isko', 'ise', 'yeh', 'ye', 'off it', 'off that', 'the quantity', 'quantity', 'the total', 'total'}:
+    if reference or target in {'the quantity', 'quantity', 'the total', 'total'}:
         target = None
     elif target:
         target = target.removeprefix('the ').strip()
     # Compound requests must not be partially executed as a single cart edit.
     if target and re.search(r'(?i)\b(?:and|or|but|then|also|except|without|instead)\b', target):
         raise CompoundQuantityEdit('Please request each cart change separately so I can preserve the rest of your basket.')
-    from backend.compound_cart import verify_quantity_wording
     try:
         verify_quantity_wording(message,operation,count,target,reference)
     except ValueError:
@@ -5020,15 +5052,20 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
             if not Path(DB).is_file(): raise ValueError('Database unavailable')
             with closing(connect(DB)) as db:
                 profile = commerce.profile(db, s['uid']); settings = commerce.settings(db, s['uid'])
-                issue = (explicit_allergen_issue(message, profile, settings, commerce.catalog(db))
-                         if workflow_action is None and literal_food_query(message)
-                         and (profile['allergens'] or settings['request_allergens']) else None)
+                issue = None
+                if (workflow_action is None and literal_food_query(message)
+                        and (profile['allergens'] or settings['request_allergens'])):
+                    catalog=commerce.catalog(db)
+                    issue=explicit_allergen_issue(message,profile,settings,catalog)
+                    catalog_source=commerce.catalog_label(catalog)
         except Exception:
             profile = settings = None; issue = None
         if issue:
             kind, query, allergens = issue
             diagnostics.emit({'event':'allergen_request_guard','reason':{'conflict':'ALLERGEN_MATCH','unknown':'ALLERGEN_DATA_UNKNOWN','ambiguous':'AMBIGUOUS_LISTING'}[kind]})
             if kind == 'conflict':
+                yield ('catalog_allergen_conflict',{'source':catalog_source,'food_query':query,
+                    'allergens':allergens})
                 yield ('text', {'text':f'I cannot recommend {query}: the catalog lists {", ".join(allergens)} as an allergen for that dish, which conflicts with your saved or reviewed restriction. Cross-contact information is unavailable.'})
                 try:
                     found = await execute_tool(mcp, 'search_restaurants', {})
@@ -5214,15 +5251,20 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                                 frozenset({'timeout','connection_failure','provider_server_failure','rate_limit','rate_limit_or_quota','circuit_open'})))
                         if streaming:
                             task=asyncio.create_task(choice)
+                            get=None
                             try:
                                 while not task.done() or not queue.empty():
                                     get=asyncio.create_task(queue.get())
                                     done,_=await asyncio.wait((task,get),return_when=asyncio.FIRST_COMPLETED)
-                                    if get in done:yield ('provider_draft',{'text':get.result()})
+                                    if get.done() or (task in done and not queue.empty()):
+                                        chunk=await get
+                                        get=None
+                                        yield ('provider_draft',{'text':chunk})
                                     else:
                                         get.cancel()
                                         try:await get
                                         except asyncio.CancelledError:pass
+                                        get=None
                                 try:
                                     selected,_,(assistant,usage)=await task
                                 except groq.GroqError as error:
@@ -5230,9 +5272,9 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                                         and not unsafe_tool_dispatched and not cart_updated
                                         and error.classification=='malformed_response'
                                         and isinstance(error.reported_usage,dict)
-                                        and (execution is None or (
-                                            execution.mutation_state in ('PRE_MUTATION','READ_ONLY')
-                                            and execution.journal_attempt is None)))
+                                        and execution is not None and execution.journal_started
+                                        and execution.mutation_state in ('PRE_MUTATION','READ_ONLY')
+                                        and execution.journal_attempt is None)
                                     if not can_recover:
                                         raise
                                     stream_recovery_used=True
@@ -5250,10 +5292,11 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                                         orchestration.ExecutionState.READ_ONLY if total_calls else orchestration.ExecutionState.PRE_MUTATION,
                                         provider_budget)
                             finally:
-                                if not task.done():
-                                    task.cancel()
-                                    try:await task
-                                    except asyncio.CancelledError:pass
+                                pending=(task,) if get is None else (task,get)
+                                for worker in pending:
+                                    if not worker.done():worker.cancel()
+                                with CancelScope(shield=True):
+                                    await asyncio.gather(*pending,return_exceptions=True)
                             if exposed[0]:
                                 yield ('provider_draft_clear',{})
                                 if assistant.get('tool_calls'):
@@ -5273,6 +5316,9 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 diagnostics.emit({'event':'provider_failure','provider':'groq','classification':error.classification,
                                   'http_status':error.http_status,'code':error.code,'retry_after_seconds':error.retry_after_seconds,
                                   'configured_model':diagnostics.model_id(model)})
+                if error.http_status==429 or error.classification in ('rate_limit','rate_limit_or_quota','provider_cooldown'):
+                    yield ('provider_limitation',{'provider':'groq','reason':'rate_limit_or_quota',
+                        'retry_after_seconds':error.retry_after_seconds})
                 message_text = str(error)
                 if cart_updated:
                     message_text += ' An earlier cart update succeeded. Review the live cart before retrying.'
@@ -5764,6 +5810,52 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 yield event('text', {'text':text})
                 yield event('done', {'provider':'application','mcp_calls':0})
                 return
+            context=s.get('recommendation_context') or {}
+            if (context.get('request_id') and context.get('candidates')
+                    and not any(s.get(key) for key in ('pending_budget','pending_quantity',
+                        'pending_replacement','spice_pending','compound_review_draft','proposal_ids','pending'))):
+                quantity=food_continuation.portion_answer(body.message)
+                if quantity is not None and context.get('read_only'):
+                    try:
+                        confirmed=recommendation_assurance.answer_quantity(DB,s,context_id=context['id'],
+                            request_id=context['request_id'],expected_revision=context['draft_revision'],
+                            clarification_id=context['clarification_id'],quantity=quantity)
+                    except (commerce.Rejected,ValueError,KeyError):
+                        confirmed={}
+                    text='The earlier quantity question is no longer current. Please repeat the search.'
+                    if confirmed.get('status')=='OK':
+                        cards=grounded_recommendation_event(confirmed,context.get('catalog_source'),session=s)
+                        yield event('recommendations',cards)
+                        if not cards['restaurants']:
+                            text='No verified choice fits that portion count. Your cart is unchanged.'
+                        elif cards['read_only']:
+                            text='I rechecked the portions. Review the remaining requirements before selecting.'
+                        else:
+                            text='I rechecked the portions. Choose an option to review it for your cart.'
+                    remember_chat_turn(s,body.message,text)
+                    yield event('text',{'text':text})
+                    yield event('done',{'provider':'application','mcp_calls':0})
+                    return
+                choice=re.fullmatch(r'(?i)\s*(?:please\s+)?add\s+([0-9]{1,2})\s+of\s+option\s+'
+                                    r'([0-9]{1,2})\s*[.!]?\s*',body.message)
+                if choice:
+                    quantity,position=map(int,choice.groups())
+                    text='I could not verify that option and quantity in the current search. Your cart is unchanged.'
+                    try:
+                        displayed=context.get('displayed',[])
+                        if not 1<=position<=len(displayed):
+                            raise ValueError('Invalid recommendation position')
+                        selection=RecommendationSelection(context_id=context['id'],quantity=quantity,
+                            candidate_id=displayed[position-1],expected_cart_version=context['cart_version'])
+                        review=create_recommendation_selection(s,selection,twiggy_session)
+                        yield event('compound_cart_review',review)
+                        text='Review the cart selection before applying it. Checkout needs separate approval.'
+                    except (commerce.Rejected,ValueError,KeyError):
+                        pass
+                    remember_chat_turn(s,body.message,text)
+                    yield event('text',{'text':text})
+                    yield event('done',{'provider':'application','mcp_calls':0})
+                    return
             from backend import compound_cart, provider_orchestration
             prior=s.get('compound_review_draft')
             correction=compound_cart.correction_reference(body.message)
@@ -6135,6 +6227,11 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                                         'tool':'search_restaurants','source':'application'})
                             search_started = True
                             found=await search_continuation(mcp,constrained_browse,current,s['uid'],expected)
+                            if not found['data']['restaurants'] and constrained_browse.quantity>1:
+                                # Keep lower-quantity candidates in the draft,
+                                # but display them only after its quantity is checked.
+                                found=await search_continuation(mcp,constrained_browse.model_copy(
+                                    update={'quantity':1}),current,s['uid'],expected)
                             yield event('tool_completed',{'label':LABELS['search_restaurants'],
                                                           'tool':'search_restaurants','source':'application','status':'OK'})
                             search_completed = True
@@ -6155,7 +6252,9 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             else:
                                 yield event('recommendations',{'restaurants':[],'read_only':True,'allow_alternatives':False,
                                     'notice':'No verified candidates were established within the available search results.'})
-                            text='Review the listed choices and confirm the portion count. No cart change was made.'
+                            text=('How many portions should I check? No cart change was made.'
+                                  if not ref['candidate_ids'] else
+                                  'Review the search and confirm the portion count. No cart change was made.')
                         except Exception:
                             if search_started and not search_completed:
                                 yield event('tool_completed',{'label':LABELS['search_restaurants'],
@@ -6203,8 +6302,9 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                           and provider in {'groq','openai'}
                           and re.match(r'(?i)^\s*(?:show|find|which|recommend)\b', body.message)):
                         model_turn = groq_turn if provider == 'groq' else openai_turn
-                        async for kind, data in model_turn(body.message, s, mcp, typed_discovery_only=True):
-                            yield event(kind, data)
+                        async with aclosing(model_turn(body.message, s, mcp, typed_discovery_only=True)) as turn:
+                            async for kind, data in turn:
+                                yield event(kind, data)
                     elif budget is not None:
                         if budget.status == 'clarify':
                             if budget.reason == 'scope_needed':
@@ -6348,43 +6448,44 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                 yield event('text', {'text':'Choose a configured provider or the labelled development script to use chat.'})
                             elif turns is not None:
                                 grounded_browse_emitted=False
-                                async for kind, data in turns:
-                                    if grounded_browse_emitted and kind == 'text':
-                                        continue
-                                    if kind == 'grounded_recommendations' and isinstance(data,dict) and data.get('status') == 'OK':
-                                        yield event('recommendations',grounded_recommendation_event(data,session=s))
-                                        yield event('text',{'text':'Review the catalog choices and their stated limitations before selecting.'})
-                                        grounded_browse_emitted=True
-                                        continue
-                                    if kind != 'recommendations' or not isinstance(data,dict):
-                                        yield event(kind,data)
-                                        continue
-                                    # Preserve established discovery and meal workflows where the
-                                    # natural-language request may contain constraints we have not
-                                    # represented in the recommendation contract.
-                                    if not grounded_selection_scope(body.message) or data.get('read_only'):
-                                        active=s.get('recommendation_context') or {}
-                                        evidence=data.get('grounded_evidence') or {}
-                                        if evidence.get('context_id') != active.get('id'):
-                                            active.pop('displayed',None)
-                                        yield event(kind,data)
-                                        continue
-                                    try:
-                                        ref=data.get('recommendation_context') or recommendation_assurance.issue(DB,s,data,allow_selection=grounded_selection_scope(body.message))
-                                        if not ref['candidate_ids']:
-                                            yield event('recommendations',data)
+                                async with aclosing(turns):
+                                    async for kind, data in turns:
+                                        if grounded_browse_emitted and kind == 'text':
                                             continue
-                                        evidence=recommendation_assurance.verify(DB,s,{'context_id':ref['context_id'],'candidate_ids':ref['candidate_ids']})
-                                        if evidence.get('status')!='OK':
-                                            yield event('grounded_recommendations',evidence)
+                                        if kind == 'grounded_recommendations' and isinstance(data,dict) and data.get('status') == 'OK':
+                                            yield event('recommendations',grounded_recommendation_event(data,session=s))
+                                            yield event('text',{'text':'Review the catalog choices and their stated limitations before selecting.'})
+                                            grounded_browse_emitted=True
                                             continue
-                                        evidence=save_verified_recommendation(s,evidence)
-                                        yield event('recommendations',grounded_recommendation_event(evidence,data.get('source'),session=s))
-                                        yield event('text',{'text':'Review the catalog choices and their stated limitations before selecting.'})
-                                        grounded_browse_emitted=True
-                                    except Exception:
-                                        s.pop('recommendation_context',None)
-                                        yield event('grounded_recommendations',{'status':'UNAVAILABLE','candidates':[]})
+                                        if kind != 'recommendations' or not isinstance(data,dict):
+                                            yield event(kind,data)
+                                            continue
+                                        # Preserve established discovery and meal workflows where the
+                                        # natural-language request may contain constraints we have not
+                                        # represented in the recommendation contract.
+                                        if not grounded_selection_scope(body.message) or data.get('read_only'):
+                                            active=s.get('recommendation_context') or {}
+                                            evidence=data.get('grounded_evidence') or {}
+                                            if evidence.get('context_id') != active.get('id'):
+                                                active.pop('displayed',None)
+                                            yield event(kind,data)
+                                            continue
+                                        try:
+                                            ref=data.get('recommendation_context') or recommendation_assurance.issue(DB,s,data,allow_selection=grounded_selection_scope(body.message))
+                                            if not ref['candidate_ids']:
+                                                yield event('recommendations',data)
+                                                continue
+                                            evidence=recommendation_assurance.verify(DB,s,{'context_id':ref['context_id'],'candidate_ids':ref['candidate_ids']})
+                                            if evidence.get('status')!='OK':
+                                                yield event('grounded_recommendations',evidence)
+                                                continue
+                                            evidence=save_verified_recommendation(s,evidence)
+                                            yield event('recommendations',grounded_recommendation_event(evidence,data.get('source'),session=s))
+                                            yield event('text',{'text':'Review the catalog choices and their stated limitations before selecting.'})
+                                            grounded_browse_emitted=True
+                                        except Exception:
+                                            s.pop('recommendation_context',None)
+                                            yield event('grounded_recommendations',{'status':'UNAVAILABLE','candidates':[]})
                     yield event('cart', await view(mcp))
             except Exception:
                 diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
@@ -6416,9 +6517,11 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                     diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
             yield event('workflow_status',{'cancellation_available':cancellation_available,
                         **({'workflow_id':execution.workflow_id} if cancellation_available else {})})
-            async for chunk in stream():yield chunk
+            async with aclosing(stream()) as turn:
+                async for chunk in turn:yield chunk
         finally:
             try:execution.finish_journal()
             except Exception:diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
             workflow_context.CURRENT.reset(token)
-    return StreamingResponse(execution_stream(), media_type='text/event-stream', headers={'Cache-Control':'no-store', 'X-Accel-Buffering':'no'})
+    return StreamingResponse(chat_sse.keepalive(execution_stream()), media_type='text/event-stream',
+                             headers={'Cache-Control':'no-store', 'X-Accel-Buffering':'no'})

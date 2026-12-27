@@ -3,6 +3,16 @@ from evals.organizer_journeys import run_case, validate_plan, summarize
 
 
 class JourneyPlanTests(unittest.TestCase):
+    def test_observed_tokens_include_partial_turn_coverage(self):
+        rows=[{'status':'success','task_completed':True,'latency_seconds':1,'input_tokens':None,
+               'turns':[{'input_tokens':40},{}],'observed_turn_usage':{'input_tokens':{'reported_turns':1,'total':40}}},
+              {'status':'success','task_completed':True,'latency_seconds':2,'input_tokens':30,
+               'turns':[{'input_tokens':30}],'observed_turn_usage':{'input_tokens':{'reported_turns':1,'total':30}}}]
+        result=summarize(rows,2)
+        self.assertEqual(result['input_tokens'],{'reported_cases':1,'total':30})
+        self.assertEqual(result['observed_turn_usage']['input_tokens'],
+                         {'reported_cases':2,'reported_turns':2,'chat_turns_observed':3,'total':70})
+
     def test_observed_selection_requires_explicit_bounded_independent_customer_choice(self):
         select={'action':'select_observed','origin':'evaluator_authored','index':0,'quantity':1,'max_total_paise':20000}
         follow={'action':'independent_turn','origin':'evaluator_authored','message':'Please show suitable food'}

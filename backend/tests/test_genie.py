@@ -288,7 +288,7 @@ class GenieTest(unittest.TestCase):
             self.assertEqual(self.post(other,'approve',{'stage':'order'})['status'],'REJECTED')
             self.assertEqual(other.get('/api/genie/state').json()['cart']['items'],[])
             stream=c.post('/api/genie/chat',json={'message':'Make it two'}).text
-            self.assertIn('Cart updated',stream)
+            self.assertIn('Updated Jain dal rice to 2 portions.',stream)
             self.assertEqual(c.get('/api/genie/state').json()['cart']['total_paise'],40000)
             preview=self.post(c,'preview'); self.assertEqual(preview['status'],'OK'); self.assertNotIn('confirmation_id',str(preview))
             c.post('/api/genie/chat',json={'message':'yes'})
@@ -1742,12 +1742,25 @@ class GenieTest(unittest.TestCase):
             self.assertEqual(c.get('/api/genie/state').json()['cart']['items'], [])
 
     def test_ambiguous_portions_do_not_generate_alternative(self):
+        from evals.organizer_tasks import parse_events
+
         with closing(self.make_client(150)) as c:
             c.post('/api/genie/chat', json={'message':'find paneer for two'})
             result = self.post(c, 'proposals', {'kind':'alternatives'})
             self.assertEqual(result['status'], 'CLARIFY')
             self.assertIn('How many portions', result['message'])
             self.assertEqual(c.get('/api/genie/state').json()['cart']['items'], [])
+        with closing(self.make_client(300)) as c:
+            pending=parse_events(c.post('/api/genie/chat',json={'message':'find paneer for two'}).text)
+            self.assertEqual(pending['recommendations'][0]['restaurants'],[])
+            result=self.post(c,'proposals',{'kind':'alternatives'})
+            self.assertEqual(result['status'],'CLARIFY')
+            self.assertEqual(result['proposals'],[])
+            confirmed=parse_events(c.post('/api/genie/chat',json={'message':'I mean one portion.'}).text)
+            cards=confirmed['recommendations'][0]
+            self.assertFalse(cards['read_only'])
+            self.assertEqual(cards['restaurants'][0]['matching_dishes'][0]['grounded_quantity'],1)
+            self.assertEqual(c.get('/api/genie/state').json()['cart']['items'],[])
 
     def test_no_match_intent_stale_cart_and_unrelated_search(self):
         with closing(self.make_client(150)) as c:

@@ -57,8 +57,12 @@ class LiveCartHTTPTest(unittest.TestCase):
                         time.sleep(.1)
                     else:self.fail('Local server not ready')
                     self.assertEqual(customer.post('/api/genie/session',json={'city':'Mysuru','diet':'veg','allergens':['peanut'],'budget':1000}).status_code,200)
-                    events=[];name=None
-                    with customer.stream('POST','/api/genie/chat',json={'message':'add one Golden Lentil Millet'}) as response:
+                    events=[];name=None;mcp_trace=[]
+                    # The exact "add one ..." form now opens a verified cart
+                    # review. This wording exercises the verified legacy tool
+                    # path and its actual pre-continuation cart event.
+                    message={'message':'Could you add one Golden Lentil Millet?'}
+                    with customer.stream('POST','/api/genie/chat',json=message) as response:
                         response.raise_for_status()
                         for line in response.iter_lines():
                             if line.startswith('event: '):name=line[7:];events.append(name)
@@ -66,10 +70,29 @@ class LiveCartHTTPTest(unittest.TestCase):
                                 cart=json.loads(line[6:]);self.assertEqual([item['dish_id'] for item in cart['items']],['ck-103'])
                                 self.assertNotIn('profile_state',cart);self.assertNotIn('address',cart)
                                 release.touch()
+                            elif line.startswith('data: ') and name in ('mcp_started','mcp_completed'):
+                                activity=json.loads(line[6:]);mcp_trace.append((name,activity))
                     self.assertIn('cart',events);self.assertIn('done',events)
                     self.assertLess(events.index('cart'),events.index('done'))
+                    self.assertIn(('mcp_completed',{'tool':'add_to_cart','label':'Updating your cart','status':'OK'}),mcp_trace)
+                    self.assertTrue(all(set(payload)<= {'tool','label','status'} for _,payload in mcp_trace))
+                    release.unlink()
+                    with customer.stream('POST','/api/genie/chat',json=message) as response:
+                        response.raise_for_status()
+                        name=None
+                        for line in response.iter_lines():
+                            if line.startswith('event: '):name=line[7:]
+                            elif line.startswith('data: ') and name=='cart':
+                                committed=json.loads(line[6:])
+                                break
+                        else:self.fail('Did not receive the confirmed cart before disconnect')
+                    self.assertEqual(committed['items'][0]['quantity'],2)
+                    self.assertFalse(release.exists())
                     before=customer.get('/api/genie/state').json()['cart'];uncertain.touch()
-                    reply=customer.post('/api/genie/chat',json={'message':'add one Golden Lentil Millet'})
+                    self.assertEqual(before['cart_version'],committed['cart_version'])
+                    self.assertEqual(before['items'],committed['items'])
+                    self.assertEqual(before['total_paise'],committed['total_paise'])
+                    reply=customer.post('/api/genie/chat',json=message)
                     self.assertIn('could not be confirmed',reply.text)
                     # The final authoritative refresh is allowed after the
                     # error; an unconfirmed write must not emit a success cart.

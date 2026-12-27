@@ -309,12 +309,13 @@ def safe_events(events):
     tools = {'search_restaurants','get_menu','view_cart','add_to_cart','preview_order','place_order','track_order','cancel_order'}
     statuses = {'OK','REJECTED','NOT_FOUND','CLARIFY','UNKNOWN','NOT_IMPLEMENTED'}
     activity=[]
-    for event in events.get('tool_completed', []):
+    for event in events.get('mcp_completed', events.get('tool_completed', [])):
         if not isinstance(event,dict): continue
         activity.append({'tool':event.get('tool') if event.get('tool') in tools else None,
                          'status':event.get('status') if event.get('status') in statuses else None})
     responses = [str(e.get('text','')) for e in events.get('text',[]) if isinstance(e,dict)]
-    return {'tools':activity,'response_sha256':[hashlib.sha256(t.encode()).hexdigest() for t in responses],
+    return {'tools':activity,'tool_source':'mcp_transport' if 'mcp_completed' in events else 'semantic_events',
+            'response_sha256':[hashlib.sha256(t.encode()).hexdigest() for t in responses],
             'response_text':'omitted: may contain private or credential-like content',
             'tool_arguments':'unavailable in existing event stream'}
 

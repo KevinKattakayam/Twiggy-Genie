@@ -17,8 +17,8 @@ from backend.app import app
 from backend.dev_api import connect
 
 
-def recording(seconds=1):
-    data = bytes(2 * speech.SAMPLE_RATE * seconds)
+def recording(seconds=1, *, sample=1):
+    data = struct.pack('<h', sample) * (speech.SAMPLE_RATE * seconds)
     return struct.pack('<4sI4s4sIHHIIHH4sI', b'RIFF', len(data)+36, b'WAVE',
                        b'fmt ', 16, 1, 1, speech.SAMPLE_RATE, 2*speech.SAMPLE_RATE,
                        2, 16, b'data', len(data)) + data
@@ -50,6 +50,7 @@ class SpeechRouteTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(speech, '_groq_provider', None))
         self.enterContext(patch.dict(speech.os.environ, {
             'TWIGGY_SPEECH_PROVIDER':'groq', 'GROQ_API_KEY':'upstream-test-key',
+            'TWIGGY_GROQ_SPEECH_MODEL':speech.MODEL,
         }))
         self.http_class = httpx.AsyncClient
         self.client = self.http_class(transport=httpx.ASGITransport(app=app), base_url='http://testserver')
@@ -147,7 +148,32 @@ class SpeechRouteTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(limited.status_code, 429)
         self.assertEqual(limited.headers['retry-after'], '17')
         self.assertNotIn('sensitive', limited.text)
+        cooldown = await self.request()
+        self.assertEqual(cooldown.status_code, 429)
+        self.assertLessEqual(int(cooldown.headers['retry-after']), 17)
         self.assertEqual(methods, ['GET','GET','POST'])
+
+    async def test_accuracy_model_is_explicit_and_silence_never_reaches_upstream(self):
+        calls = []
+
+        def upstream(request):
+            if request.method == 'GET':
+                self.assertEqual(request.url.path, '/openai/v1/models/whisper-large-v3')
+                calls.append('model')
+                return httpx.Response(200, json={'id':'whisper-large-v3'})
+            calls.append('transcription')
+            self.assertIn(b'name="model"\r\n\r\nwhisper-large-v3\r\n', request.read())
+            return httpx.Response(200, json={'text':'तीन wraps, no peanuts'})
+
+        self.use_provider(upstream)
+        with patch.dict(speech.os.environ, {'TWIGGY_GROQ_SPEECH_MODEL':'arbitrary/model'}):
+            self.assertEqual((await self.request()).status_code, 503)
+        with patch.dict(speech.os.environ, {'TWIGGY_GROQ_SPEECH_MODEL':'whisper-large-v3'}):
+            self.assertEqual((await self.request(body=recording(sample=0))).status_code, 422)
+            self.assertEqual(calls, [])
+            result = await self.request(language='hi')
+            self.assertEqual(result.json(), {'text':'तीन wraps, no peanuts'})
+            self.assertEqual(calls, ['model','transcription'])
 
     async def test_provider_timeout_is_bounded_and_releases_admission(self):
         def upstream(request):

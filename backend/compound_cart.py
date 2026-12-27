@@ -74,7 +74,7 @@ _QUANTITIES = {
 _OPERATION_WORDS = {
     'add': set('add put include jodo जोड़ें जोड़ो जोड़िए डालें डालो'.split()),
     'increase': set('increase increment badhao बढ़ाएँ बढ़ाएं बढ़ाओ'.split()),
-    'decrease': set('decrease reduce subtract kam ghatao घटाएँ घटाएं घटाओ घटाइए'.split()),
+    'decrease': set('decrease reduce subtract kam ghatao कम घटाएँ घटाएं घटाओ घटाइए'.split()),
     'remove': set('remove take hatao hata हटाएँ हटाएं हटाओ हटाइए निकालें निकालो'.split()),
     'replace': set('replace swap badlo badal बदलें बदलो बदलिए'.split()),
     'set': set('set change make rakho रखें रखो करें'.split()),
@@ -85,7 +85,34 @@ _GLUE = set(('please the to with from my cart of portion portions plate plates s
              'मात्रा हिस्सा हिस्से परोस प्लेट जगह बदले कीजिए').split())
 _CONNECTORS = set('and then but aur phir lekin please could would can you me और फिर लेकिन कृपया'.split())
 _REFERENCES = set('it that this isko ise yeh ye इसे इसको उसको उसे यह ये वह वो'.split())
+_REFERENCE_PATTERN = re.compile(r'(?<!\w)(?:' + '|'.join(sorted(_REFERENCES, key=len, reverse=True)) + r')(?!\w)')
+_SET_PHRASE = r'(?:kar\s+(?:do|dijiye)|कर\s+(?:दो|दीजिए))'
+_QUANTITY_PATTERN = r'(?:\d{1,4}|' + '|'.join(_QUANTITIES) + ')'
+_HINDI_ABSOLUTE = re.compile(
+    rf'(?:please\s+|कृपया\s+)?(.+?)(?:\s+(?:ko|को))?\s+({_QUANTITY_PATTERN})\s+{_SET_PHRASE}[.!।]?'
+)
+_HINDI_RELATIVE = re.compile(
+    rf'(?:please\s+|कृपया\s+)?({_QUANTITY_PATTERN})\s+(aur|kam|और|कम)'
+    r'(?:\s+(?:of\s+)?(?:the\s+)?(.+?))?(?:\s+please)?[.!।]?'
+)
 _NEGATION = re.compile(r"(?i)(?<!\w)(?:do\s+not|don['’]t|never|not|mat|nahi|nahin|मत|नहीं)(?!\w)")
+
+
+def literal_hindi_quantity(text):
+    absolute = _HINDI_ABSOLUTE.fullmatch(text)
+    if absolute:
+        target, quantity = absolute.groups()
+        if target.endswith(('-', '−', '–', '—', '+')):
+            return None
+        operation = 'set'
+    else:
+        relative = _HINDI_RELATIVE.fullmatch(text)
+        if not relative:
+            return None
+        quantity, direction, target = relative.groups()
+        operation = 'add' if direction in {'aur','और'} else 'subtract'
+    value = int(quantity) if quantity.isdecimal() else _QUANTITIES[quantity]
+    return operation, value, target, target in _REFERENCES
 
 
 def contains_condition(text):
@@ -213,6 +240,8 @@ def _verify_operation_words(operation, residue, quantity, *, negated=False):
     residue, count = _NEGATION.subn(' ',residue)
     if count!=int(negated):
         raise ValueError('The wording and proposed operation polarity differ')
+    if operation == 'set':
+        residue = re.sub(rf'(?<!\w){_SET_PHRASE}(?!\w)', ' set ', residue)
     words = set(_words(residue))
     directions = {kind for kind, recognized in _OPERATION_WORDS.items() if recognized & words}
     relative_increase = bool(_RELATIVE_INCREASE & words)
@@ -257,7 +286,7 @@ def verify_quantity_wording(message, operation, quantity, target, reference):
             raise ValueError('The target includes unrepresented requirements')
         text=_hide_spans(text,[_literal_span(text,normalized(target))])
     elif reference:
-        text=re.sub(r'(?<!\w)(?:it|that|this|isko|ise|yeh|ye)(?!\w)',' ',text,count=1)
+        text=_REFERENCE_PATTERN.sub(' ',text,count=1)
     else:
         text=re.sub(r'(?<!\w)(?:the quantity|quantity|the total|total)(?!\w)',' ',text,count=1)
     direction={'add':'increase','subtract':'decrease'}.get(operation,operation)

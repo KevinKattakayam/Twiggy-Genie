@@ -1,37 +1,22 @@
-# Twiggy Genie — development foundation
+# Twiggy Genie
 
-> Organizer-focused V15 status, customer entry points, exact local checks and
-> outstanding live/browser/deployment gates are tracked in the
-> [organizer acceptance matrix](docs/ORGANIZER_V15_ACCEPTANCE.md). This is a
-> simulated ordering application; current-source live model and external HTTPS
-> acceptance have not been established.
+Twiggy Genie is a simulated food-ordering assistant. It verifies catalog facts,
+maintains persistent carts, and requires customer approval before checkout.
+Customers can order through chat or use a remote Streamable HTTP MCP client.
 
-> The status overview immediately below describes this publication candidate. Later references to the “latest” run or unavailable organizer data are historical descriptions of their respective development checkpoints, not current-source acceptance.
+V54 verified a local journey with a live Groq turn and chat-driven item selection.
+The customer reviewed a Jain, peanut-excluding request with a ₹499.99 whole-order
+limit, selected an eligible ₹200 dish, approved cart review and checkout, tracked
+the simulated order, and cancelled it. The connected organizer run attempted 25
+unique original cases and recorded 25 indeterminate outcomes. External HTTPS
+acceptance and device-based voice acceptance are pending.
 
-A live Groq evaluation of the 40 original first-turn requests at source manifest `21398b464e129caa449b32fcff66140f0d9a9bd776c91dca35e68ddd473e20b4` recorded 15 verified outcomes and 25 indeterminate outcomes. The verified outcomes were five discoveries, five refusals, and five clarifications. No ordering journey was verified in that source-only run. The run observed no constraint violations, unauthorized effects, or duplicate effects. These results are provisional and are not official organizer acceptance. A later diagnostic found that the evaluator inserted spaces between streamed text fragments, which has been corrected.
-
-A subsequent live synthetic-account journey reviewed and applied a Jain, peanut-exclusion and ₹500 total-budget request, selected a verified ₹200 dish through the application, approved checkout, tracked the simulated order and cancelled it. The attempted chat addition received an incomplete provider response and made no cart change, so this does not establish chat-only ordering reliability. This journey used the development catalog and does not change the organizer first-turn results.
-
-The FastAPI app provides a connected Genie interface, server-side approval flow, authenticated MCP client and a synthetic cart-to-order simulator. It is not a real-payment commerce system. A deterministic scripted provider is available for development.
-
-The protected development source passed 638 backend tests, 17 independent
-synthetic catalog checks, and seven scripted connected flagship checks. This
-separate publication candidate has documentation changes and requires its own
-fingerprint-bound acceptance. Earlier development evaluations included 20
-discovery, 11 conversation and eight selective-comparison cases. A scripted organizer diagnostic
-reported 22 successes and 18 indeterminate outcomes out of 40; it is not a
-live-model accuracy score. An operator-run Groq flagship on an earlier protected
-checkpoint passed a reviewed intent, verified allocation and repair, and a
-separately approved simulated checkout. Allocation and repair used deterministic
-workflow routing. Current browser acceptance, broad live-model evaluation,
-public HTTPS and publication review remain open. See [final release readiness](docs/FINAL_RELEASE_READINESS.md)
-for evidence, publication boundaries and deployment procedures.
-
-The [review-only staging release packet](docs/RELEASE_PACKET.md) lists the host
-decisions, environment-variable names and acceptance checks. No external
-deployment, official evaluation or repository eligibility is verified.
-The [implementation walkthrough](docs/WALKTHROUGH.md) summarizes the major
-algorithms, trust boundaries, verification evidence and remaining limitations.
+The historical live baseline for 40 original first turns recorded 15 verified
+outcomes and 25 indeterminate outcomes. Follow the [evaluation instructions](evals/README.md)
+to reproduce a private run and the [deployment guide](docs/DEPLOYMENT.md) to
+validate a staging origin. See [architecture](ARCHITECTURE.md) for the application
+and its trust boundaries. Version-specific results below describe their respective
+checkpoints.
 
 An authorized organizer v1 archive can be imported privately. The adapter and
 its limitations are documented in [catalog adapters](docs/CATALOG_ADAPTERS.md).
@@ -533,7 +518,7 @@ and requires Genie and MCP to use the same SQLite database. The evaluator token
 request body is unchanged. A started temporary session cannot edit this point;
 start a new temporary session or use an account profile to change coordinates.
 
-Recommendation cards include server-derived eligibility checks using supplied diet and allergen metadata; they cannot establish cross-contact absence. The `demo` provider is a deterministic script, **not a model**. It supports showing sample dishes, “make it two” for a single cart item, and a limited explicitly named “swap X for Y” command. It does not understand general language or verify spice/ETA requests. `openai` uses the Responses API with a bounded tool-calling loop and server-side credentials, but it has not been tested with a working key/model. Groq and OpenAI model text is emitted in SSE chunks after each provider response. Tool activity is streamed as it occurs. The model is never offered `place_order`; only explicit UI approval actions can trigger it. The model may still misunderstand request-specific constraints; do not rely on unverified natural-language interpretation as a safety guarantee.
+Recommendation cards include server-derived eligibility checks using supplied diet and allergen metadata; they cannot establish cross-contact absence. The `demo` provider is a deterministic script, **not a model**. It supports showing sample dishes, “make it two” for a single cart item, and a limited explicitly named “swap X for Y” command. It does not understand general language or verify spice/ETA requests. `openai` uses the Responses API with a bounded tool-calling loop and server-side credentials, but it has not been tested with a working key/model. Set `TWIGGY_GROQ_STREAMING=1` to show bounded tentative text while Groq responds. The interface replaces it with the checked final response. Chat shows actual MCP activity without tool arguments or results, and refreshes the authoritative cart after interruption or reconnect. The model is never offered `place_order`; only explicit UI approval actions can trigger it. The model may still misunderstand request-specific constraints; do not rely on unverified natural-language interpretation as a safety guarantee.
 
 The Groq meal workflow can propose a reviewed batch of slot edits and request a
 reviewed allocation or repair. A slot may require an explicit listed dish

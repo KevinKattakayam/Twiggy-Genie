@@ -80,23 +80,20 @@ Follow [the detailed staging sequence](DEPLOYMENT.md#staging-acceptance-sequence
 
 ## Repository evidence before publication
 
-This workspace is not currently a Git checkout. The user identified
-`https://github.com/KevinKattakayam/Twiggy-Genie.git` as the intended private
-repository; its contents, creation time, visibility and access have not been
-verified here. A safe integration plan is to clone that repository into a
-separate sibling directory after access is available, inspect its branch and
-history, compare tracked files with this workspace, and copy reviewed changes
-only after checking ignored private data and secrets. Preserve both directories
-and resolve differences deliberately. Do not initialize Git over this workspace,
-replace the existing repository, push, or change visibility without instruction.
+GitHub reports that the repository is private and was created at
+`2026-12-21T17:35:34Z`. Review releases on the existing private feature branch.
+Before changing visibility, obtain explicit authorization and review the
+release and Git history for private inputs, evidence, and secrets.
 
-Obtain the exact brief-unlock timestamp and authoritative source, the intended
-repository URL, hosting-provider creation timestamp and public visibility.
-The public [event rules](https://acciojob.com/aiopen/rules) say the brief
-unlocks on 21 December and the repository must be fresh after unlock, but do
-not provide the exact unlock time on that page. Do not infer creation time
-or eligibility from this local folder. Use the [publication scan](SUBMISSION.md)
-and verify organizer sharing terms before any publication.
+Compare the creation timestamp with the participant-specific brief unlock.
+The public rules give the date, 21 December, and require a fresh repository
+after unlock. They list 26 December at 11:59 p.m. IST as the submission deadline.
+Confirm any recorded on-time submission or authorized extension with the organizer.
+[Event rules](https://acciojob.com/aiopen/rules)
+
+Verify attribution and dataset redistribution permission with the organizer.
+Keep the archive and derived private catalogs outside the public release and use
+the reviewed synthetic fixture for public setup. [Publication scan](SUBMISSION.md)
 
 ## Remaining release-critical gates (not deployed)
 

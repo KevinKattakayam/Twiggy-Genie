@@ -35,23 +35,33 @@
 
   function appendText(text) {
     const existing = message.value.trim();
-    message.value = (existing ? existing + ' ' + text : text).slice(0,4000);
+    // The single-line composer strips line breaks, so retain the word boundary.
+    const transcript = text.replace(/[\r\n]+/g, ' ').trim();
+    const combined = existing ? existing + ' ' + transcript : transcript;
+    if ([...combined].length > 4000) {
+      announce('The transcript will not fit. Shorten the message or record a shorter request. Your draft is unchanged.');
+      return false;
+    }
+    message.value = combined;
     message.dispatchEvent(new Event('input', {bubbles:true}));
+    return true;
   }
 
   function resetListening(preserve) {
     const text = [...finals.entries()].sort((a,b) => a[0]-b[0]).map(entry => entry[1]).join(' ').trim();
-    if (preserve && text) appendText(text);
+    const appended = !preserve || !text || appendText(text);
     clearTimeout(limitTimer);
     finals = new Map(); partial.textContent = ''; active = null;
     refreshControls();
+    return appended;
   }
 
   function discardRecognition(preserve = false) {
     generation += 1;
     const current = active;
-    resetListening(preserve);
+    const appended = resetListening(preserve);
     if (current) { try { current.abort(); } catch (_) { /* Already stopped. */ } }
+    return appended;
   }
 
   function endRecording() {
@@ -76,8 +86,7 @@
       if (audio.size < 46) { announce('No audio was recorded. Try again or type your request.'); return; }
       const result = await transcribe(audio, current.language, current.controller.signal, current.binding);
       if (recording !== current || current.scope !== sessionScope()) return;
-      appendText(result.text);
-      announce('Voice text added. Review and edit it before sending.');
+      if (appendText(result.text)) announce('Voice text added. Check quantities, budget and restrictions before sending.');
     } catch (error) {
       if (recording !== current || current.scope !== sessionScope()) return;
       if (error?.status === 429) {
@@ -208,19 +217,21 @@
           kind === 'audio-capture' ? 'No microphone is available. You can type your request.' :
           kind === 'network' ? 'Speech recognition needs a connection. You can type your request.' :
           'Voice input stopped. You can type your request.';
-        resetListening(true); generation += 1; announce(text);
+        const appended = resetListening(true);
+        generation += 1;
+        if (appended) announce(text);
       };
       recognition.onend = () => {
         if (currentGeneration !== generation) return;
         const hasFinal = finals.size > 0;
-        resetListening(true); generation += 1;
-        announce(hasFinal ? 'Voice text added. Review and edit it before sending.' : 'Listening stopped. You can type your request.');
+        const appended = resetListening(true);
+        generation += 1;
+        if (appended) announce(hasFinal ? 'Voice text added. Review and edit it before sending.' : 'Listening stopped. You can type your request.');
       };
       recognition.start();
       limitTimer = setTimeout(() => {
         if (currentGeneration === generation) {
-          discardRecognition(true);
-          announce('Listening limit reached. Review any voice text or type your request.');
+          if (discardRecognition(true)) announce('Listening limit reached. Review any voice text or type your request.');
         }
       },30_000);
     } catch (_) {
@@ -232,7 +243,11 @@
     if (recording) { finishRecording(); return; }
     if (!active) return;
     try { active.stop(); announce('Finishing voice input. Review the text before sending.'); }
-    catch (_) { resetListening(true); generation += 1; announce('Voice input stopped. Review the text before sending.'); }
+    catch (_) {
+      const appended = resetListening(true);
+      generation += 1;
+      if (appended) announce('Voice input stopped. Review the text before sending.');
+    }
   });
   play.addEventListener('click', () => {
     if (!supportedOutput) return;
@@ -241,7 +256,7 @@
     try {
       // Keep finalized speech editable, then invalidate late recognition
       // callbacks before starting playback. Interim text is not submitted.
-      if (active) discardRecognition(true);
+      if (active && !discardRecognition(true)) return;
       if (recording) endRecording();
       const currentPlayback = ++playbackGeneration;
       synthesis.cancel();

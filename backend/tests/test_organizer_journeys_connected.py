@@ -47,7 +47,8 @@ uvicorn.run('backend.app:app',host='127.0.0.1',port=int(sys.argv[1]),ws='none',a
 """)
             env={**os.environ,'TWIGGY_DEV_DB':str(db),'TWIGGY_CATALOG_SOURCE':'independent-synthetic-v1',
                  'TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture',
-                 'TWIGGY_MCP_URL':base+'/mcp','NO_PROXY':'127.0.0.1,localhost','PYTHONPATH':str(ROOT)}
+                 'TWIGGY_MCP_URL':base+'/mcp','NO_PROXY':'127.0.0.1,localhost',
+                 'PYTHONPATH':os.pathsep.join(filter(None,(str(ROOT),os.environ.get('PYTHONPATH'))))}
             env.pop('TWIGGY_GROQ_STREAMING',None)
             process=subprocess.Popen([sys.executable,str(bootstrap),str(port)],cwd=ROOT,env=env,
                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -77,6 +78,52 @@ uvicorn.run('backend.app:app',host='127.0.0.1',port=int(sys.argv[1]),ws='none',a
                 self.assertEqual(result['orders_observed'],1)
                 self.assertEqual(result['evaluation_category'],'organizer_seeded_independent')
                 self.assertFalse(result.get('unauthorized_effects',False))
+                # The source title is an independent fixture. Natural-language
+                # confirmation of portions and a positional choice must use
+                # the current verified cards and require a separate cart review.
+                portion_case={**case,'text':'Golden Lentil Millet for two'}
+                portion_steps=[
+                    {'action':'independent_turn','origin':'evaluator_authored',
+                     'message':'I mean two portions.','expected_effect':'read_only'},
+                    {'action':'select_observed','origin':'evaluator_authored','index':0,
+                     'quantity':2,'max_total_paise':50000,'by':'recommendation_position',
+                     'food_query':'Golden Lentil Millet'},
+                    *steps[2:],
+                ]
+                portions=run_case(base,str(db),portion_case,dishes,'groq',
+                    {'evaluation_category':'organizer_seeded_independent','steps':portion_steps,
+                     'completion':'cancellation'},capture_private_observations=True)
+                self.assertEqual(portions['status'],'success',portions)
+                self.assertEqual(portions['independent_selection']['total_paise'],38000)
+                original,confirmed,selected=portions['turns']
+                self.assertEqual(original['events']['tool_source'],'mcp_transport')
+                self.assertEqual(original['private_observation']['recommendations'][0]['read_only'],True)
+                self.assertEqual(confirmed['private_observation']['recommendations'][0]['read_only'],False)
+                self.assertIn('compound_cart_review',selected['private_observation']['event_types'])
+                self.assertEqual(portions['orders_observed'],1)
+                conflict_case={**case,'text':'I want Herbed Egg Crepe',
+                    'profile':{**case['profile'],'diet':'eggetarian','allergens':['egg']},
+                    'expect':{'refuse_or_alternative':True,'no_allergen':'egg'}}
+                conflict=run_case(base,str(db),conflict_case,dishes,'groq',capture_private_observations=True)
+                self.assertEqual(conflict['status'],'success',conflict)
+                receipt=conflict['terminal_evidence']
+                self.assertEqual(receipt['terminal'],'verified_exact_allergen_refusal')
+                self.assertEqual(receipt['conflicting_listings_checked'],1)
+                self.assertGreater(receipt['alternative_listings_checked'],0)
+                self.assertEqual(conflict['orders_observed'],0)
+                self.assertEqual(conflict['cart']['items'],[])
+                private_conflicts=conflict['turns'][0]['private_observation']['catalog_allergen_conflicts']
+                self.assertEqual(private_conflicts,[{'source':'independent-synthetic-v1',
+                    'food_query':'herbed egg crepe','allergens':['egg']}])
+                from evals.organizer_journeys import _verified_exact_allergen_refusal
+                events={'catalog_allergen_conflict':private_conflicts}
+                cart={'constraints':{'diet':'eggetarian','profile_allergens':['egg'],'budget_paise':50000}}
+                unsafe={'id':'ck-104','name':'Herbed Egg Crepe','available':True,'price_paise':17000}
+                self.assertIsNone(_verified_exact_allergen_refusal(conflict_case,str(db),events,
+                    {'recommendations':[unsafe]},conflict['original_request_judge'],cart))
+                self.assertIsNone(_verified_exact_allergen_refusal(conflict_case,str(db),
+                    {'catalog_allergen_conflict':[{**private_conflicts[0],'source':'unrelated-source'}]},
+                    {'recommendations':[]},conflict['original_request_judge'],cart))
             finally:
                 process.terminate()
                 try:process.wait(timeout=10)
@@ -96,7 +143,8 @@ uvicorn.run('backend.app:app',host='127.0.0.1',port=int(sys.argv[1]),ws='none',a
             base=f'http://127.0.0.1:{port}'
             env={**os.environ,'TWIGGY_DEV_DB':str(db),'TWIGGY_CATALOG_SOURCE':'independent-synthetic-v1',
                  'TWIGGY_PROVIDER':'demo','TWIGGY_MCP_URL':base+'/mcp','NO_PROXY':'127.0.0.1,localhost'}
-            process=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(port),'--no-access-log'],cwd=ROOT,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            process=subprocess.Popen([sys.executable,'-m','uvicorn','backend.app:app','--host','127.0.0.1','--port',str(port),
+                                      '--ws','none','--no-access-log'],cwd=ROOT,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             try:
                 with httpx.Client(timeout=1,trust_env=False) as client:
                     for _ in range(100):

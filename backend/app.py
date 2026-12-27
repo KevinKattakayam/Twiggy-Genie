@@ -15,7 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.server.fastmcp import Context, FastMCP
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StringConstraints, field_validator
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
 from backend.dev_api import connect, initialize
@@ -269,15 +269,15 @@ def view_cart(ctx: Context, operation_id: str | None = None, reconcile: bool = F
     return result_call(commerce.view, DB, uid, fixture(),bearer_digest=authority)
 
 @mcp.tool()
-def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
+def add_to_cart(dish_id: str, ctx: Context, quantity: StrictInt = 1,
                 operation: Literal['add', 'set', 'remove', 'replace', 'constraints', 'restrict', 'clear_spice', 'fence'] = 'add',
-                replace_dish_id: str | None = None, budget_paise: int | None = None,
-                request_allergens: list[str] | None = None, max_eta_minutes: int | None = None,
-                reset_constraints: bool = False, expected_cart_version: int | None = None,
-                proposal_id: str | None = None, per_item_budget_paise: int | None = None,
-                clear_per_item_budget: bool = False,
+                replace_dish_id: str | None = None, budget_paise: StrictInt | None = None,
+                request_allergens: list[str] | None = None, max_eta_minutes: StrictInt | None = None,
+                reset_constraints: StrictBool = False, expected_cart_version: StrictInt | None = None,
+                proposal_id: str | None = None, per_item_budget_paise: StrictInt | None = None,
+                clear_per_item_budget: StrictBool = False,
                 request_diet: Literal['veg', 'jain', 'eggetarian'] | None = None,
-                spice_required: bool = False, clear_spice: bool = False,
+                spice_required: StrictBool = False, clear_spice: StrictBool = False,
                 min_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None,
                 max_spice_level: Annotated[int, Field(strict=True, ge=1, le=5)] | None = None,
                 operation_id: str | None = None, workflow_id: str | None = None) -> Result:
@@ -311,8 +311,13 @@ def add_to_cart(dish_id: str, ctx: Context, quantity: int = 1,
             return result_call(postgres_app_storage.add,user_for(ctx)['id'],authority_for(ctx),dish_id,quantity,operation_id,expected_cart_version,workflow=workflow)
         return result_call(postgres_app_storage.edit,user_for(ctx)['id'],authority_for(ctx),dish_id,quantity,operation,operation_id,expected_cart_version,workflow=workflow)
     if proposal_id is not None:
-        if operation_id is not None or workflow_id is not None:
-            return Result(status='REJECTED', message='Operation identity is unsupported for proposals.')
+        if (dish_id or quantity != 1 or operation != 'add' or replace_dish_id is not None
+                or budget_paise is not None or request_allergens is not None or max_eta_minutes is not None
+                or reset_constraints or expected_cart_version is not None or per_item_budget_paise is not None
+                or clear_per_item_budget or request_diet is not None or spice_required or clear_spice
+                or min_spice_level is not None or max_spice_level is not None
+                or operation_id is not None or workflow_id is not None):
+            return Result(status='REJECTED', message='Apply the reviewed proposal by itself.')
         if not proposal_id or len(proposal_id) > 120:
             return Result(status='REJECTED', message='Invalid proposal.')
         return result_call(proposals.apply, DB, user_for(ctx)['id'], proposal_id,bearer_digest=authority_for(ctx))
@@ -358,7 +363,7 @@ def preview_order(ctx: Context) -> Result:
     return result_call(commerce.preview, DB, user_for(ctx)['id'], fixture(),bearer_digest=authority_for(ctx))
 
 @mcp.tool()
-def place_order(confirmation_id: str, ctx: Context, high_value_acknowledged_total_paise: int | None = None) -> Result:
+def place_order(confirmation_id: str, ctx: Context, high_value_acknowledged_total_paise: StrictInt | None = None) -> Result:
     """Place a previewed simulated order; totals above 200000 paise require exact-total acknowledgement."""
     if postgres_enabled():
         from backend import postgres_app_storage

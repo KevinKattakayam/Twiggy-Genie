@@ -107,6 +107,22 @@ class MCPIntegration(unittest.TestCase):
                 self.assertEqual((await call('view_cart', {}))['data'], current)
         asyncio.run(verify())
 
+    def test_cart_tool_rejects_coercion_without_changing_state(self):
+        async def verify():
+            async with self.client(self.token()) as client:
+                before = (await client.call_tool('view_cart', {})).structuredContent
+                for arguments in (
+                    {'dish_id':'d4', 'quantity':True},
+                    {'dish_id':'d4', 'quantity':'2'},
+                    {'dish_id':'d4', 'expected_cart_version':False},
+                    {'dish_id':'', 'operation':'constraints', 'budget_paise':'25000'},
+                    {'dish_id':'', 'operation':'constraints', 'reset_constraints':'true'},
+                ):
+                    with self.subTest(arguments=arguments):
+                        self.assertTrue((await client.call_tool('add_to_cart', arguments)).isError)
+                self.assertEqual((await client.call_tool('view_cart', {})).structuredContent, before)
+        asyncio.run(verify())
+
     def test_sdk_tools_isolation_and_policy(self):
         first, second = self.token(allergens=['groundnut']), self.token('eggetarian')
         async def run():
@@ -337,6 +353,10 @@ class MCPIntegration(unittest.TestCase):
                 result = await client.call_tool('add_to_cart', {'dish_id':'', 'proposal_id':token})
                 self.assertEqual(result.structuredContent['status'], 'REJECTED')
             async with self.client(owner) as client:
+                contradictory = await client.call_tool('add_to_cart', {
+                    'dish_id':'d4', 'operation':'remove', 'proposal_id':token})
+                self.assertEqual(contradictory.structuredContent['status'], 'REJECTED')
+                self.assertEqual((await client.call_tool('view_cart', {})).structuredContent['data']['items'], [])
                 result = await client.call_tool('add_to_cart', {'dish_id':'', 'proposal_id':token})
                 self.assertEqual(result.structuredContent['status'], 'OK')
                 self.assertEqual([(item['dish_id'], item['quantity']) for item in result.structuredContent['data']['items']],

@@ -122,12 +122,19 @@ python -m tools.mcp_smoke https://STAGING_HOST
 
 This creates two eval users and uses the official SDK to test exact `/mcp`
 discovery, schemas, unauthenticated rejection and isolated empty carts. It
-uses normal TLS certificate validation and prints no bearer tokens. It does
-not test placement or prove human approval. For a disposable local rehearsal,
-use `python -m tools.mcp_smoke http://127.0.0.1:8001 --allow-loopback-http`.
-A separate browser rehearsal must cover signup, cart editing, review, ordinary
-and high-value approvals, a lost response and recovery. See README for the
-local Chrome command. Check correct Host and Origin rejection and SSE delivery
+uses normal TLS certificate validation and keeps bearer tokens out of output.
+On an authorized staging simulator, add `--simulated-checkout` to exercise all
+eight tools with a fresh eval user. This checks selection against search and
+menu, the cart and quote, cross-account denial, idempotent placement, tracking,
+and cancellation. Set the `TWIGGY_MCP_SMOKE_CITY`, `TWIGGY_MCP_SMOKE_DIET`,
+`TWIGGY_MCP_SMOKE_ALLERGENS` and `TWIGGY_MCP_SMOKE_BUDGET` environment variables
+if the defaults do not fit the deployed catalog. For a disposable local
+rehearsal, pass `http://127.0.0.1:8001 --allow-loopback-http` as the origin and
+transport flag.
+
+Use the browser rehearsal for human approval, signup, chat-driven cart edits,
+ordinary and high-value checkout, a lost response, and recovery. See README
+for the local Chrome command. Check Host and Origin rejection and SSE delivery
 through the actual proxy. The example proxy and service have not been tested
 with a real HTTPS deployment.
 

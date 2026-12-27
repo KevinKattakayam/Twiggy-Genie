@@ -6,6 +6,7 @@ from contextlib import closing
 from hashlib import sha256
 from hmac import compare_digest
 import json
+from math import ceil
 import os
 import struct
 import time
@@ -20,10 +21,12 @@ from backend.dev_api import connect
 
 router = APIRouter(prefix='/api/genie/voice')
 MODEL = 'whisper-large-v3-turbo'
+SUPPORTED_MODELS = {MODEL, 'whisper-large-v3'}
 GROQ_API = 'https://api.groq.com/openai/v1'
 SAMPLE_RATE = 16_000
 MAX_SECONDS = 30
 MAX_BYTES = 44 + 2 * SAMPLE_RATE * MAX_SECONDS
+MIN_BYTES = 44 + 2 * SAMPLE_RATE // 100
 CALLS_PER_ACCOUNT = 4
 CALLS_PER_SERVER = 12
 MAX_IN_FLIGHT = 2
@@ -41,17 +44,30 @@ class Transcriber(Protocol):
 class GroqTranscriber:
     provider = 'groq'
 
-    def __init__(self, credential: str):
+    def __init__(self, credential: str, model: str = MODEL):
         self.credential = credential
+        self.model = model
         self.verified_until = 0.0
+        self.cooldown_until = 0.0
+
+    def ensure_available(self):
+        remaining = ceil(self.cooldown_until - time.monotonic())
+        if remaining > 0:
+            self.rate_limited(remaining)
+
+    @staticmethod
+    def rate_limited(seconds):
+        raise HTTPException(429, 'Speech provider rate limit reached. Try again later or type your request.',
+                            headers={'Retry-After': str(seconds)})
 
     async def response(self, http, method, path, **kwargs):
+        self.ensure_available()
         async with http.stream(method, GROQ_API + path, **kwargs) as upstream:
             if upstream.status_code == 429:
                 retry = upstream.headers.get('retry-after', '')
                 seconds = min(max(int(retry), 1), 300) if retry.isascii() and retry.isdigit() and len(retry) <= 6 else WINDOW
-                raise HTTPException(429, 'Speech provider rate limit reached. Try again later or type your request.',
-                                    headers={'Retry-After': str(seconds)})
+                self.cooldown_until = max(self.cooldown_until, time.monotonic() + seconds)
+                self.rate_limited(seconds)
             if upstream.status_code in (401, 403, 404):
                 self.verified_until = 0
                 raise HTTPException(503, 'The configured speech model is unavailable. Use browser speech or type.')
@@ -74,11 +90,11 @@ class GroqTranscriber:
                 headers=headers, timeout=httpx.Timeout(12, connect=5), follow_redirects=False
             ) as http:
                 if self.verified_until <= time.monotonic():
-                    model = await self.response(http, 'GET', '/models/' + MODEL)
-                    if model.get('id') != MODEL:
+                    model = await self.response(http, 'GET', '/models/' + self.model)
+                    if model.get('id') != self.model:
                         raise HTTPException(503, 'The configured speech model is unavailable. Use browser speech or type.')
                     self.verified_until = time.monotonic() + 300
-                fields = {'model': MODEL, 'response_format': 'json', 'temperature': '0'}
+                fields = {'model': self.model, 'response_format': 'json', 'temperature': '0'}
                 if language != 'auto':
                     fields['language'] = language
                 result = await self.response(http, 'POST', '/audio/transcriptions', data=fields,
@@ -101,10 +117,11 @@ _in_flight: set[int] = set()
 def configured_provider() -> Transcriber | None:
     global _groq_provider
     key = os.environ.get('GROQ_API_KEY')
-    if os.environ.get('TWIGGY_SPEECH_PROVIDER', '').strip().lower() != 'groq' or not key:
+    model = os.environ.get('TWIGGY_GROQ_SPEECH_MODEL', MODEL).strip()
+    if os.environ.get('TWIGGY_SPEECH_PROVIDER', '').strip().lower() != 'groq' or not key or model not in SUPPORTED_MODELS:
         return None
-    if _groq_provider is None or _groq_provider.credential != key:
-        _groq_provider = GroqTranscriber(key)
+    if _groq_provider is None or (_groq_provider.credential, _groq_provider.model) != (key, model):
+        _groq_provider = GroqTranscriber(key, model)
     return _groq_provider
 
 
@@ -162,6 +179,8 @@ async def read_recording(request):
     ) != (b'RIFF', len(data)-8, b'WAVE', b'fmt ', 16, 1, 1, SAMPLE_RATE,
           2*SAMPLE_RATE, 2, 16, b'data', len(data)-44):
         raise HTTPException(422, 'Use a supported 16 kHz mono PCM recording.')
+    if len(data) < MIN_BYTES or not any(memoryview(data)[44:]):
+        raise HTTPException(422, 'No usable speech was detected. Try again or type your request.')
     return bytes(data)
 
 

@@ -78,6 +78,11 @@ if not ok:
 print('Configured model appeared in the authenticated account model list.')
 PY
 set -- "$archive" --provider groq --output "$bundle/results" --expected-manifest-sha256 "$expected" --limit "$limit" --pace "$pace" --profile-budget "$budget" --confirm-free-tier
+case "${TWIGGY_ORGANIZER_CAPTURE_PRIVATE:-}" in
+ YES) set -- "$@" --capture-private-observations --capture-private-questions;;
+ '') ;;
+ *) echo 'Set TWIGGY_ORGANIZER_CAPTURE_PRIVATE to YES to retain owner-only observations.' >&2; exit 2;;
+esac
 if [ -n "$plan" ]; then set -- "$@" --plan "$plan"; fi
 set -f
 for case_id in $case_ids; do set -- "$@" --case-id "$case_id"; done

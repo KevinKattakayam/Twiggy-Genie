@@ -1,8 +1,21 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import unittest
 from backend import contextual_intelligence as context, contextual_ranking as ranking
 
 class ContextRankingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_fresh_context_tracks_meal_boundary_without_losing_rain_rule(self):
+        now=datetime(2026,1,2,14,59,tzinfo=timezone.utc)
+        data=await context.describe_context(timezone_name='UTC',now=now)
+        data['weather']={'status':'FRESH','usable_for_context':True,'valid_at':now.isoformat(),
+                         'precipitation_mm':0.5,'weather_code':61}
+        rules=[{'trigger':'lunch','cuisine':'Coastal'}, {'trigger':'afternoon','cuisine':'Thai'},
+               {'trigger':'rain','cuisine':'Noodles'}]
+        self.assertEqual([rule['trigger'] for rule in ranking.active_rules(data,rules,now=now.timestamp())],
+                         ['lunch','rain'])
+        later=(now+timedelta(minutes=2)).timestamp()
+        self.assertEqual([rule['trigger'] for rule in ranking.active_rules(data,rules,now=later)],
+                         ['afternoon','rain'])
+
     async def test_explicit_time_and_rain_freshness(self):
         now=datetime(2026,1,2,13,tzinfo=timezone.utc)
         data=await context.describe_context(timezone_name='UTC',now=now)
@@ -19,7 +32,6 @@ class ContextRankingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ranking.active_rules(data,[{'trigger':'rain','cuisine':'Coastal'}],now=now.timestamp()),[])
 
     async def test_accepted_provider_clock_skew_is_consistent_with_ranking(self):
-        from datetime import timedelta
         now=datetime(2026,1,2,13,tzinfo=timezone.utc)
         data=await context.describe_context(timezone_name='UTC',now=now)
         data['weather']={'status':'FRESH','usable_for_context':True,

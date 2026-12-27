@@ -122,12 +122,13 @@ def interpret_budget(message: str) -> BudgetIntent | None:
 
 def scope_answer(message: str) -> Literal['whole', 'item', 'cancel'] | None:
     """Only an immediate, explicit scope answer resolves a pending amount."""
-    text = re.sub(r'[.!?]+$', '', message.strip().casefold()).strip()
-    text = re.sub(r'^(?:please\s+|the\s+)', '', text)
+    text = ' '.join(message.casefold().replace('’', "'").split()).rstrip('.!?').strip()
+    text = re.sub(r"^(?:please )?(?:(?:i meant|i mean|it is|it's|that is|that's|the budget is) )?"
+                  r'(?:for )?(?:the )?', '', text)
     text = re.sub(r'\s+please$', '', text).strip()
-    if text in {'total', 'whole order', 'whole cart', 'order total', 'everything'}:
+    if text in {'total', 'whole order', 'whole cart', 'entire order', 'entire cart', 'order total', 'everything'}:
         return 'whole'
-    if text in {'each', 'per dish', 'per item', 'per portion', 'each dish', 'each item'}:
+    if text in {'each', 'per dish', 'per item', 'per portion', 'each dish', 'each item', 'each portion'}:
         return 'item'
     if text in {'cancel', 'no', 'never mind', 'nevermind'}:
         return 'cancel'

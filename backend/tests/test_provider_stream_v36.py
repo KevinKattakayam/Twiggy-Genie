@@ -51,6 +51,29 @@ class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
         fn=assistant['tool_calls'][0]['function']
         self.assertEqual((fn['name'],json.loads(fn['arguments'])),('view_cart',{'a':1}))
 
+    async def test_multiline_sse_and_split_crlf_keep_terminal_usage(self):
+        chunks = [
+            b': ping\r', b'\n\r\nevent: message\r\ndata: {"choices": [\r\n',
+            b'data: {"delta": {"content": "Hello"}, "finish_reason": "stop"}]}\r\n\r\n',
+            b'data: {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 3}}\r\n\r\n',
+            b'data: [DONE]\r\n\r\n',
+        ]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=Pieces(chunks)))) as client:
+            assistant,usage=await groq.complete_stream(client,'fixture','fixture',[],[],AsyncMock())
+        self.assertEqual(assistant['content'],'Hello')
+        self.assertEqual(usage,{'prompt_tokens':12,'completion_tokens':3})
+
+    async def test_partial_done_marker_and_post_finish_data_do_not_authorize_tools(self):
+        first=frame({'tool_calls':[{'index':0,'id':'one','type':'function',
+                                  'function':{'name':'view_cart','arguments':'{}'}}]},'tool_calls')
+        for tail in (b'data: [DONE]\n', frame({'content':'late'})+b'data: [DONE]\n\n'):
+            with self.subTest(tail=tail):
+                transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=Pieces([first,tail])))
+                async with httpx.AsyncClient(transport=transport) as client:
+                    with self.assertRaises(groq.GroqError) as error:
+                        await groq.complete_stream(client,'fixture','fixture',[],[],AsyncMock())
+                self.assertIsNone(error.exception.reported_usage)
+
     async def test_interrupted_tool_arguments_never_return_a_call(self):
         pieces=[frame({'tool_calls':[{'index':0,'id':'call-a','type':'function','function':{'name':'add_to_cart','arguments':'{\"dish_id\":'}}]})]
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=Pieces(pieces)))) as client:
@@ -103,7 +126,7 @@ class ProviderStreamHTTPTest(unittest.TestCase):
             tmp=Path(folder); release=tmp/'release'; database=tmp/'app.sqlite3'
             with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
             base=f'http://127.0.0.1:{port}'; bootstrap=tmp/'server.py'
-            bootstrap.write_text('''import asyncio,json,os,uvicorn\nfrom pathlib import Path\nfrom fastapi.responses import StreamingResponse\nfrom backend.app import app\nfrom backend import groq\ngroq.COMPLETIONS_URL=os.environ['TEST_BASE']+'/test/provider'\n@app.post('/test/provider')\nasync def provider():\n async def chunks():\n  obj={'choices':[{'index':0,'delta':{'content':'Here is a tentative idea for your consideration. '*6},'finish_reason':None}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\n'\n  for _ in range(200):\n   if Path(os.environ['TEST_RELEASE']).exists():break\n   await asyncio.sleep(.05)\n  obj={'choices':[{'index':0,'delta':{'content':'Please tell me more.'},'finish_reason':'stop'}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\ndata: [DONE]\\n\\n'\n return StreamingResponse(chunks(),media_type='text/event-stream')\napp.router.routes.insert(0,app.router.routes.pop())\nuvicorn.run(app,host='127.0.0.1',port=%d,ws='none',access_log=False)\n'''%port)
+            bootstrap.write_text('''import asyncio,json,os,uvicorn\nfrom pathlib import Path\nfrom fastapi.responses import StreamingResponse\nfrom backend.app import app\nfrom backend import chat_sse,groq\nchat_sse.HEARTBEAT_SECONDS=.05\ngroq.COMPLETIONS_URL=os.environ['TEST_BASE']+'/test/provider'\n@app.post('/test/provider')\nasync def provider():\n async def chunks():\n  obj={'choices':[{'index':0,'delta':{'content':'Here is a tentative idea for your consideration. '*6},'finish_reason':None}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\n'\n  for _ in range(200):\n   if Path(os.environ['TEST_RELEASE']).exists():break\n   await asyncio.sleep(.05)\n  obj={'choices':[{'index':0,'delta':{'content':'Please tell me more.'},'finish_reason':'stop'}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\ndata: [DONE]\\n\\n'\n return StreamingResponse(chunks(),media_type='text/event-stream')\napp.router.routes.insert(0,app.router.routes.pop())\nuvicorn.run(app,host='127.0.0.1',port=%d,ws='none',access_log=False)\n'''%port)
             env={**os.environ,'TWIGGY_DEV_DB':str(database),'TWIGGY_MCP_URL':base+'/mcp',
                  'TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture-only','GROQ_MODEL':'fixture-only',
                  'TWIGGY_GROQ_STREAMING':'1','NO_PROXY':'127.0.0.1,localhost','TEST_BASE':base,'TEST_RELEASE':str(release)}
@@ -119,16 +142,19 @@ class ProviderStreamHTTPTest(unittest.TestCase):
                         time.sleep(.1)
                     else:self.fail('App not ready')
                     self.assertEqual(client.post('/api/genie/session',json={'city':'Pune','diet':'veg','allergens':[],'budget':500}).status_code,200)
-                    events=[];frames=[]
+                    events=[];frames=[];heartbeats=0
                     with client.stream('POST','/api/genie/chat',json={'message':'Hello there'}) as response:
                         response.raise_for_status()
                         for line in response.iter_lines():
                             if line.startswith('data: '):frames.append(line)
                             if line.startswith('event: '):
                                 kind=line[7:];events.append(kind)
-                                if kind=='provider_draft' and not release.exists():release.touch()
+                            if line==': keep-alive' and 'provider_draft' in events:
+                                heartbeats+=1
+                                if heartbeats==2:release.touch()
                     self.assertIn('provider_draft_clear',events,frames);self.assertIn('done',events)
                     self.assertLess(events.index('provider_draft'),events.index('provider_draft_clear'))
+                    self.assertGreaterEqual(heartbeats,2)
             finally:
                 process.terminate()
                 try:process.wait(timeout=10)

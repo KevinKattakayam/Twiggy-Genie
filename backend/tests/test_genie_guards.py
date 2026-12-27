@@ -37,6 +37,23 @@ class GenieGuardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(genie.quantity_edit_intent('ek aur').quantity, 1)
         self.assertEqual(genie.quantity_edit_intent('do kam millet').operation, 'subtract')
 
+    def test_hindi_quantity_requires_an_exact_count_and_preserves_its_reference(self):
+        cases = [
+            ('इसे तीन कर दो।', ('set', 3, None, True)),
+            ('isko do kar do', ('set', 2, None, True)),
+            ('Mango Rice ko पांच कर दीजिए', ('set', 5, 'mango rice', False)),
+            ('दो और', ('add', 2, None, False)),
+            ('एक कम ise', ('subtract', 1, None, True)),
+        ]
+        for message, expected in cases:
+            with self.subTest(message=message):
+                intent = genie.quantity_edit_intent(message)
+                self.assertEqual((intent.operation, intent.quantity, intent.target, intent.reference), expected)
+        for message in ('इसे − २ कर दो', 'इसे तीन कर दो अगर ठंडा है'):
+            self.assertIsNone(genie.quantity_edit_intent(message))
+        with self.assertRaises(genie.CompoundQuantityEdit):
+            genie.quantity_edit_intent('बिना मूंगफली इसे तीन कर दो')
+
     async def test_quantity_edit_binds_mutation_to_observed_cart(self):
         pending = {'quantity':2, 'operation':'add', 'cart_version':7}
         item = {'dish_id':'fixture-dish', 'name':'Fixture dish', 'quantity':1}

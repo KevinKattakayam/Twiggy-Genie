@@ -107,6 +107,20 @@ def extract_constrained_discovery(message: str) -> FoodContinuation | None:
     does not interpret merchant text or grant authority to edit an order.
     """
     from backend.policy import normalize_allergen
+    # A diner count is a proposed search quantity. The recommendation
+    # confirmation still asks the customer to confirm the number of portions.
+    serving=re.fullmatch(
+        r'(?i)\s*(?:(?:find|show|order|get)(?:\s+me)?\s+)?'
+        r'([a-z][a-z -]{1,79}?)\s+for\s+([a-z]+|[0-9]{1,2})(?:\s+(?:people|diners))?\s*[.!?]?\s*',
+        message)
+    if serving:
+        name, count=serving.groups()
+        quantity=portion_count(count)
+        if quantity and not re.search(
+                r'(?i)\b(?:no|not|without|only|or|and|allerg\w*|free|veg(?:etarian)?|jain|spic\w*|'
+                r'mild|in|within|under|at|from|for|food|something|anything|breakfast|lunch|dinner|'
+                r'dessert|add|replace|remove|put|swap|set|show|order|find|get|search|want|budget)\b',name):
+            return FoodContinuation(food_query=name.strip(),quantity=quantity)
     broad=re.fullmatch(r'(?i)\s*(?:(?:find|show|browse|search\s+for)(?:\s+me)?\s+)?'
         r'(vegetarian|veg|jain)\s+(?:food|dishes|options)(?:\s*,\s*|\s+)'
         r'(?:without\s+([a-z][a-z -]{0,28})|([a-z][a-z -]{0,28})[ -]+free)\s*[.!?]?\s*',message)
@@ -131,6 +145,21 @@ def extract_constrained_discovery(message: str) -> FoodContinuation | None:
     return FoodContinuation(food_query=food.strip(),restaurant_query=(restaurant or '').strip(),
         requested_diet='veg' if diet.casefold() in {'veg','vegetarian'} else 'jain',
         request_allergens=[normalize_allergen(allergen)] if allergen else [])
+
+
+def portion_count(value: str) -> int | None:
+    try:
+        count=int(value)
+    except ValueError:
+        numbers=('one','two','three','four','five','six','seven','eight','nine','ten')
+        count=numbers.index(value.casefold())+1 if value.casefold() in numbers else 0
+    return count if 1<=count<=20 else None
+
+
+def portion_answer(message: str) -> int | None:
+    match=re.fullmatch(r'(?i)\s*(?:(?:i\s+mean|confirm|use)\s+)?([a-z]+|[0-9]{1,2})\s+'
+                       r'(?:portions?|servings?|plates?)(?:\s+please)?\s*[.!]?\s*',message)
+    return portion_count(match[1]) if match else None
 
 
 def unambiguous(intent: FoodContinuation, user: dict, catalog: list) -> bool:
