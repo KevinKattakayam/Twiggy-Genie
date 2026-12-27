@@ -57,6 +57,7 @@ class CompoundReview(BaseModel):
     recommendation: RecommendationRevision | None = None
     deadline: float
     correction_pending: bool = False
+    correction_wording: str | None = Field(default=None,max_length=2000)
 
 
 class ReplacementQuestion(BaseModel):

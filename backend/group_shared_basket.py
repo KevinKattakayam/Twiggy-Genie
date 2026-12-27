@@ -141,8 +141,12 @@ def propose(path,uid,group_id,revision,items,*,bearer_digest=None,now=None):
         return _create_review(db,uid,group_id,revision,previous,computed,stamp)
 
 
-def _create_review(db,uid,group_id,revision,previous,computed,stamp,*,departure=None,expires_at=None):
+def _create_review(db,uid,group_id,revision,previous,computed,stamp,*,departure=None,expires_at=None,obligations=None):
     payload={'schema':SCHEMA,'basket':computed,'previous':{'selection_id':previous[0],'digest':sha256(previous[1].encode()).hexdigest()} if previous else None}
+    if obligations is None:
+        obligations=repair_obligations(db,group_id,computed)
+    if obligations:
+        payload['repair_obligations']=obligations
     if departure:
         payload['departure_consent']=departure
     if db.execute("SELECT count(*) FROM group_shared_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:raise groups.GroupConflict('Too many pending reviews.')
@@ -272,6 +276,68 @@ def participant_shares(items,member_id):
     ) for item in items for own in item['shares'] if own['member_id']==member_id}
 
 
+def repair_obligations(db,group_id,quote,*,catalog=None,listings=None):
+    """Bind each participant's obligation to authenticated review evidence."""
+    from backend.group_mixed_basket import _consent_catalog
+    if catalog is None:
+        catalog=commerce.catalog(db)
+    if listings is None:
+        listings=_consent_catalog(catalog)
+    partitions=Counter()
+    for item in quote['items']+quote['personal_items']:
+        listing=listings.get(item['dish_id'])
+        if listing is None or type(listing[1]) is not int or listing[1]*item['quantity']!=item['subtotal_paise']:
+            return {}
+        partitions[listing[0]]+=item['subtotal_paise']
+    restaurants={venue['id']:{field:venue.get(field) for field in ('city','latitude','longitude','open')}
+                 for venue in catalog if venue['id'] in partitions}
+    bindings={key:value for key,value in quote['bindings'].items()
+              if key not in ('group_revision','catalog_revision')}
+    result={}
+    for uid,member,revision in db.execute('SELECT user_id,member_id,selection_revision FROM collaborative_members_v1 WHERE group_id=?',
+                                          (group_id,)).fetchall():
+        personal=db.execute("""SELECT dish_id,quantity,locked FROM collaborative_selections_v1
+            WHERE group_id=? AND user_id=? ORDER BY dish_id""",(group_id,uid)).fetchall()
+        shares=participant_shares(quote['items'],member)
+        selections={entry[0] for entry in personal} | {share[0] for share in shares.values()}
+        locks=[lock for lock in quote.get('locks',[])
+               if lock['member_id']==member or lock['selection_id'] in shares]
+        result[member]=digest({
+            'identity':[uid,revision],'bindings':bindings,'personal':personal,'shares':shares,
+            'locks':locks,'listings':{dish:listings[dish] for dish in selections},
+            'restaurant_subtotals':partitions,'restaurants':restaurants,
+            'delivery_address':commerce.profile(db,uid).get('address'),
+        })
+    return result
+
+
+def repair_consent_source(db,host,group_id,revision,previous,stamp):
+    source=db.execute("""SELECT r.review_id,r.quote_id,r.quote_json,r.expires_at
+        FROM group_fractional_selections_v1 b JOIN group_shared_reviews_v1 r ON r.review_id=b.review_id
+        WHERE b.selection_id=? AND b.group_id=? AND b.active=1 AND r.state='PREPARED' AND r.expires_at>?""",
+        (previous[0],group_id,stamp)).fetchone()
+    if not source:
+        return None
+    review_id,checksum,raw,expiry=source
+    try:
+        payload=json.loads(raw)
+        saved=json.loads(previous[1])
+        if digest(payload)!=checksum or not payload.get('repair_obligations') or not all(
+                saved.get(key)==value for key,value in payload['basket'].items() if key!='bindings'):
+            return None
+    except (ValueError,TypeError,KeyError):
+        return None
+    group=groups._group(db,host,group_id,revision,host=True)
+    approvals=db.execute("""SELECT a.member_id,a.user_id,a.selection_revision
+        FROM group_shared_review_approvals_v1 a JOIN group_shared_consent_scope_v1 s
+          ON s.review_id=a.review_id AND s.member_id=a.member_id
+        JOIN collaborative_members_v1 m ON m.group_id=? AND m.member_id=a.member_id
+          AND m.user_id=a.user_id AND m.selection_revision=a.selection_revision
+        WHERE a.review_id=? AND s.shared_budget_paise IS ? AND s.allow_multiple_restaurants=?""",
+        (group_id,review_id,group[2],groups.multiple_restaurants(db,group_id))).fetchall()
+    return review_id,checksum,expiry,payload['repair_obligations'],approvals
+
+
 def review_allocation_change(db,host,group_id,revision,previous,current,stamp,evidence):
     _,_,saved,source,checksum,expiry,approvals=evidence
     # The only permitted difference here is who pays for already approved
@@ -340,7 +406,7 @@ def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
 
     Searches dish identities and bounded cost-weight adjustments while preserving
     purchased quantities, participants, and participant-owned locks. Changes are
-    only proposed: every participant must approve the exact revised basket.
+    proposed for approval, with consent carried only for equivalent obligations.
     """
     stamp=time.time() if now is None else now
     candidate_limit=_repair_limit('TWIGGY_GROUP_REPAIR_CANDIDATES',512,4096)
@@ -363,6 +429,9 @@ def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
         if candidate_limit<len(items):raise groups.GroupConflict('Repair candidate limit is below the number of selections.')
         locks=_locks(db,group_id);locked={entry['selection_id'] for entry in locks}
         catalog=commerce.catalog(db);counts=Counter(d['id'] for r in catalog for d in r['dishes'])
+        from backend.group_mixed_basket import _consent_catalog
+        listings=_consent_catalog(catalog)
+        consent=repair_consent_source(db,uid,group_id,revision,previous,stamp)
         candidates=sorted(dish for dish,count in counts.items() if count==1)
         options=[];checks=0;incomplete=any(count!=1 for count in counts.values());unknown=False
         per_selection=max(1,candidate_limit//len(items))
@@ -416,7 +485,18 @@ def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             try:computed=_compute(db,uid,group_id,revision,proposed)
             except groups.GroupConflict:computed=None
             if computed is not None:
-                review=_create_review(db,uid,group_id,revision,previous,computed,stamp)
+                obligations=repair_obligations(db,group_id,computed,catalog=catalog,listings=listings)
+                eligible=[]
+                if consent:
+                    source,checksum,expiry,saved,approvals=consent
+                    eligible=[entry for entry in approvals if entry[0] in obligations
+                              and obligations[entry[0]]==saved.get(entry[0])]
+                evidence={'source_review_id':source,'source_payload_sha256':checksum,
+                          'members':sorted(entry[0] for entry in eligible)} if eligible else None
+                review=_create_review(db,uid,group_id,revision,previous,computed,stamp,
+                    departure=evidence,expires_at=expiry if eligible else None,obligations=obligations)
+                if eligible:
+                    store_equivalent_approvals(db,uid,group_id,revision,review['review_id'],eligible,stamp)
                 alternatives.append({**review,'changed_selections':sum(proposed[i]['dish_id']!=items[i]['dish_id'] for i in range(len(items))),
                     'changed_allocations':sum(options[i][indices[i]]['changed_allocation'] for i in range(len(items)))})
                 if len(alternatives)>=alternative_limit:break
@@ -428,7 +508,7 @@ def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
         if alternatives:
             return {**alternatives[0],'alternatives':alternatives,'search_complete':complete,
                 'candidate_checks':checks,'combinations_checked':tested,
-                'message':'Compare the current eligible baskets. Every participant must review the chosen basket.'}
+                'message':'Compare the eligible baskets and collect any remaining approvals.'}
         return {'status':'NO_VERIFIED_ALTERNATIVE' if complete and not locks else 'NEEDS_CUSTOMER_DECISION',
                 'search_complete':complete,'candidate_checks':checks,'combinations_checked':tested,
                 'message':'No verified basket was found within this search. Check locks, budgets and participant requirements.',
@@ -447,6 +527,8 @@ def _review(db,uid,group_id,review_id,now,host=False):
         if payload['previous']!=expected:raise ValueError()
         calculated=_compute(db,row[0],group_id,row[1],_request_items(payload['basket']['items']),allow_empty=payload['basket'].get('individual_only') is True)
         if calculated!=payload['basket']:raise ValueError()
+        if 'repair_obligations' in payload and repair_obligations(db,group_id,calculated)!=payload['repair_obligations']:
+            raise ValueError()
         return member,row,payload
     except (TypeError,ValueError,KeyError,groups.GroupConflict):raise groups.GroupConflict('Basket review is stale.') from None
 

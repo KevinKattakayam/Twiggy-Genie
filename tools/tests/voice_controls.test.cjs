@@ -10,8 +10,11 @@ class Control {
   dispatchEvent(event) { this.events.push(event.type); }
 }
 function setup(overrides = {}) {
-  const elements = Object.fromEntries(['start', 'stop', 'play', 'stopPlayback', 'language', 'message', 'status', 'partial', 'composer'].map(name => [name, new Control()]));
+  const elements = Object.fromEntries(['start', 'stop', 'play', 'stopPlayback', 'language', 'message', 'status', 'partial', 'composer', 'mode', 'panel', 'cancel'].map(name => [name, new Control()]));
   elements.language.value = 'hi-IN';
+  elements.language.options = ['en-IN','hi-IN','auto'].map(value=>({value}));
+  elements.mode.value = 'browser';
+  elements.mode.options = ['browser','groq'].map(value=>({value}));
   const instances = [];
   class Recognition {
     constructor() { instances.push(this); }
@@ -107,8 +110,9 @@ test('playback stops recognition and preserves only finalized editable speech', 
   assert.equal(synthesis.spoken.length,1);
   assert.deepEqual(e.message.events,['input']);
 });
-test('starting recognition interrupts playback and ignores stale playback events', () => {
-  const {elements:e, instances, synthesis} = setup();
+test('starting recognition interrupts playback and ignores stale playback events', t => {
+  const {elements:e, instances, synthesis, controller} = setup();
+  t.after(()=>controller.dispose());
   e.play.fire('click'); const utterance=synthesis.spoken[0]; utterance.onstart();
   e.start.fire('click');
   assert.equal(instances.length,1);
@@ -116,4 +120,171 @@ test('starting recognition interrupts playback and ignores stale playback events
   assert.equal(synthesis.cancels,2);
   instances[0].onstart(); utterance.onend();
   assert.match(e.status.textContent,/Listening/);
+});
+
+const tick = () => new Promise(resolve=>setImmediate(resolve));
+
+function setupGroq(overrides={}) {
+  const events=[];
+  const audio=new Blob([new Uint8Array(80)], {type:'audio/wav'});
+  const fixture=setup({
+    capture:{supported:true, async start(signal) {
+      events.push('recording');
+      signal.addEventListener('abort',()=>events.push('released'),{once:true});
+      return {async stop(){events.push('stopped');return audio;}};
+    }},
+    serverOptions:async()=>({server_transcription:true,provider:'groq',recording_binding:'a'.repeat(64)}),
+    async transcribe(blob, language, signal) {
+      assert.equal(blob, audio);
+      assert.equal(signal.aborted, false);
+      events.push(language);
+      return {text:'दो wraps'};
+    },
+    ...overrides
+  });
+  fixture.elements.panel.open=true;
+  fixture.elements.panel.fire('toggle');
+  return {...fixture, events};
+}
+
+test('Groq mode records on click and sends audio only when the user requests transcription',async t => {
+  const {elements:e, events, instances, controller}=setupGroq();
+  t.after(()=>controller.dispose());
+  await tick();
+  assert.equal(e.mode.value,'groq');
+  assert.equal(e.language.value,'auto');
+  assert.match(e.start.textContent,/Groq/);
+  assert.deepEqual(events,[]);
+  e.start.fire('click');
+  await tick();
+  assert.deepEqual(events,['recording']);
+  assert.match(e.status.textContent,/Recording/);
+  assert.equal(e.message.value,'');
+  e.stop.fire('click');
+  await tick();
+  assert.deepEqual(events,['recording','stopped','auto','released']);
+  assert.equal(e.message.value,'दो wraps');
+  assert.deepEqual(e.message.events,['input']);
+  assert.deepEqual(instances,[]);
+});
+
+test('canceling permission or processing ignores late audio and leaves typed text editable',async t => {
+  let settlePermission, settleTranscript;
+  const signalList=[];
+  const {elements:e, controller}=setupGroq({
+    capture:{supported:true, start(signal){
+      signalList.push(signal);
+      return new Promise(resolve=>{ settlePermission=resolve; });
+    }},
+    transcribe:(_, language, signal)=>{
+      assert.equal(language,'hi');
+      signalList.push(signal);
+      return new Promise(resolve=>{ settleTranscript=resolve; });
+    },
+  });
+  t.after(()=>controller.dispose());
+  await tick();
+  e.start.fire('click');
+  e.cancel.fire('click');
+  assert.equal(signalList[0].aborted,true);
+  const handle={async stop(){return new Blob([new Uint8Array(80)]);}};
+  settlePermission(handle);
+  await tick();
+  assert.equal(e.stop.disabled,true);
+  e.language.value='hi-IN';
+  e.start.fire('click');
+  settlePermission(handle);
+  await tick();
+  e.stop.fire('click');
+  await tick();
+  assert.match(e.status.textContent,/Processing/);
+  e.message.value='My typed message';
+  e.composer.fire('submit');
+  assert.equal(signalList[2].aborted,true);
+  settleTranscript({text:'Old recording'});
+  await tick();
+  assert.equal(e.message.value,'My typed message');
+});
+
+test('rate-limited Groq does not send to browser recognition and the customer can switch explicitly',async t=>{
+  const {elements:e, instances, controller}=setupGroq({
+    transcribe:async()=>{throw Object.assign(new Error('Unavailable'),{status:429,retryAfter:17});}
+  });
+  t.after(()=>controller.dispose());
+  await tick();
+  e.start.fire('click');
+  await tick();
+  e.stop.fire('click');
+  await tick();
+  assert.match(e.status.textContent,/17 seconds/);
+  assert.equal(e.message.value,'');
+  assert.equal(instances.length,0);
+  e.mode.value='browser';
+  e.mode.fire('change');
+  e.start.fire('click');
+  assert.equal(instances.length,1);
+});
+
+test('playback prefers a matching Hindi voice when the reply uses Devanagari', () => {
+  const {elements:e, synthesis}=setup({lastReply:()=> 'आपका खाना तैयार है'});
+  synthesis.getVoices=()=>[{lang:'en-US'},{lang:'hi-IN'}];
+  e.language.value='en-IN';
+  e.play.fire('click');
+  assert.equal(synthesis.spoken[0].lang,'hi-IN');
+  assert.equal(synthesis.spoken[0].voice.lang,'hi-IN');
+});
+
+test('voice worklet resamples microphone audio to the authenticated upload format', () => {
+  const vm=require('node:vm');
+  const fs=require('node:fs');
+  const worklet=fs.readFileSync(require.resolve('../../frontend/voice-capture-worklet.js'),'utf8');
+  for(const sourceRate of [44100,48000]){
+    let processor;
+    const blocks=[];
+    vm.runInNewContext(worklet,{
+      sampleRate:sourceRate,
+      AudioWorkletProcessor:class {constructor(){this.port={postMessage:message=>blocks.push(message)};}},
+      registerProcessor(name, implementation){
+        assert.equal(name,'twiggy-voice-capture');
+        processor=new implementation();
+      }
+    });
+    const input=new Float32Array(sourceRate).fill(0.5);
+    for(let index=0;index<input.length;index+=128) processor.process([[input.subarray(index,index+128)]]);
+    processor.port.onmessage();
+    assert.ok(blocks.at(-1).final);
+    assert.equal(blocks.reduce((sum, block)=>sum+block.samples.length,0),16000);
+    assert.equal(blocks[0].samples[0],16384);
+  }
+});
+
+test('recording captures a bounded WAV and releases the microphone when stopped',async () => {
+  const voiceCapture=require('../../frontend/voice-capture.js');
+  let stopped=false, closed=false;
+  const microphone={getTracks:()=>[{stop(){stopped=true;}}]};
+  const capture=voiceCapture({
+    navigator:{mediaDevices:{async getUserMedia(){return microphone;}}},
+    AudioContext:class{
+      constructor(){this.audioWorklet={async addModule(path){assert.equal(path,'/assets/voice-capture-worklet.js');}};}
+      async resume(){}
+      createMediaStreamSource(){return {connect(){},disconnect(){}};}
+      async close(){closed=true;}
+    },
+    AudioWorkletNode:class{
+      connect(){}
+      disconnect(){}
+      constructor(){this.port={postMessage:()=>this.port.onmessage({data:{samples:new Int16Array([4,-8]),final:true}})};}
+    }
+  });
+  const recording=await capture.start(new AbortController().signal);
+  const wav=await recording.stop();
+  const header=new DataView(await wav.arrayBuffer());
+  assert.equal(wav.type,'audio/wav');
+  assert.equal(wav.size,48);
+  assert.equal(header.getUint32(0),0x52494646);
+  assert.equal(header.getUint32(24,true),16000);
+  assert.equal(header.getUint32(40,true),4);
+  assert.equal(header.getInt16(46,true),-8);
+  assert.equal(stopped,true);
+  assert.equal(closed,true);
 });

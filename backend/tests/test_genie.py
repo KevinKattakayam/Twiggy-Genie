@@ -896,6 +896,8 @@ class GenieTest(unittest.TestCase):
             self.assertIsNone(proposal)
             self.assertIn('activity changed', stream)
             ask(c, 'under ₹300')
+            self.assertEqual(self.post(c, 'preview')['status'], 'REJECTED')
+            self.assertIn('cancelled', ask(c, 'cancel')[0])
             self.assertEqual(self.post(c, 'preview')['status'], 'OK')
             self.assertIsNone(ask(c, 'total')[1])
             stream, proposal = ask(c, 'increase it by ₹50')
@@ -917,9 +919,11 @@ class GenieTest(unittest.TestCase):
             self.assertEqual([d['id'] for r in result['continuation']['data']['restaurants'] for d in r['matching_dishes']], ['d1'])
             self.assertIsNone(c.get('/api/genie/state').json()['order_id'])
             stream, proposal = ask(c, 'add 2 portions, keeping the whole order under ₹500')
-            self.assertIn('repeat your food request', stream)
-            self.assertEqual(proposal['review']['snapshot']['constraints']['budget_paise'], 49999)
-            self.assertEqual(c.get('/api/genie/state').json()['cart']['items'], [])
+            self.assertIn('clarify the dish and any restrictions', stream)
+            self.assertIsNone(proposal)
+            unchanged=c.get('/api/genie/state').json()['cart']
+            self.assertEqual(unchanged['constraints']['budget_paise'],29999)
+            self.assertEqual(unchanged['items'], [])
             stream, proposal = ask(c, 'paneer from sample spice kitchen, ₹200 per dish and ₹500 total')
             self.assertIn('If approved, I will search', stream)
             self.assertEqual((proposal['review']['snapshot']['constraints']['budget_paise'],

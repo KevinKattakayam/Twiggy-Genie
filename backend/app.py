@@ -439,7 +439,7 @@ class PrivateAPIResponses:
     async def __call__(self, scope, receive, send):
         if (postgres_enabled() and scope['type']=='http' and scope['path'].startswith('/api/genie/')
                 and scope['path'] not in ('/api/genie/signup','/api/genie/login','/api/genie/logout','/api/genie/profile','/api/genie/state','/api/genie/chat','/api/genie/cart','/api/genie/cart/settle','/api/genie/cart/replacement-review','/api/genie/proposals/apply','/api/genie/proposals/decline','/api/genie/preview','/api/genie/decline','/api/genie/approve','/api/genie/approve/retry','/api/genie/recover','/api/genie/order/events','/api/genie/order/track','/api/genie/order/cancel')
-                and scope['path'] != '/api/genie/cart-review-checkpoints'
+                and scope['path'] not in ('/api/genie/cart-review-checkpoints', '/api/genie/voice/options', '/api/genie/voice/transcribe')
                 and not re.fullmatch(r'/api/genie/cart-review-checkpoints/[A-Za-z0-9_-]{16,120}/(?:resume|delete)',scope['path'])
                 and not re.fullmatch(r'/api/genie/cart/operations/[A-Za-z0-9_-]{16,80}/reconcile',scope['path'])):
             return await JSONResponse({'detail':'This customer capability is not yet available for PostgreSQL.'},status_code=503)(scope,receive,send)
@@ -682,6 +682,8 @@ async def v20_order(action: str,body: genie_module.OrderAction,request: Request,
 app.include_router(genie_router)
 from backend.group_tracking_stream import router as group_tracking_router
 app.include_router(group_tracking_router)
+from backend.speech import router as speech_router
+app.include_router(speech_router)
 app.mount('/assets', StaticFiles(directory=ROOT / 'frontend'), name='assets')
 
 @app.get('/')

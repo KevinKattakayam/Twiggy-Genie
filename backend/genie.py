@@ -2988,6 +2988,8 @@ async def search_continuation(mcp, intent, cart, uid, expected):
     """Apply request-only restrictions to an actual authenticated MCP search."""
     if proposals.clarification_fingerprint(DB, uid) != expected:
         raise ValueError('state changed')
+    if intent.spice_required:
+        raise ValueError('Clarify the requested numeric spice level before searching.')
     constraints = cart['constraints']
     restrictions = frozenset(constraints['profile_allergens'] + constraints['request_allergens'] + intent.request_allergens)
     diet = constraints['diet']
@@ -3157,7 +3159,7 @@ async def decide_spice(body: SpiceDecision, request: Request,
                 try:
                     cart = await view(mcp)
                     expected = proposals.clarification_fingerprint(DB, s['uid'])
-                    found = await search_continuation(mcp, pending['intent'], cart, s['uid'], expected)
+                    found = await search_continuation(mcp, pending['intent'].model_copy(update={'spice_required':False}), cart, s['uid'], expected)
                 except Exception:
                     return {'status':'UNAVAILABLE', 'message':'The spice requirement was removed, but the search did not complete.'}
             return {'status':'OK', 'message':'Search without a spice requirement complete; no item was added.',
@@ -3848,50 +3850,6 @@ async def demo_turn(message, mcp):
         return
     if text in {'yes','yes please','confirm','order','place order'}:
         yield ('text', {'text':'Please use Review order and its approval button. A chat message cannot place an order.'}); return
-    # Use the same bounded intent parser as the model-driven path. Only
-    # absolute edits are handled here; incremental edits retain their existing
-    # development-provider behavior.
-    try:
-        quantity_request = quantity_edit_intent(message)
-    except ValueError:
-        yield ('text', {'text':'Quantity must be between one and twenty.'}); return
-    if quantity_request and quantity_request.operation == 'set':
-        target, quantity = quantity_request.target, quantity_request.quantity
-        yield ('tool_started', {'label':LABELS['view_cart'], 'tool':'view_cart', 'source':'application'})
-        cart = await execute_tool(mcp, 'view_cart', {})
-        yield ('tool_completed', {'label':LABELS['view_cart'], 'tool':'view_cart', 'source':'application', 'status':cart['status']})
-        items = cart.get('data', {}).get('items', [])
-        if target is not None:
-            items = [item for item in items if target in item['name'].casefold()]
-        if len(items) != 1:
-            yield ('text', {'text':'Which cart item should I change?'}); return
-        yield ('tool_started', {'label':LABELS['add_to_cart'], 'tool':'add_to_cart', 'source':'application'})
-        result = await execute_tool(mcp, 'add_to_cart', {'dish_id':items[0]['dish_id'],'quantity':quantity,'operation':'set','expected_cart_version':cart['data']['cart_version']})
-        yield ('tool_completed', {'label':LABELS['add_to_cart'], 'tool':'add_to_cart', 'source':'application', 'status':result['status']})
-        updated=confirmed_cart_event(result)
-        if updated is not None:yield ('cart',updated)
-        yield ('text', {'text':'Cart updated.' if result['status']=='OK' else result.get('message','The cart could not be updated.')}); return
-    swap = re.fullmatch(r'(?:please )?(?:swap|replace) (.+?) (?:for|with) (.+?)[.!]?', text)
-    if swap and 'spicy' not in text:
-        old_text, new_text = (part.removeprefix('the ') for part in swap.groups())
-        yield ('tool_started', {'label':LABELS['view_cart'], 'tool':'view_cart', 'source':'application'})
-        cart = await execute_tool(mcp, 'view_cart', {})
-        yield ('tool_completed', {'label':LABELS['view_cart'], 'tool':'view_cart', 'source':'application', 'status':cart['status']})
-        old = [i for i in cart.get('data', {}).get('items', []) if old_text.strip() in i['name'].casefold()]
-        if len(old) != 1:
-            yield ('text', {'text':'Which item in your cart should I replace?'}); return
-        yield ('tool_started', {'label':LABELS['search_restaurants'], 'tool':'search_restaurants', 'source':'application'})
-        found = await execute_tool(mcp, 'search_restaurants', {'query':new_text.strip()})
-        yield ('tool_completed', {'label':LABELS['search_restaurants'], 'tool':'search_restaurants', 'source':'application', 'status':found['status']})
-        choices = [d for r in found.get('data', {}).get('restaurants', []) for d in r['matching_dishes'] if new_text.strip() in d['name'].casefold()]
-        if len(choices) != 1:
-            yield ('text', {'text':'I cannot identify one eligible replacement. Which listed dish would you like? Your cart is unchanged.'}); return
-        yield ('tool_started', {'label':LABELS['add_to_cart'], 'tool':'add_to_cart', 'source':'application'})
-        result = await execute_tool(mcp, 'add_to_cart', {'dish_id':choices[0]['id'], 'replace_dish_id':old[0]['dish_id'], 'quantity':old[0]['quantity'], 'operation':'replace', 'expected_cart_version':cart['data']['cart_version']})
-        yield ('tool_completed', {'label':LABELS['add_to_cart'], 'tool':'add_to_cart', 'source':'application', 'status':result['status']})
-        updated=confirmed_cart_event(result)
-        if updated is not None:yield ('cart',updated)
-        yield ('text', {'text':'Cart updated.' if result['status']=='OK' else 'The replacement could not be applied. Your original cart is unchanged.'}); return
     if 'swap' in text or 'spicy' in text or 'minute' in text or 'under' in text or 'allerg' in text:
         yield ('provider_limitation', {'provider':'demo','reason':'request_outside_demo_grammar'})
         yield ('text', {'text':'The development script cannot verify that request. Please choose a listed dish and set dietary preferences in your profile; spice and delivery time are unavailable in this sample.'}); return
@@ -4102,34 +4060,82 @@ async def create_model_compound_review(message,s,mcp,arguments,*,current=None,co
         raise ValueError('Review earlier search restrictions before changing the cart')
     scope=s.get('_chat_scope')
     if not isinstance(scope,str):raise ValueError('Review scope unavailable')
-    deadline=time.time()+proposals.TTL
     if correction is not None:
-        index,prior=correction
-        if (len(draft.operations)!=1 or not 0<=index<len(prior.intent.operations)
-                or fingerprint!=prior.fingerprint or current['cart_version']!=prior.cart_version
-                or prior.deadline<=time.time()):
-            raise commerce.Rejected('The earlier cart review is no longer current.')
-        preserved=prior.recommendation.model_dump() if prior.recommendation else None
-        if dependency and preserved and dependency!=preserved:
-            raise commerce.Rejected('The correction refers to a different search. Please repeat the complete request.')
-        dependency=dependency or preserved
-        operations=list(prior.intent.operations)
-        operations[index]=draft.operations[0]
-        requirements=prior.intent.requirements
-        if requirements and draft.requirements:
-            requirements=food_continuation.refine(requirements,draft.requirements)
-        else:
-            requirements=requirements or draft.requirements
-        draft=compound_cart.Intent(operations=operations,requirements=requirements)
-        message=f'Edit {index+1}: {message}'
-        deadline=min(deadline,prior.deadline)
+        return stage_compound_correction(s,current,message,draft,*correction,dependency=dependency)
     pending=chat_continuation.CompoundReview(intent=draft,message=message,
-        fingerprint=fingerprint if correction else context['fingerprint'] if dependency else fingerprint,
-        cart_version=current['cart_version'],deadline=deadline,
+        fingerprint=context['fingerprint'] if dependency else fingerprint,
+        cart_version=current['cart_version'],deadline=time.time()+proposals.TTL,
         recommendation=chat_continuation.RecommendationRevision(**dependency) if dependency else None)
     review=issue_compound_review(s,scope,pending)
     s['compound_review_draft']=pending
     return review
+
+
+def stage_compound_correction(s,current,wording,draft,index,prior,*,dependency=None):
+    from backend import chat_continuation,compound_cart
+    fingerprint=proposals.clarification_fingerprint(DB,s['uid'])
+    operations=[]
+    requirements=draft.requirements
+    recommendation=None
+    deadline=time.time()+proposals.TTL
+    if prior is not None:
+        if (fingerprint!=prior.fingerprint or current['cart_version']!=prior.cart_version
+                or prior.deadline<=time.time()):
+            raise commerce.Rejected('The earlier cart review is no longer current.')
+        operations=list(prior.intent.operations)
+        before=prior.intent.requirements
+        if index is None:
+            requirements=compound_cart.revise_requirements(before,requirements)
+        else:
+            if len(draft.operations)!=1 or not 0<=index<len(operations):
+                raise commerce.Rejected('Choose one edit to correct.')
+            operations[index]=draft.operations[0]
+            requirements=food_continuation.refine(before,requirements) if before and requirements else before or requirements
+        recommendation=prior.recommendation
+        if dependency:
+            latest=chat_continuation.RecommendationRevision(**dependency)
+            if recommendation and recommendation!=latest:
+                raise commerce.Rejected('The correction refers to a different search. Please repeat the complete request.')
+            recommendation=latest
+        deadline=min(deadline,prior.deadline)
+    label='Requirements' if index is None else f'Edit {index+1}'
+    pending=chat_continuation.CompoundReview(
+        intent=compound_cart.Intent(operations=operations,requirements=requirements),
+        message=f'{label}: {wording}'[:2000],fingerprint=fingerprint,cart_version=current['cart_version'],
+        deadline=deadline,recommendation=recommendation)
+    result=issue_compound_review(s,s['_chat_scope'],pending)
+    s['compound_review_draft']=pending
+    return result
+
+
+async def revise_recommendation_requirements(s,mcp,change):
+    """Recompute the owner's previous search without changing the cart."""
+    from backend import compound_cart
+    context=s.get('recommendation_context') or {}
+    if not context.get('requirements') or not context.get('candidates'):
+        raise ValueError('There is no verified search to revise.')
+    previous=food_continuation.FoodContinuation.model_validate(context['requirements'])
+    evidence=recommendation_assurance.verify(DB,s,{
+        'context_id':context['id'],'candidate_ids':context['candidates'],'quantity':previous.quantity,
+    })
+    if evidence.get('status')!='OK':
+        raise ValueError('The earlier search is stale.')
+    request=compound_cart.revise_requirements(previous,change)
+    fingerprint=context['fingerprint']
+    current=await view(mcp)
+    found=await search_continuation(mcp,request,current,s['uid'],fingerprint)
+    issued=recommendation_assurance.issue(DB,s,found['data'],requirements=request,
+        expected_fingerprint=fingerprint,expected_intent_revision=context['intent_revision'])
+    if not issued['candidate_ids']:
+        return {'restaurants':[],'read_only':True,'allow_alternatives':False,
+                'notice':'No eligible listing was verified for the revised search.'}
+    checked=recommendation_assurance.verify(DB,s,{
+        'context_id':issued['context_id'],'candidate_ids':issued['candidate_ids'],'quantity':request.quantity,
+    })
+    if checked.get('status')!='OK':
+        raise ValueError('The search results changed.')
+    return grounded_recommendation_event(save_verified_recommendation(s,checked),found['data'].get('source'),session=s)
+
 
 
 def issue_compound_review(s,scope,pending):
@@ -4212,12 +4218,16 @@ def quantity_edit_intent(message):
     return QuantityEditIntent(operation=operation, quantity=count, target=target, reference=reference)
 
 
-async def validate_quantity_edit(mcp, intent, args):
+async def validate_quantity_edit(mcp, intent, args, *, session=None):
     current = await call(mcp, 'view_cart', {})
     if current.get('status') != 'OK':
         return {'status':'REJECTED', 'message':'Could not verify the current cart.'}
     items = current['data'].get('items', [])
-    matches = [item for item in items if intent.target is None or intent.target in item['name'].casefold()]
+    from backend.search import literal_contains
+    matches = [item for item in items if intent.target is None or literal_contains(item['name'],intent.target)]
+    if intent.reference and session is not None:
+        reference=current_cart_reference(session,current['data'])
+        matches=[reference] if reference else []
     if len(matches) != 1:
         return {'status':'CLARIFY', 'message':'Which cart item should I change?',
                 'pending': {'operation': intent.operation, 'quantity': intent.quantity,
@@ -4276,7 +4286,8 @@ async def resolve_pending_quantity(mcp, pending, message, *, session=None):
     if current.get('status') != 'OK':
         return {'status':'REJECTED', 'message':'Could not verify your cart. Please request the change again.'}
     items = current['data'].get('items', [])
-    matches = [item for item in items if choice in item['name'].casefold()]
+    from backend.search import literal_contains
+    matches = [item for item in items if literal_contains(item['name'],choice)]
     if len(matches) != 1:
         return None
     if time.monotonic() - pending['created_at'] >= 300:
@@ -4449,7 +4460,7 @@ async def model_tool(mcp, name, raw_arguments, message, seen_mutations, *, resto
                 if set(args)-{'dish_id','quantity','operation','expected_cart_version'}:
                     return {'status':'CLARIFY','message':'Additional cart requirements must be reviewed together.'}
             if intent:
-                issue = await validate_quantity_edit(mcp, intent, args)
+                issue = await validate_quantity_edit(mcp,intent,args,session=session)
                 if issue:
                     return issue
             elif session is not None:
@@ -5708,30 +5719,72 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
             from backend import compound_cart, provider_orchestration
             prior=s.get('compound_review_draft')
             correction=compound_cart.correction_reference(body.message)
+            if (not correction and prior and prior.correction_pending and prior.correction_wording
+                    and re.fullmatch(r'\s*\d{1,2}\s*',body.message)):
+                correction=(body.message.strip(),prior.correction_wording)
             if correction or (prior and prior.correction_pending):
                 if prior:
-                    s['compound_review_draft']=prior.model_copy(update={'correction_pending':True})
+                    s['compound_review_draft']=prior.model_copy(update={
+                        'correction_pending':True,
+                        'correction_wording':correction[1] if correction else prior.correction_wording,
+                    })
                 s['proposal_ids']=set()
                 clear_pending(s)
-                text=('Reply with the edit number and its full corrected instruction.'
+                text=('Which edit should change? Reply with its number, or name it in “Edit dish name: correction”.'
                       if prior else 'There is no current cart review to correct. Please repeat the full request.')
                 metrics={'provider':'application','mcp_calls':0}
                 marker=CHAT_METRICS.set(metrics)
                 try:
                     s['_chat_scope']=proposals.advance_scope(DB,s['uid'],twiggy_session)
-                    if prior and correction and correction[1]:
-                        metrics['provider']=os.environ.get('TWIGGY_PROVIDER','unconfigured')
-                        async with client(s['token']) as mcp:
-                            try:
-                                review=await review_model_compound(correction[1],s,mcp,correction=(correction[0],prior))
-                            except (commerce.Rejected,ValueError,KeyError,RuntimeError,groq.GroqError,
-                                    httpx.HTTPError,provider_orchestration.Exhausted):
-                                review=None
-                        if review:
-                            yield event('compound_cart_review',review)
-                            text='Review the corrected edit with the other changes and requirements.'
-                        else:
-                            text='Please restate the numbered edit with its dish, quantity and any conditions, or use /new to start over.'
+                    if correction and correction[1]:
+                        selector,wording=correction
+                        revise=compound_cart.requirement_revision(selector)
+                        index=compound_cart.correction_index(selector,prior.intent.operations) if prior and not revise else None
+                        unresolved=any(s.get(key) for key in ('pending_budget','pending_quantity','pending_replacement','spice_pending'))
+                        if unresolved:
+                            text='Resolve the earlier cart or requirement question first, or use /new to start over.'
+                        elif not prior and compound_cart.search_revision(selector):
+                            draft=compound_cart.extract(wording,requirements_only=True)
+                            text='State the exact search requirements you want to revise, or start a new search.'
+                            if draft:
+                                async with client(s['token']) as mcp:
+                                    try:
+                                        result=await revise_recommendation_requirements(s,mcp,draft.requirements)
+                                    except (commerce.Rejected,ValueError,KeyError,RuntimeError):
+                                        result=None
+                                if result:
+                                    yield event('recommendations',result)
+                                    text='Review the revised search results. Your cart is unchanged.'
+                                else:
+                                    text='I could not verify the earlier search or your revision. Please repeat the search.'
+                        elif revise or index is not None:
+                            draft=compound_cart.extract(wording,requirements_only=revise,allow_single=True)
+                            # Contextual aliases require the provider evidence and the
+                            # previously recorded authoritative recommendation binding.
+                            if draft and any((compound_cart.recommendation_position(phrase,1) is not None
+                                              or compound_cart.cart_position(phrase) is not None)
+                                             for op in draft.operations for phrase in (op.target,op.replacement) if phrase):
+                                draft=None
+                            async with client(s['token']) as mcp:
+                                try:
+                                    if draft:
+                                        current=await view(mcp)
+                                        review=stage_compound_correction(s,current,wording,draft,index,prior)
+                                    elif not revise:
+                                        metrics['provider']=os.environ.get('TWIGGY_PROVIDER','unconfigured')
+                                        review=await review_model_compound(wording,s,mcp,correction=(index,prior))
+                                    else:
+                                        review=None
+                                except (commerce.Rejected,ValueError,KeyError,RuntimeError,groq.GroqError,
+                                        httpx.HTTPError,provider_orchestration.Exhausted):
+                                    review=None
+                            if review:
+                                yield event('compound_cart_review',review)
+                                text='Review the revised cart and requirements before applying them.'
+                            elif revise:
+                                text='State the exact requirement changes, including the budget scope, numeric spice limits or delivery limit where applicable.'
+                            else:
+                                text='Please restate the edit with its dish, quantity and any conditions, or use /new to start over.'
                 except (commerce.Rejected,RuntimeError,httpx.HTTPError,ExceptionGroup):
                     text='The cart review is unavailable. Please try again or use /new to start over.'
                 finally:
@@ -5796,8 +5849,13 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
             # Resolve compound cart requests before budget, spice, restriction,
             # or provider routing can apply just one part of the request.
             compound_intent = compound_cart.extract(body.message) if compound_requested else None
+            if not compound_requested and re.match(r'(?i)\s*(?:please\s+)?(?:replace|swap)\b',body.message):
+                single=compound_cart.extract(body.message,allow_single=True)
+                if single and len(single.operations)==1 and single.operations[0].operation=='replace':
+                    compound_intent=single
             if compound_intent is not None and any(
-                    compound_cart.recommendation_position(phrase,1) is not None
+                    (compound_cart.recommendation_position(phrase,1) is not None
+                     or compound_cart.cart_position(phrase) is not None)
                     for operation in compound_intent.operations
                     for phrase in (operation.target,operation.replacement) if phrase):
                 compound_intent = None
@@ -6076,6 +6134,11 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                     'continuation_required':budget.continuation_required,
                                     'food_intent':food}
                                 text = 'Is that amount for the whole order or for each dish?'
+                                if food and food.spice_required:
+                                    text += ' I’ll also need your minimum listed spice level on the 1–5 scale to verify a match.'
+                                if food and food.catalog_context:
+                                    text += (f' The catalog cannot verify the {food.catalog_context} category. '
+                                             'If you have a dish in mind, please name it.')
                             elif budget.reason == 'whole_removal_unsupported':
                                 text = 'The whole-order default cannot be removed. Specify another order budget or use the budget controls.'
                             elif budget.reason == 'unsupported_change':
@@ -6089,10 +6152,12 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             change = budget.model_dump(include={'budget_paise', 'per_item_budget_paise', 'clear_per_item_budget'})
                             change['expected_cart_version'] = current['cart_version']
                             try:
-                                if food and budget.continuation_required:
+                                if budget.continuation_required:
+                                    if food is None:
+                                        raise commerce.Rejected('Please clarify the dish and any restrictions before reviewing the combined budget request.')
                                     with closing(connect(DB)) as db:
                                         if not food_continuation.unambiguous(food, commerce.profile(db, s['uid']), commerce.catalog(db)):
-                                            food = None
+                                            raise commerce.Rejected('Which exact dish or restaurant should I search for under that budget?')
                                 if budget.direction:
                                     field = 'budget_paise' if budget.budget_paise is not None else 'per_item_budget_paise'
                                     previous, requested = current['constraints'][field], change[field]

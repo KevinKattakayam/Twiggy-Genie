@@ -30,7 +30,7 @@ function providerLabel(provider) {
     }
     const result = await response.json(); if (!response.ok) throw Error(result.detail || 'Request failed'); if (['proposals/apply', 'continuation/spice'].includes(path) && result.status === 'UNKNOWN') showContractRecovery(); return result;
   };
-  let recoveryActive = false, contractUnresolved = false, cartEditUnknown = false, currentCartScope = null;
+  let recoveryActive = false, contractUnresolved = false, cartEditUnknown = false, currentCartScope = null, voice = null;
   let cart = null, busy = false, approval = null, lastOrder = null;
   const cartMarker = () => 'twiggy-cart-edit:' + currentCartScope;
   const requestMarker = () => 'twiggy-request:' + currentCartScope;
@@ -180,7 +180,9 @@ function providerLabel(provider) {
     root.focus({preventScroll:true}); root.scrollIntoView({behavior:'instant',block:'start'});
   }
   function checkCartMarker(scope) {
+    const scopeChanged = scope !== currentCartScope;
     currentCartScope = scope;
+    if (scopeChanged) voice?.sessionChanged();
     try {
       if (scope && localStorage.getItem(cartMarker())) { showCartRecovery(); return true; }
       if (Object.keys(localStorage).some(key => key.startsWith('twiggy-cart-edit:') && key !== cartMarker())) {
@@ -883,7 +885,7 @@ function providerLabel(provider) {
         const detail=operation.replacement?' → '+operation.replacement:operation.quantity!=null?' · '+operation.quantity+' portions':'';
         edits.append(node('li',effect+' · '+operation.target+detail));
       }
-      card.append(edits,node('p','To revise a pending edit, send “Edit” followed by its number, a colon, and your correction.','fine'));
+      card.append(edits,node('p','To revise a pending edit, send “Edit” and its number or dish name, then a colon and your correction.','fine'));
     }
     const before=new Map(review.before.items.map(item=>[item.dish_id,item])),after=new Map(review.snapshot.items.map(item=>[item.dish_id,item]));
     for(const id of new Set([...before.keys(),...after.keys()])) {
@@ -2252,6 +2254,7 @@ function providerLabel(provider) {
     } catch (error) { announce(error.message); }
   };
   $('logout').onclick = async () => {
+    voice?.dispose();
     try { await post('logout'); location.reload(); }
     catch (error) { announce(error.message); }
   };
@@ -3208,11 +3211,39 @@ function providerLabel(provider) {
     try { await post('preferences/delete',{expected_revision:preferenceRevision}); await loadPreferences(); $('preference-status').textContent='Preferences deleted.'; }
     catch (error) { preferenceRevision=null; $('preference-status').textContent='Could not delete. Load your current preferences and try again.'; }
   });
-  const voice = window.createTwiggyVoice({
-    elements:{start:$('voice-start'),stop:$('voice-stop'),play:$('voice-play'),stopPlayback:$('voice-stop-playback'),
+  voice = window.createTwiggyVoice({
+    elements:{start:$('voice-start'),stop:$('voice-stop'),cancel:$('voice-cancel'),play:$('voice-play'),stopPlayback:$('voice-stop-playback'),
+      mode:$('voice-mode'),panel:$('voice-controls'),
       language:$('voice-language'),message:$('message'),status:$('voice-status'),partial:$('voice-partial'),composer:$('composer')},
     Recognition:window.SpeechRecognition || window.webkitSpeechRecognition,
     synthesis:window.speechSynthesis,Utterance:window.SpeechSynthesisUtterance,secureContext:window.isSecureContext,
+    capture:window.twiggyVoiceCapture(window),sessionScope:()=>currentCartScope,
+    async serverOptions(){
+      const response=await fetch('/api/genie/voice/options',{cache:'no-store',headers:{'X-Twiggy-Request':'1'}});
+      if(!response.ok) throw new Error('Speech unavailable');
+      return response.json();
+    },
+    async transcribe(audio,language,signal,binding){
+      const upload=new AbortController();
+      const cancel=()=>upload.abort();
+      const deadline=setTimeout(()=>upload.abort(new DOMException('Speech timed out','TimeoutError')),32_000);
+      if(signal.aborted) cancel();
+      signal.addEventListener('abort',cancel,{once:true});
+      try {
+        const response=await fetch('/api/genie/voice/transcribe',{method:'POST',cache:'no-store',body:audio,signal:upload.signal,
+          headers:{'Content-Type':'audio/wav','X-Twiggy-Request':'1','X-Twiggy-Voice-Language':language,'X-Twiggy-Voice-Binding':binding}});
+        if(!response.ok){
+          const seconds=Number(response.headers.get('Retry-After'));
+          throw Object.assign(new Error('Speech unavailable'),{status:response.status,retryAfter:seconds>0&&seconds<=300?seconds:0});
+        }
+        const result=await response.json();
+        if(typeof result.text!=='string' || !result.text.trim()) throw new Error('Speech unavailable');
+        return result;
+      } finally {
+        clearTimeout(deadline);
+        signal.removeEventListener('abort',cancel);
+      }
+    },
     lastReply:()=>[...$('messages').querySelectorAll('.bubble.genie')].reverse().find(item=>item.textContent.trim())?.textContent || ''
   });
   window.addEventListener('pagehide',()=>voice.dispose());

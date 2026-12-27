@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import closing
 from hashlib import sha256
 import json
+import time
 
 from backend import allocation_verifier, collaborative_groups as groups, commerce, group_allocation_verifier, group_proposals, request_intelligence
 from backend.dev_api import connect
@@ -269,7 +270,27 @@ def revoke_approval(path,uid,group_id,review_id,*,bearer_digest=None):
         groups._group(db,uid,group_id);groups._id(review_id)
         row=db.execute('SELECT 1 FROM group_shared_reviews_v1 WHERE group_id=? AND review_id=?',(group_id,review_id)).fetchone()
         if not row:raise groups.GroupConflict('Shared-dish review is unavailable.')
-        changed=db.execute('DELETE FROM group_shared_review_approvals_v1 WHERE review_id=? AND user_id=?',(review_id,uid)).rowcount
+        member=db.execute('SELECT member_id FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',
+                          (group_id,uid)).fetchone()[0]
+        derived={}
+        for child,raw in db.execute("""SELECT review_id,quote_json FROM group_shared_reviews_v1
+            WHERE group_id=? AND state='PREPARED' AND expires_at>?""",(group_id,time.time())).fetchall():
+            try:
+                source=json.loads(raw).get('departure_consent',{})
+                if member in source.get('members',[]):
+                    derived.setdefault(source['source_review_id'],[]).append(child)
+            except (ValueError,TypeError,KeyError,AttributeError):
+                continue
+        pending=[review_id];seen=set();changed=0
+        while pending:
+            current=pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            changed+=db.execute('DELETE FROM group_shared_review_approvals_v1 WHERE review_id=? AND user_id=?',
+                                (current,uid)).rowcount
+            db.execute('DELETE FROM group_shared_consent_scope_v1 WHERE review_id=? AND member_id=?',(current,member))
+            pending.extend(derived.get(current,[]))
         return {'status':'REVOKED','review_id':review_id,'changed':bool(changed),'checkout_authorization':'NOT_GRANTED'}
 
 

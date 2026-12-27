@@ -28,9 +28,17 @@ SPICE_MIN = re.compile(r'(?i)\b(?:(?:minimum|min(?:imum)?\s+spice(?:\s+level)?|s
 SPICE_MAX = re.compile(r'(?i)\b(?:maximum|max(?:imum)?\s+spice(?:\s+level)?|spice(?:\s+level)?\s+(?:at\s+most|maximum))\s*([1-5])\s*(?:/\s*5)?\b')
 
 
+def _spice_matches(message):
+    ranges=list(SPICE_RANGE.finditer(message))
+    maxes=list(SPICE_MAX.finditer(message))
+    mins=[match for match in SPICE_MIN.finditer(message)
+          if not any(bound.start()<=match.start() and match.end()<=bound.end() for bound in ranges+maxes)]
+    return ranges,mins,maxes
+
+
 def explicit_spice_bounds(message: str):
     """Recognize only a clear, user-written numeric 1–5 limit or interval."""
-    ranges = list(SPICE_RANGE.finditer(message)); mins = list(SPICE_MIN.finditer(message)); maxes = list(SPICE_MAX.finditer(message))
+    ranges,mins,maxes = _spice_matches(message)
     if len(ranges) + len(mins) + len(maxes) != 1:
         return None
     match = (ranges + mins + maxes)[0]
@@ -60,9 +68,7 @@ def extract(message: str) -> CombinedRequest | None:
     diets = list(DIET.finditer(message))
     contexts = list(CATALOG_CONTEXT.finditer(message))
     spices = list(SPICE.finditer(message))
-    spice_ranges = list(SPICE_RANGE.finditer(message))
-    spice_mins = list(SPICE_MIN.finditer(message))
-    spice_maxes = list(SPICE_MAX.finditer(message))
+    spice_ranges,spice_mins,spice_maxes = _spice_matches(message)
     if not 1 <= len(budgets) <= 2 or len(etas) > 1 or len(quantities) > 1 or len(contexts) > 1 or len(spices) > 1 or len(spice_ranges) > 1 or len(spice_mins) > 1 or len(spice_maxes) > 1:
         return None
     if not (etas or allergens or quantities or contexts or spices or spice_ranges or spice_mins or spice_maxes):

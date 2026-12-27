@@ -62,11 +62,24 @@ class DepartureAllocationTest(unittest.TestCase):
 
         with connect(self.db) as db:
             catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
-            next(d for venue in catalog for d in venue['dishes'] if d['id']=='d1')['available']=False
+            venue=next(venue for venue in catalog if any(d['id']=='d1' for d in venue['dishes']))
+            original=next(d for d in venue['dishes'] if d['id']=='d1')
+            venue['dishes'].append({**original,'id':'alternate-grain','name':'Alternate grain'})
+            original['available']=False
             db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+        source_review=review
         repaired=basket.repair(self.db,1,self.gid,revision,bearer_digest=self.digests[1])
         review=repaired['alternatives'][0]['review_id']
-        for uid in (1,2,3,newcomer):
+        for uid in (2,3):
+            self.assertFalse(basket.inspect(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])['approval_required'])
+        from backend import group_shared_dishes
+        group_shared_dishes.revoke_approval(self.db,3,self.gid,source_review,bearer_digest=self.digests[3])
+        self.assertTrue(basket.inspect(self.db,3,self.gid,review,bearer_digest=self.digests[3])['approval_required'])
+        self.assertFalse(basket.inspect(self.db,2,self.gid,review,bearer_digest=self.digests[2])['approval_required'])
+        basket.approve(self.db,3,self.gid,review,allow_equivalent=True,bearer_digest=self.digests[3])
+        with self.assertRaises(groups.GroupConflict):
+            basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        for uid in (1,newcomer):
             token=self.digests.get(uid)
             self.assertTrue(basket.inspect(self.db,uid,self.gid,review,bearer_digest=token)['approval_required'])
             basket.approve(self.db,uid,self.gid,review,allow_equivalent=True,bearer_digest=token)

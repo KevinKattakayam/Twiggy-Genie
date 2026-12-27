@@ -35,8 +35,14 @@ class ResolvedOperation(Operation):
 
 class Intent(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
-    operations: list[ResolvedOperation] = Field(min_length=1, max_length=8)
+    operations: list[ResolvedOperation] = Field(max_length=8)
     requirements: FoodContinuation | None = None
+
+    @model_validator(mode='after')
+    def require_a_change(self):
+        if not self.operations and not self.requirements:
+            raise ValueError('A cart edit or order requirement is required')
+        return self
 
 
 class ModelOperation(Operation):
@@ -96,9 +102,47 @@ def mixed_polarity_candidate(text):
 
 
 def correction_reference(text):
-    """Read the explicit operation number without interpreting its replacement."""
-    match=re.fullmatch(r'(?is)\s*(?:edit|revise|correct|सुधार|बदलाव|badlav)\s+(\d{1,2})\s*[:,]\s*(.*)',text)
-    return (int(match[1])-1,match[2].strip()) if match else None
+    """Read a correction selector without interpreting its replacement."""
+    match=re.fullmatch(r'(?is)\s*(?:edit|revise|correct|सुधार|बदलाव|badlav)\s+([^:\n]{1,120})\s*:\s*(.*)',text)
+    if match:
+        return match[1].strip(),match[2].strip()
+    instead=re.fullmatch(r'(?is)\s*(?:actually|instead|बल्कि|असल में|balki)\s*[, :]\s*(.+)',text)
+    return ('',instead[1].strip()) if instead else None
+
+
+def correction_index(selector, operations):
+    from backend.search import normalized
+    name=normalized(selector)
+    if name.isdecimal():
+        index=int(name)-1
+        return index if 0<=index<len(operations) else None
+    if not name:
+        return 0 if len(operations)==1 else None
+    matches=[i for i,op in enumerate(operations) if name in {
+        normalized(value) for value in (op.target,op.replacement,op.target_reference,op.replacement_reference) if value}]
+    return matches[0] if len(matches)==1 else None
+
+
+def requirement_revision(selector):
+    from backend.search import normalized
+    return normalized(selector) in {'requirements','restrictions','शर्तें','पाबंदियां','shartein'}
+
+
+def search_revision(selector):
+    from backend.search import normalized
+    return normalized(selector) in {'search','recommendations','खोज','सुझाव','khoj','sujhav'}
+
+
+def revise_requirements(previous, change):
+    """Replace only explicitly stated draft fields; exclusions are additive."""
+    if previous is None:
+        return change
+    update=change.model_dump(exclude_unset=True)
+    if previous.budget_paise is not None and 'budget_scope' in update and previous.budget_scope!=update['budget_scope']:
+        raise ValueError('Specify whether to keep or replace the previous budget scope.')
+    if 'request_allergens' in update:
+        update['request_allergens']=sorted(set(previous.request_allergens)|set(update['request_allergens']))
+    return FoodContinuation.model_validate(previous.model_dump() | update)
 
 
 # Word boundaries must include combining marks, e.g. Devanagari vowel signs.
@@ -252,8 +296,8 @@ def verify_requirements(message, interpreted_fields):
     """Compare every submitted field with independently parsed requirements."""
     text = re.sub(r'(?i)^\s*(?:for (?:this|the) order\s+)?(?:please\s+)?','',message)
     text = re.sub(r'(?i)\b((?:require|use) (?:vegetarian|veg|jain|eggetarian))\s+dishes\b',r'\1',text)
-    checked = extract('add 1 placeholder and '+text)
-    if checked is None or checked.requirements is None or len(checked.operations)!=1:
+    checked = extract(text,requirements_only=True)
+    if checked is None or checked.requirements is None:
         raise ValueError('Please clarify the unverified restrictions.')
     expected = checked.requirements
     fields = type(expected)(**interpreted_fields)
@@ -320,6 +364,15 @@ def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None
             if resolved:
                 target_reference=target
                 target, target_id = resolved
+        elif cart_position(target) is not None:
+            index=cart_position(target)
+            if item.operation=='add' or not 0<=index<len(current_items):
+                raise ValueError('Cart position unavailable')
+            target_reference=target
+            target=current_items[index].get('name')
+            target_id=current_items[index].get('dish_id')
+            if not target or not target_id:
+                raise ValueError('Reference unavailable')
         elif normalized(target) in _REFERENCES:
             matches = ([entry for entry in current_items if entry.get('dish_id') == referenced_dish_id]
                        if referenced_dish_id is not None else current_items)
@@ -349,8 +402,8 @@ def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None
             raise ValueError('Overlapping requirement evidence')
         # Only deterministic, narrowing constraints can enter the transaction.
         condition = re.sub(r'(?i)^\s*only\s+if\s+', '', evidence)
-        checked = extract('add 1 placeholder and ' + condition)
-        if checked is None or checked.requirements is None or len(checked.operations) != 1:
+        checked = extract(condition,requirements_only=True)
+        if checked is None or checked.requirements is None:
             raise ValueError('Unverified requirements')
         requirements = checked.requirements
         spans.append((start, end))
@@ -360,12 +413,46 @@ def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None
     return Intent(operations=operations, requirements=requirements)
 
 
-def extract(message):
+def requirement_clause(part):
+    """Normalize independently understood full clauses before policy parsing."""
+    part=re.sub(r'(?i)^\s*(?:only\s+if|केवल\s+अगर|सिर्फ\s+अगर|sirf\s+agar)\s+','',part)
+    if re.fullmatch(r'(?i)(?:केवल\s+|sirf\s+)?(?:शाकाहारी|shakahari)(?:\s+ही)?',part):
+        return 'vegetarian'
+    exclusion=re.fullmatch(r'(?i)(?:बिना|bina)\s+([\w\u0900-\u097f -]{1,60})',part)
+    if exclusion:
+        name=exclusion[1]
+        if set(_words(name.casefold())) & {'aur','ya','और','या','मिनट','minute','minutes','बजट','budget','अगर','agar'}:
+            return part
+        return 'avoid '+{'मूंगफली':'peanut','मूँगफली':'peanut','दूध':'milk','अंडा':'egg'}.get(name,name)
+    eta=re.fullmatch(r'(?i)([0-9]{1,4})\s+(?:मिनट\s+के\s+अंदर|minutes?\s+ke\s+andar)',part)
+    if eta:
+        return f'within {eta[1]} minutes'
+    spice=re.fullmatch(r'(?i)(अधिकतम|न्यूनतम|adhiktam|nyuntam)\s+(?:मसाला\s+स्तर|spice\s+level)\s+([1-5])',part)
+    if spice:
+        bound='maximum' if spice[1].casefold() in ('अधिकतम','adhiktam') else 'minimum'
+        return f'{bound} spice level {spice[2]}'
+    budget=re.fullmatch(r'(?i)(?:कुल बजट|kul budget|प्रति डिश बजट|per dish budget)\s+(₹\s*[0-9]+(?:\.[0-9]{1,2})?)',part)
+    if budget:
+        scope='per dish' if part.casefold().startswith(('प्रति','per')) else 'total'
+        return f'budget {budget[1]} {scope}'
+    return part
+
+
+def cart_position(text):
+    """Disambiguate explicit cart ordinals from recommendation ordinals."""
+    from backend.search import normalized
+    name=normalized(text)
+    match=re.fullmatch(r'(?:cart item|item in cart|कार्ट आइटम|cart ka item)\s+(\d{1,2})',name)
+    return int(match[1])-1 if match else None
+
+
+def extract(message, *, requirements_only=False, allow_single=False):
     """Interpret complete explicit clauses only; unknown text is never discarded."""
     text=re.sub(r'(?i)(\b(?:spice(?:\s+level)?\s+)?between\s+[1-5])\s+and\s+([1-5]\b)',
                 r'\1 to \2',message.strip().rstrip('.!'))
-    parts = re.split(r'(?i)\s*,?\s+(?:and|then|but)\s+',text)
-    if not 2 <= len(parts) <= 8:
+    connectors=r'and|then|but|और|फिर|लेकिन|aur|phir|lekin' if requirements_only else r'and|then|but'
+    parts = re.split(rf'(?i)\s*,?\s+(?:{connectors})\s+',text)
+    if not (1 if requirements_only or allow_single else 2) <= len(parts) <= 8:
         return None
     numbers = {'one':1,'two':2,'three':3,'four':4,'five':5,'six':6,'seven':7,'eight':8,'nine':9,'ten':10,
                'ek':1,'do':2,'teen':3,'char':4,'chaar':4,'paanch':5}
@@ -391,8 +478,9 @@ def extract(message):
             except ValueError:
                 return None
             continue
+        part=requirement_clause(part)
         diet=re.fullmatch(r'(?i)(?:(?:use|require)\s+)?(?:diet\s+)?(vegetarian|veg|jain|eggetarian)(?:\s+only)?',part)
-        allergen=re.fullmatch(r'(?i)(?:avoid|exclude|without|no)\s+([\w -]{1,80})',part)
+        allergen=re.fullmatch(r'(?i)(?:avoid|exclude|without|no)\s+([\w\u0900-\u097f -]{1,80})',part)
         if diet:
             if 'requested_diet' in requirements:return None
             value=diet.group(1).casefold();requirements['requested_diet']='veg' if value in ('veg','vegetarian') else value
@@ -400,7 +488,7 @@ def extract(message):
         if allergen:
             name=allergen.group(1).strip()
             if (contains_condition(name) or re.search(
-                    r'(?i)\b(?:and|or|but|also|then|only|except|allerg\w*|budget|spic\w*)\b',name)):
+                    r'(?i)\b(?:and|or|but|also|then|only|except|no|avoid|without|under|within|delivery|mins?|minutes?|allerg\w*|budget|spic\w*)\b',name)):
                 return None
             from backend.policy import normalize_allergen
             allergens.append(normalize_allergen(name));continue
@@ -430,7 +518,7 @@ def extract(message):
             requirements['budget_scope']='food_subtotal' if budget.budget_paise is not None else 'per_item'
             continue
         patterns = [
-            ('replace', rf'(?:replace|swap)\s+(?:the\s+)?(.+?)\s+with\s+(?:the\s+)?(.+)'),
+            ('replace', rf'(?:replace|swap)\s+(?:the\s+)?(.+?)\s+(?:with|for)\s+(?:the\s+)?(.+)'),
             ('set', rf'(?:set|make|change)\s+(?:the\s+)?(.+?)\s+to\s+({num})'),
             ('add', rf'add\s+({num})\s+(?:portions?\s+of\s+)?(?:the\s+)?(.+)'),
             ('remove', r'(?:remove|take)\s+(?:the\s+)?(.+?)(?:\s+from\s+(?:my|the)\s+cart)?')]
@@ -446,11 +534,11 @@ def extract(message):
             value,target=match.groups();replacement=None;quantity=numbers.get(value.casefold(),int(value) if value.isdigit() else 0)
         else: target=match.group(1);replacement=None;quantity=None
         # Extra qualifiers must never become silently ignored catalog names.
-        if any(re.search(r'(?i)\b(?:without|avoid|except|budget|under|below|within|allerg\w*|spic\w*|diet\w*|or|but|also)\b|₹', x)
+        if any(re.search(r'(?i)\b(?:without|avoid|except|no|if|unless|budget|under|below|within|allerg\w*|spic\w*|diet\w*|or|but|also)\b|₹', x)
                for x in (target, replacement or '')): return None
         try: output.append(ResolvedOperation(operation=kind,target=target.strip(),quantity=quantity,replacement=replacement.strip() if replacement else None))
         except ValueError: return None
-    if not output:return None
+    if requirements_only and output:return None
     if allergens:requirements['request_allergens']=sorted(set(allergens))
     try:return Intent(operations=output,requirements=FoodContinuation.model_validate(requirements) if requirements else None)
     except ValueError:return None

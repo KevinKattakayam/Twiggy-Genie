@@ -254,14 +254,7 @@ def verify(db_path, session, proposal, *, now=None):
                 output.append({'candidate_id':candidate,'status':'UNKNOWN' if check['status']=='UNKNOWN' else 'REJECTED','reasons':check['reasons']}); continue
             prospective=dict(items); prospective[candidate]=prospective.get(candidate,0)+proposal.quantity
             try:
-                snap=commerce.snapshot(user,conf,prospective,catalog)
-                if req is not None:
-                    request_conf['request_allergens']=list(set(conf['request_allergens']) | set(req.request_allergens))
-                    if req.requested_diet is not None: request_conf['request_diet']=req.requested_diet
-                    for field,fn in (('min_spice_level',max),('max_spice_level',min)):
-                        value=getattr(req,field); existing=conf.get(field)
-                        if value is not None: request_conf[field]=fn(existing,value) if existing is not None else value
-                    commerce.snapshot(user,request_conf,prospective,catalog)
+                snap=commerce.snapshot(user,request_conf,prospective,catalog)
             except commerce.Rejected:
                 output.append({'candidate_id':candidate,'status':'REJECTED','reasons':['current_cart_or_policy']}); continue
             selected=next(x for x in snap['items'] if x['dish_id']==candidate)
