@@ -934,6 +934,42 @@ class GenieTest(unittest.TestCase):
             self.assertEqual(state['cart']['items'][0]['quantity'], 1)
             self.assertIsNone(state['order_id'])
 
+    def test_compound_discovery_clarification_filters_real_mcp_results(self):
+        from evals.organizer_tasks import parse_events
+        with sqlite3.connect(self.db) as db:
+            original=db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0]
+            catalog=json.loads(original)
+            for restaurant in catalog:
+                for dish in restaurant['dishes']:
+                    dish['spice_level']=4
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+        try:
+            cases=(
+                ('Find a spicy vegetarian meal in Pune under 250 rupees without milk.',
+                 'Spice levels 4 or 5, with a total budget of ₹250, in Pune.'),
+                ('Find spicy Jain food without milk under ₹245.',
+                 'Spice level 3 to 4 and a total budget of ₹240, one portion.'),
+            )
+            for initial,reply in cases:
+                with self.subTest(initial=initial),closing(self.make_client()) as c:
+                    baseline=c.get('/api/genie/state').json()['cart']
+                    first=c.post('/api/genie/chat',json={'message':initial})
+                    self.assertIn('whole order or for each dish',first.text)
+                    final=c.post('/api/genie/chat',json={'message':reply})
+                    events=parse_events(final.text)
+                    self.assertIn('recommendations',events,events.get('text'))
+                    cards=events['recommendations'][0]
+                    self.assertTrue(cards['read_only'])
+                    choices=[dish for restaurant in cards['restaurants'] for dish in restaurant['matching_dishes']]
+                    self.assertEqual({dish['id'] for dish in choices},{'d4'})
+                    self.assertTrue(any(e['tool']=='search_restaurants' for e in events['mcp_completed']))
+                    state=c.get('/api/genie/state').json()
+                    self.assertEqual(state['cart'],baseline)
+                    self.assertIsNone(state['order_id'])
+        finally:
+            with sqlite3.connect(self.db) as db:
+                db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(original,))
+
     def test_budget_scope_followup_and_mixed_request_over_http(self):
         with closing(self.make_client()) as c, closing(self.make_client()) as other:
             def ask(client, text):

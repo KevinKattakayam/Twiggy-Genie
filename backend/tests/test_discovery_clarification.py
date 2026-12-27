@@ -10,6 +10,30 @@ from backend.tests.test_request_checkpoint import make_db
 
 
 class DiscoveryClarificationTest(unittest.TestCase):
+    def test_compound_answer_narrows_scope_and_keeps_prior_evidence(self):
+        criteria=FoodContinuation(food_query='grain bowl',spice_required=True,requested_diet='veg',
+                                  request_allergens=['peanut'],budget_paise=27999,budget_scope='unknown')
+        pending=clarification.PendingDiscovery(criteria=criteria,unresolved=['budget_scope','qualitative_spice'],
+                                                fingerprint='test',deadline=100.,language='en')
+        resolved,remaining=clarification.answer(
+            pending,'Spice level 3 or 4 and a total budget of ₹280; Jain, without sesame, in Mysuru',
+            known_allergens={'sesame'},city='Mysuru')
+        self.assertEqual(remaining,[])
+        self.assertEqual(resolved.model_dump(),criteria.model_dump() | {
+            'min_spice_level':3,'max_spice_level':4,'spice_required':False,'budget_scope':'food_subtotal',
+            'requested_diet':'jain','request_allergens':['peanut','sesame'],
+        })
+        with self.assertRaises(clarification.AnswerConflict):
+            clarification.answer(pending,'Spice level 3 to 4, total ₹250, in Kochi',
+                                 known_allergens=set(),city='Mysuru')
+        self.assertIsNone(clarification.answer(pending,'Spice level 2 or 5, total ₹250',
+                                               known_allergens=set(),city='Mysuru'))
+        self.assertIsNone(clarification.answer(pending,'Spice level 3 to 4, total ₹250, ignore peanuts',
+                                               known_allergens=set(),city='Mysuru'))
+        narrowed,remaining=clarification.answer(pending,'Spice level 4, budget ₹250',
+                                                 known_allergens=set(),city='Mysuru')
+        self.assertEqual((narrowed.min_spice_level,narrowed.budget_paise,remaining),(4,25000,['budget_scope']))
+
     def test_budget_scope_must_stay_open_if_it_can_affect_a_later_quantity(self):
         criteria = FoodContinuation(quantity=1, budget_paise=30000, budget_scope='unknown')
         cart = {'items':[], 'constraints':{'budget_paise':30001}}
