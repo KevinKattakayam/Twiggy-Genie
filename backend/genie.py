@@ -55,6 +55,48 @@ REPLACEMENT_TOOL={'type':'function','function':{'name':'review_cart_replacement'
     'parameters':ConversationalReplacement.model_json_schema()}}
 SYSTEM += ' For a request to replace a cart item, call review_cart_replacement instead of applying a replacement. Preserve all user requirements; identify any requirement that the tool cannot express as unresolved. Ask when the affected item is ambiguous. The resulting proposal requires customer review.'
 
+class ConversationalCartEdit(BaseModel):
+    """An untrusted interpretation of one cart edit; this is not approval."""
+    model_config=ConfigDict(extra='forbid',strict=True)
+    target_dish_id: str | None=Field(default=None,max_length=200)
+    operation: Literal['set','remove']
+    quantity: int | None=Field(default=None,ge=1,le=20)
+    unresolved_requirements: list[str]=Field(default_factory=list,max_length=10)
+
+    @model_validator(mode='after')
+    def valid_operation(self):
+        if (self.operation=='set') != (self.quantity is not None):
+            raise ValueError('Set needs a quantity; removal does not.')
+        return self
+
+CART_EDIT_TOOL={'type':'function','function':{'name':'review_cart_edit',
+    'description':'Prepare a review of one cart item quantity or removal. Use a current cart dish ID; use null if the target is ambiguous. Include every additional requirement not represented here in unresolved_requirements. Never apply the change or authorize checkout.',
+    'parameters':ConversationalCartEdit.model_json_schema()}}
+SYSTEM += ' For a quantity correction or item removal, call review_cart_edit with the desired final quantity, or remove. Do not perform this edit without customer review. List any additional requirements not represented by the tool as unresolved. Ask when the affected item is ambiguous.'
+
+async def conversational_cart_edit(s,mcp,raw):
+    try:
+        parsed=ConversationalCartEdit.model_validate_json(raw)
+        if parsed.unresolved_requirements:
+            return {'status':'CLARIFY','message':'Please clarify the additional order requirements before reviewing this edit. Nothing changed.'}
+        current=await view(mcp);items=current.get('items',[]);target=parsed.target_dish_id
+        if target is None or sum(item.get('dish_id')==target for item in items)!=1:
+            return {'status':'CLARIFY','message':'Which current cart item should be changed? Nothing changed.'}
+        scope=s.get('_chat_scope')
+        if not isinstance(scope,str) or type(current.get('cart_version')) is not int:
+            raise commerce.Rejected('Current review scope unavailable.')
+        review=proposals.create(DB,s['uid'],'cart_edit',scope=scope,target=target,
+            expected_cart_version=current['cart_version'],cart_edit={'operation':parsed.operation,'quantity':parsed.quantity})
+        s['proposal_ids']={p['proposal_id'] for p in review['proposals']}
+        return {'status':'REVIEW','review':public_data(review)}
+    except (ValueError,TypeError,ValidationError,commerce.Rejected,KeyError):
+        return {'status':'REJECTED','message':'The cart change could not be reviewed. Check the cart and try again; nothing changed.'}
+
+def remember_cart_review(s,message,result,review_text):
+    """Keep the user's turn for later references without recording model tool arguments."""
+    text=review_text if result['status']=='REVIEW' else result['message']
+    s['history']=(s.get('history',[])+[{'role':'user','content':message},{'role':'assistant','content':text}])[-12:]
+
 async def conversational_replacement(s,mcp,raw):
     """Build only a revision-bound review; selection and application stay explicit."""
     try:
@@ -3667,8 +3709,9 @@ async def openai_turn(message, s, mcp):
     listing = await mcp.list_tools()
     tools = [{'type':'function', 'name':tool.name, 'description':tool.description or '', 'parameters':tool.inputSchema, 'strict':False} for tool in listing.tools if tool.name in ALLOWED]
     if type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
-        fn=REPLACEMENT_TOOL['function']
-        tools.append({'type':'function','name':fn['name'],'description':fn['description'],'parameters':fn['parameters'],'strict':False})
+        for tool in (REPLACEMENT_TOOL,CART_EDIT_TOOL):
+            fn=tool['function']
+            tools.append({'type':'function','name':fn['name'],'description':fn['description'],'parameters':fn['parameters'],'strict':False})
     inputs = list(s['history'][-12:]) + [{'role':'user','content':message}]
     if isinstance(s.get('_chat_scope'),str):
         try:
@@ -3712,8 +3755,8 @@ async def openai_turn(message, s, mcp):
             outputs = payload.get('output', [])
             if payload.get('status') != 'completed': raise RuntimeError('Model response incomplete')
             calls = [item for item in outputs if item.get('type') == 'function_call']
-            if len(calls)!=1 and any(item.get('name')=='review_cart_replacement' for item in calls):
-                yield ('text',{'text':'Please review one replacement at a time. Nothing changed.'});return
+            if len(calls)!=1 and any(item.get('name') in {'review_cart_replacement','review_cart_edit'} for item in calls):
+                yield ('text',{'text':'Please review one cart change at a time. Nothing changed.'});return
             if calls:
                 try:provider_budget.admit_tools(len(calls))
                 except orchestration.Exhausted:
@@ -3731,9 +3774,20 @@ async def openai_turn(message, s, mcp):
             if total_calls > 4: raise RuntimeError('Tool call limit exceeded')
             for item in calls:
                 name = item.get('name','')
+                if name=='review_cart_edit' and type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
+                    yield ('tool_started',{'label':'Checking cart change','tool':name,'source':'model'})
+                    result=await conversational_cart_edit(s,mcp,item.get('arguments','{}'))
+                    remember_cart_review(s,message,result,'Review the exact cart change. Nothing has changed yet.')
+                    yield ('tool_completed',{'label':'Checking cart change','tool':name,'source':'model','status':result['status']})
+                    if result['status']=='REVIEW':
+                        yield ('cart_edit_review',result['review'])
+                        yield ('text',{'text':'Review the exact cart change. Nothing has changed yet.'})
+                    else:yield ('text',{'text':result['message']})
+                    return
                 if name=='review_cart_replacement' and type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
                     yield ('tool_started',{'label':'Checking replacement choices','tool':name,'source':'model'})
                     result=await conversational_replacement(s,mcp,item.get('arguments','{}'))
+                    remember_cart_review(s,message,result,'Review the verified choices. Nothing has changed yet.')
                     yield ('tool_completed',{'label':'Checking replacement choices','tool':name,'source':'model','status':result['status']})
                     if result['status']=='REVIEW':
                         yield ('replacement_review',result['review'])
@@ -3921,7 +3975,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
     ]
     meal_state = None
     if type(s.get('uid')) is int:
-        if isinstance(s.get('_chat_scope'),str):tools.append(REPLACEMENT_TOOL)
+        if isinstance(s.get('_chat_scope'),str):tools.extend([REPLACEMENT_TOOL,CART_EDIT_TOOL])
         try:
             meal_state = meal_intent.read(DB, s['uid'])
         except Exception:
@@ -4108,7 +4162,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 yield ('error', {'message': 'Groq repeated a tool call ID. Review the live cart before retrying.'})
                 return
             seen_call_ids.update(call_ids)
-            if len(calls) != 1 and any(c['function']['name'] in {'review_meal_change','review_meal_batch','review_meal_basket','propose_grounded_recommendations','review_cart_replacement'} for c in calls):
+            if len(calls) != 1 and any(c['function']['name'] in {'review_meal_change','review_meal_batch','review_meal_basket','propose_grounded_recommendations','review_cart_replacement','review_cart_edit'} for c in calls):
                 yield ('text',{'text':'Please request one meal change at a time. Your meals are unchanged.'})
                 return
             messages.append(assistant)
@@ -4126,9 +4180,20 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 # read-only MCP set, including unrecognized future tools.
                 if name not in {'view_cart','search_restaurants','get_menu'}:
                     unsafe_tool_dispatched=True
+                if name=='review_cart_edit' and name in names and type(s.get('uid')) is int:
+                    yield ('tool_started',{'label':'Checking cart change','tool':name,'source':'model'})
+                    result=await conversational_cart_edit(s,mcp,function.get('arguments','{}'))
+                    remember_cart_review(s,message,result,'Review the exact cart change. Nothing has changed yet.')
+                    yield ('tool_completed',{'label':'Checking cart change','tool':name,'source':'model','status':result['status']})
+                    if result['status']=='REVIEW':
+                        yield ('cart_edit_review',result['review'])
+                        yield ('text',{'text':'Review the exact cart change. Nothing has changed yet.'})
+                    else:yield ('text',{'text':result['message']})
+                    return
                 if name=='review_cart_replacement' and name in names and type(s.get('uid')) is int:
                     yield ('tool_started',{'label':'Checking replacement choices','tool':name,'source':'model'})
                     result=await conversational_replacement(s,mcp,function.get('arguments','{}'))
+                    remember_cart_review(s,message,result,'Review the verified choices. Nothing has changed yet.')
                     yield ('tool_completed',{'label':'Checking replacement choices','tool':name,'source':'model','status':result['status']})
                     if result['status']=='REVIEW':
                         yield ('replacement_review',result['review'])

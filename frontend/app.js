@@ -830,6 +830,35 @@ function providerLabel(provider) {
     root.append(node('p','These results cover only supplied choices. The requirement, basket, and checkout each need your approval.','fine'));
     root.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
   }
+  function showConversationalCartEdit(result) {
+    const proposal=result?.proposals?.[0],review=proposal?.review,change=review?.cart_change;
+    if (!proposal || !change || !Array.isArray(review.before?.items) || !Array.isArray(review.snapshot?.items)) {
+      announce('The cart change could not be reviewed.');return;
+    }
+    const scope=currentCartScope,root=$('proposal'),card=node('article',undefined,'card');
+    const target=review.before.items.find(item=>item.dish_id===change.dish_id);
+    if(!target){announce('The cart change could not be reviewed.');return;}
+    root.replaceChildren(node('h2','Review cart change'));root.hidden=false;
+    card.append(node('p',`${target.name}: ${change.before_quantity} → ${change.after_quantity} portions.`));
+    card.append(node('p','Only this quantity or removal will change. Other selections and current requirements remain unchanged; no new requirements are added. No checkout is authorized.','fine'));
+    const restrictions=review.snapshot.constraints;
+    if(restrictions){const exclusions=[...new Set([...(restrictions.profile_allergens||[]),...(restrictions.request_allergens||[])])];
+      card.append(node('p',`Current diet: ${restrictions.diet}${restrictions.request_diet?' · order diet: '+restrictions.request_diet:''}; exclusions: ${exclusions.join(', ')||'none specified'}.`,'fine'));}
+    if(Number.isInteger(review.snapshot.total_paise))card.append(node('p','Proposed food subtotal '+money(review.snapshot.total_paise)+'.'));
+    else card.append(node('p','The resulting cart still needs attention; its checkout total cannot be verified.','fine'));
+    if(review.snapshot.review_reason)card.append(node('p',review.snapshot.review_reason,'fine'));
+    const accept=node('button','Apply cart change','primary'),decline=node('button','Keep cart unchanged','secondary');
+    accept.type=decline.type='button';accept.onclick=async()=>{accept.disabled=true;try{
+      if(scope!==currentCartScope)return;
+      const applied=await post('proposals/apply',{proposal_id:proposal.proposal_id});root.hidden=true;
+      if(applied.cart)renderCart(applied.cart);
+      if(applied.status==='UNKNOWN')showContractRecovery();
+      announce(applied.message || (applied.status==='OK'?'Cart change applied.':'The cart change was not confirmed.'));
+    }catch(_){root.hidden=true;showContractRecovery();announce('The outcome could not be confirmed. Check the order change before retrying.');}finally{accept.disabled=false;}};
+    decline.onclick=async()=>{decline.disabled=true;try{const result=await post('proposals/decline',{proposal_id:proposal.proposal_id});root.hidden=true;announce(result.message);}
+      catch(_){announce('The review could not be declined. Check the current cart.');}finally{decline.disabled=false;}};
+    card.append(accept,decline);root.append(card);accept.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
+  }
   function showTargetedReplacement(item) {
     if (!Number.isInteger(cart?.cart_version) || recoveryActive || contractUnresolved || cartEditUnknown) return;
     const version=cart.cart_version, scope=currentCartScope, root=$('proposal');
@@ -1820,6 +1849,7 @@ function providerLabel(provider) {
         if(type==='meal_batch_review')showMealBatchReview(data);
         if(type==='meal_basket_review')await requestProposal(data.kind,null,null,Boolean(data.choices_truncated),{},data);
         if(type==='replacement_review')await requestProposal('repair',null,null,false,{},data);
+        if(type==='cart_edit_review')showConversationalCartEdit(data);
         if(type==='restriction_review')showRestrictionReview(data,data.kind,data.target);
         if(type==='cart')renderCart(data);
         if(type==='error')reply.textContent+=(reply.textContent?' ':'')+data.message;

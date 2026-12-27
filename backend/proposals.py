@@ -208,7 +208,7 @@ def narrow_order_constraints(conf, raw, *, user=None):
     return result
 
 
-def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, recommendation=None, targeted_filters=None):
+def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None, budget_change=None, expected_state_hash=None, expected_scope_revision=None, target=None, order_restrictions=None, expected_cart_version=None, min_spice_level=None, max_spice_level=None, meal_revision=None, meal_assignment=None, meal_candidates=None, recommendation=None, targeted_filters=None, cart_edit=None):
     with closing(connect(db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         try:
@@ -506,6 +506,27 @@ def create(db_path, uid, kind, slots=None, *, now=None, scope=None, intent=None,
             proposals=[{'kind':kind,'items':proposed_items,'before':before,'snapshot':checked,
                         'request_id':draft['request_id'],'request_revision':draft['revision'],
                         'intent_revision':recommendation['intent_revision'], 'approval_required':True}]
+        elif kind == 'cart_edit':
+            if (not isinstance(cart_edit,dict) or set(cart_edit)!={'operation','quantity'}
+                    or target not in items or cart_edit['operation'] not in ('set','remove')):
+                raise commerce.Rejected('Choose a current item and a valid change.')
+            old_quantity=items[target]; operation=cart_edit['operation']; quantity=cart_edit['quantity']
+            if operation=='remove':
+                if quantity is not None:raise commerce.Rejected('Removal does not take a quantity.')
+                proposed=dict(items); del proposed[target]; new_quantity=0
+            else:
+                if type(quantity) is not int or not 1<=quantity<=20 or quantity==old_quantity:
+                    raise commerce.Rejected('Choose a different quantity from 1 to 20.')
+                proposed={**items,target:quantity};new_quantity=quantity
+            try:before=commerce.snapshot(user,conf,items,catalog,require_items=False)
+            except commerce.Rejected as error:before=commerce.cart_for_review(user,conf,items,catalog,error)
+            try:after=commerce.snapshot(user,conf,proposed,catalog,require_items=False)
+            except commerce.Rejected as error:
+                if new_quantity>old_quantity:raise
+                after=commerce.cart_for_review(user,conf,proposed,catalog,error)
+            result={'status':'FEASIBLE' if after.get('checkout_ready') is not False else 'RECONCILIATION_REQUIRED','search_complete':True}
+            proposals=[{'kind':'cart_edit','items':proposed,'before':before,'snapshot':after,
+                        'cart_change':{'dish_id':target,'operation':operation,'before_quantity':old_quantity,'after_quantity':new_quantity}}]
         elif kind == 'targeted_repair':
             # Preserve every unaffected cart entry. The selected item is
             # replaced as a whole quantity; candidate facts and the complete
@@ -726,7 +747,7 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
         try:
             checked = commerce.snapshot(user, conf, items, catalog, require_items=False)
         except commerce.Rejected as error:
-            if proposal['kind'] not in {'clear_diet', 'remove_allergen', 'spice', 'request_requirements', 'budget_reconciliation'} and not (proposal['kind'] == 'budgets' and proposal.get('order_restrictions')):
+            if proposal['kind'] not in {'clear_diet', 'remove_allergen', 'spice', 'request_requirements', 'budget_reconciliation', 'cart_edit'} and not (proposal['kind'] == 'budgets' and proposal.get('order_restrictions')):
                 raise
             checked = commerce.cart_for_review(user, conf, items, catalog, error)
         if proposal['kind'] not in {'alternatives', 'budgets', 'budget_reconciliation', 'clear_eta', 'clear_spice', 'clear_diet', 'remove_allergen', 'spice', 'request_requirements'}:
