@@ -1,19 +1,21 @@
 function providerLabel(provider) {
-  return { demo: 'SCRIPTED DEMO', openai: 'AI ASSISTANT', groq: 'GROQ ASSISTANT' }[provider] || 'NOT CONFIGURED';
+  return { demo: 'DEMO MODE', openai: 'AI ASSISTANT', groq: 'AI ASSISTANT' }[provider] || 'NOT CONFIGURED';
 }
 (() => {
   const $ = id => document.getElementById(id);
+  const product = window.twiggyProduct;
   let mealChoices = [];
   let currentMealIntent = null;
+  let mealRender = 0;
   // Display labels come only from dishes already returned by the catalog path.
   const knownGroupDishes = new Map();
   const groupDishLabel = id => knownGroupDishes.get(id) || `Dish ${id}`;
   fetch('/api/catalog/source').then(r => { if (!r.ok) throw Error('Catalog source unavailable'); return r.json(); }).then(info => {
     if (!info || typeof info.source !== 'string' || !info.source) throw Error('Catalog source unavailable');
     const label = info.source === 'organizer-v1' ? 'Organizer catalog' :
-      info.source === 'synthetic-development-only' ? 'Synthetic development catalog' :
-      info.source.toLowerCase().includes('synthetic') ? 'Independent synthetic test catalog' : 'Imported catalog';
-    $('catalog-notice').textContent = `${label} · Listed data only · Availability ${info.availability_policy === 'listed' ? 'simulated for this test' : 'is not live stock'} · No payment or delivery`;
+      info.source === 'synthetic-development-only' ? 'Sample catalog' :
+      info.source.toLowerCase().includes('synthetic') ? 'Sample catalog' : 'Imported catalog';
+    $('catalog-notice').textContent = `${label} · Listed data only · Availability ${info.availability_policy === 'listed' ? 'simulated' : 'is not live stock'} · No payment or delivery`;
   }).catch(() => { $('catalog-notice').textContent = 'Catalog source unavailable · Simulated orders · No payment or delivery'; });
   const money = n => n == null ? 'Unavailable' : `₹${(n / 100).toFixed(n % 100 ? 2 : 0)}`;
   const node = (tag, text, cls) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; };
@@ -241,6 +243,7 @@ function providerLabel(provider) {
     }
   }
   async function renderMealState(root, version) {
+    const render = ++mealRender;
     try {
       const [intentResponse, allocationResponse] = await Promise.all([
         fetch('/api/genie/meal-intent', {cache:'no-store'}),
@@ -248,11 +251,12 @@ function providerLabel(provider) {
       ]);
       if (!intentResponse.ok || !allocationResponse.ok) return;
       const intent = await intentResponse.json(), allocation = await allocationResponse.json();
-      if (!root.isConnected || cart?.cart_version !== version || !Array.isArray(intent.slots)) return;
+      if (render !== mealRender || !root.isConnected || cart?.cart_version !== version || !Array.isArray(intent.slots)) return;
       currentMealIntent = intent;
-      const section = node('section', undefined, 'constraint-evidence');
+      const section = node('details', undefined, 'constraint-evidence');
+      section.open = intent.slots.length > 0;
       section.setAttribute('aria-label', 'Meal planning');
-      section.append(node('strong', 'Your meals'));
+      section.append(node('summary', 'Meal planning'));
       if (!intent.slots.length) section.append(node('p', 'Add meals to review a complete basket.', 'fine'));
       for (const slot of intent.slots) {
         const req = slot.requirements || {};
@@ -413,7 +417,7 @@ function providerLabel(provider) {
           announce('Meal planning ended. Your cart and restrictions remain. Review a new checkout preview.');
         } catch (error) { announce(error.message); exit.disabled = false; }
       };
-      section.append(exit); root.prepend(section);
+      section.append(exit); root.append(section);
     } catch (_) { /* The cart remains usable; checkout verifies the server state. */ }
   }
   function renderCart(data) {
@@ -430,11 +434,13 @@ function providerLabel(provider) {
     const c=data.constraints; $('preferences').textContent = `Profile: ${c.diet} · ${c.profile_allergens.join(', ') || 'no allergens specified'}${c.request_diet ? ' · This order: ' + c.request_diet : ''}${c.request_allergens.length ? ' · This order excludes: ' + c.request_allergens.join(', ') : ''} · Order budget ${money(c.budget_paise)} (${c.budget_source === 'request' ? 'this order' : 'default'})${c.per_item_budget_paise == null ? '' : ' · Per dish ' + money(c.per_item_budget_paise)}${c.max_eta_minutes == null ? '' : ' · ETA limit ' + c.max_eta_minutes + ' min'}${c.min_spice_level != null || c.max_spice_level != null ? ' · This order listed spice ' + (c.min_spice_level ?? '1') + '–' + (c.max_spice_level ?? '5') + '/5' : ''}`;
     if (data.constraint_evidence) {
       const statusText = {met:'Met from listed data', conflict:'Conflict', unknown:'Unknown', not_requested:'Not requested'};
-      const evidence = node('section', undefined, 'constraint-evidence');
+      const evidence = node('details', undefined, 'constraint-evidence');
       evidence.setAttribute('aria-label', 'Order requirement evidence');
-      evidence.append(node('strong', 'What the catalog can verify', 'fine'));
+      evidence.append(node('summary', 'What the catalog can verify'));
+      const labels = {diet:'Diet', allergens:'Allergens', budget:'Budget', per_item_budget:'Per-dish budget',
+        eta:'Delivery estimate', spice:'Spice', availability:'Availability'};
       for (const [key, fact] of Object.entries(data.constraint_evidence)) {
-        evidence.append(node('p', `${key}: ${statusText[fact.status] || 'Unknown'}${key === 'allergens' ? ' · kitchen cross-contact unknown' : ''}${key === 'availability' ? ' · live stock unknown' : ''}`, 'fine'));
+        evidence.append(node('p', `${labels[key] || key}: ${statusText[fact.status] || 'Unknown'}${key === 'allergens' ? ' · kitchen cross-contact unknown' : ''}${key === 'availability' ? ' · live stock unknown' : ''}`, 'fine'));
       }
       root.append(evidence);
     }
@@ -453,7 +459,7 @@ function providerLabel(provider) {
     $('review-clear-eta').hidden = c.max_eta_minutes == null;
     $('review-clear-spice').hidden = !c.spice_required && c.min_spice_level == null && c.max_spice_level == null;
     if (c.spice_required) $('preferences').append(document.createTextNode(' · Spice requirement: unverified'));
-    if (!data.items.length) { const el=node('div',undefined,'empty'); el.append(node('span','◌'),node('strong','A little room for something good.'),node('p','Your picks will appear here.')); root.append(el); if (focused) $('message').focus({preventScroll:true}); return; }
+    if (!data.items.length) { const empty = node('div',undefined,'empty'); empty.append(node('strong','Your cart is empty'), product.link('Explore menus','/restaurants')); root.append(empty); if (focused) empty.querySelector('a').focus({preventScroll:true}); return; }
     data.items.forEach(item => {const row=node('div',undefined,'cart-item'), left=node('div'), controls=node('div',undefined,'qty'); const listed = data.checkout_ready === false && item.listed_unit_price_paise != null; left.append(node('strong',item.name),node('div',listed ? money(item.listed_unit_price_paise)+' each · current listing' : item.unit_price_paise == null ? 'Price unavailable' : money(item.unit_price_paise)+' each','fine')); const minus=node('button','−'); minus.setAttribute('aria-label','Remove one '+item.name); const plus=node('button','+'); plus.setAttribute('aria-label','Add one '+item.name); minus.disabled = cartEditUnknown; minus.onclick=()=>edit(item.dish_id,item.quantity-1,'set'); plus.disabled = data.checkout_ready === false || cartEditUnknown; plus.onclick=()=>edit(item.dish_id,item.quantity+1,'set'); controls.append(minus,node('span',String(item.quantity)),plus); left.append(controls); const replace=node('button','Review replacement','secondary'); replace.type='button'; replace.disabled=cartEditUnknown || recoveryActive || contractUnresolved; replace.onclick=()=>showTargetedReplacement(item); left.append(replace); row.append(left,node('strong',money(item.unit_price_paise == null ? null : item.unit_price_paise*item.quantity))); root.append(row);});
     if (focused) {
       const replacement = [...root.querySelectorAll('button:not(:disabled)')].find(button => button.getAttribute('aria-label') === focused);
@@ -473,7 +479,13 @@ function providerLabel(provider) {
     try {
       const payload={dish_id,quantity,operation,expected_cart_version:cart.cart_version,cart_scope:currentCartScope};
       if (recommendationContext) payload.recommendation_context=recommendationContext;
-      { const saved=JSON.parse(marker); payload.operation_id=saved.id; payload.workflow_id=saved.workflow; }
+      // Direct additions use the version fence. Identified add workflows
+      // require a server-issued lease and are handled by the assistant path.
+      if (operation !== 'add') {
+        const saved = JSON.parse(marker);
+        payload.operation_id = saved.id;
+        payload.workflow_id = saved.workflow;
+      }
       const data=await post('cart',payload);
       if (!data.result || !data.cart) throw Error('Unconfirmed cart response');
       // A rejected edit does not advance the version. Fence it before
@@ -530,6 +542,7 @@ function providerLabel(provider) {
           if (applied.status === 'OK' && applied.continuation?.status === 'OK') {
             if (applied.continuation.grounded_evidence) groundedRecommendations(applied.continuation.grounded_evidence);
             else recommendations(applied.continuation.data);
+            if (product.route().page === 'cart') product.go('/genie', {focus: false});
             $('recommendations').setAttribute('tabindex', '-1');
             $('recommendations').focus({preventScroll:true});
             $('recommendations').scrollIntoView({behavior:'instant',block:'start'});
@@ -572,6 +585,7 @@ function providerLabel(provider) {
         if (result.cart) renderCart(result.cart);
         if (result.status === 'OK' && result.data) {
           recommendations(result.data);
+          if (product.route().page === 'cart') product.go('/genie', {focus: false});
           $('recommendations').setAttribute('tabindex', '-1');
           $('recommendations').focus({preventScroll:true});
           $('recommendations').scrollIntoView({behavior:'instant',block:'start'});
@@ -1456,10 +1470,13 @@ function providerLabel(provider) {
       choices.push(dish);
       if (typeof dish.id === 'string' && typeof dish.name === 'string') knownGroupDishes.set(dish.id, dish.name);
       const card = node('article', undefined, 'card dish-result');
-      const art = node('div', '✳', 'dish-art'); art.setAttribute('aria-hidden', 'true');
+      const art = product.art(restaurant.cuisine); art.classList.add('dish-art');
       const body = node('div', undefined, 'dish-body');
       const venueLabel = evidence?.context_id ? 'Option '+choices.length+' · '+restaurant.name : restaurant.name;
-      body.append(node('div', venueLabel, 'eyebrow'), node('strong', dish.name, 'dish-name'));
+      const venue = node('div', undefined, 'eyebrow');
+      if (restaurant.id) venue.append(product.link(venueLabel, '/restaurants/' + encodeURIComponent(restaurant.id), 'recommendation-venue'));
+      else venue.textContent = venueLabel;
+      body.append(venue, node('strong', dish.name, 'dish-name'));
       const facts = node('div', undefined, 'dish-facts');
       facts.append(node('span', dish.kind ? 'Diet: ' + dish.kind : 'Diet not provided'));
       if (dish.jain_friendly === true) facts.append(node('span', 'Jain listed'));
@@ -1493,20 +1510,10 @@ function providerLabel(provider) {
         button.onclick = () => hasRequest ? reviewGroundedSelection(dish) : edit(dish.id, 1, 'add', dish.recommendation_context || null);
         body.append(button);
         const groupButton=node('button','Add to my group basket','secondary'); groupButton.type='button';
-        groupButton.onclick=async()=>{
-          if(!groupReady()){ $('group-planning').open=true; announce('Open your group first, then choose a dish.'); return; }
-          const scope=groupScope, id=groupState.group_id, mine=groupState.members.find(member=>member.mine);
-          try {
-            const items=window.twiggyGroupSelection.add(mine?.items,dish.id);
-            if(items===null){announce('That dish is already in your group basket. Change its quantity in the group controls.');return;}
-            groupButton.disabled=true;
-            await post(`groups/${encodeURIComponent(id)}/selections`,{expected_revision:groupState.revision,
-              expected_selection_revision:groupState.selection_revision,items});
-            if(scope!==currentCartScope)return;
-            await showGroup(id); $('group-planning').open=true;
-            $('group-status').textContent='Dish added to your group selections. Review the group basket before checkout.';
-          } catch (_) { if(scope===currentCartScope) announce('The selection change could not be confirmed. Refresh the group and check your requirements before retrying.'); }
-          finally { groupButton.disabled=false; }
+        groupButton.onclick = async () => {
+          groupButton.disabled = true;
+          try { await addGroupDish(dish.id); }
+          finally { groupButton.disabled = false; }
         }; body.append(groupButton);
         if (currentMealIntent?.slots?.some(slot => !slot.locked)) {
           const selectionRevision=currentMealIntent.revision;
@@ -1770,7 +1777,24 @@ function providerLabel(provider) {
     } catch(error) { if (scope===currentCartScope) announce(error.message || 'Evidence could not be retrieved.'); }
     finally { button.disabled=false; }
   };
-  $('entry').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const data=await post('session',{city:String(f.get('city')).trim(),diet:f.get('diet'),allergens:String(f.get('allergens')).split(',').map(x=>x.trim()).filter(Boolean),budget:Number(f.get('budget')),use_demo_location:f.has('use_demo_location')});$('onboarding').hidden=true;$('account').hidden=true;$('settings').hidden=true;$('chat-panel').hidden=false;document.body.classList.add('in-session');$('session-label').textContent='TEMPORARY SESSION';$('location-mode').hidden=!data.profile.use_demo_location;$('provider').textContent=providerLabel(data.provider);renderCart(data.cart);if(!checkCartMarker(data.cart_scope)) announce(data.profile.use_demo_location ? 'Temporary session started with a synthetic catalog location, not your address.' : 'Temporary development session started.');void refreshPendingCartOperations();}catch(err){announce(err.message)}};
+  $('entry').onsubmit = async event => {
+    event.preventDefault();
+    const fields = new FormData(event.target);
+    const submit = event.target.querySelector('button[type=submit]');
+    submit.disabled = true;
+    try {
+      const data = await post('session', {
+        city: String(fields.get('city')).trim(),
+        diet: fields.get('diet'),
+        allergens: String(fields.get('allergens')).split(',').map(value => value.trim()).filter(Boolean),
+        budget: Number(fields.get('budget')),
+        use_demo_location: fields.has('use_demo_location')
+      });
+      showAccountState({...data, account: false});
+      if (!cartEditUnknown) announce('Guest session started.');
+    } catch (error) { announce(error.message); }
+    finally { submit.disabled = false; }
+  };
   const savedCartReviews=node('div');let savedReviewsScope=null;savedCartReviews.hidden=true;
   $('checkpoint-list').insertAdjacentElement('afterend',savedCartReviews);
   async function loadSavedCartReviews(){
@@ -1989,7 +2013,7 @@ function providerLabel(provider) {
         if(type==='tool_completed')$('trace').append(node('li',data.label+': '+(data.status==='OK'?'done':data.status==='UNKNOWN'?'outcome unconfirmed':'not completed')));
         if(type==='mcp_started')$('trace').append(node('li','MCP · '+data.tool+' started'));
         if(type==='mcp_completed')$('trace').append(node('li','MCP · '+data.tool+': '+(data.status==='OK'?'done':data.status==='UNKNOWN'?'outcome unconfirmed':'not completed')));
-        if(type==='city_recommendations'){$('city-check').open=true;renderCityCheck(data);}
+        if(type==='city_recommendations'){product.revealTool($('city-check'));renderCityCheck(data);}
         if(type==='recommendations')recommendations(data);
         if(type==='grounded_recommendations')groundedRecommendations(data);
         if(type==='spice_continuation_review')showNumericSpiceContinuationReview(data);
@@ -2004,7 +2028,7 @@ function providerLabel(provider) {
         if(type==='compound_cart_review')showCompoundCartReview(data);
         if(type==='search_interpretation_review'){
           const panel=$('multilingual-review'),root=$('multilingual-results'),status=$('multilingual-status');
-          panel.open=true;
+          product.revealTool(panel);
           root.replaceChildren();
           root.append(node('p','Your request: '+message,'fine'));
           renderInitialSearchInterpretation(data,scope,root,status);
@@ -2039,8 +2063,8 @@ function providerLabel(provider) {
       } else { busy=false;$('composer').querySelector('button').disabled=false;$('composer').setAttribute('aria-busy','false'); }
     }
   };
-  function showPreview(data, stage) {const root=$('preview');root.replaceChildren();root.hidden=false;approval=stage;const snap=data.preview;root.append(node('p','REVIEW YOUR ORDER','eyebrow'),node('h2',stage==='AWAITING_HIGH_VALUE_APPROVAL'?'One more confirmation':'Please review your cart'),node('p','Synthetic order · no payment or real delivery'));if(snap.items.some(i=>i.availability_source==='simulated-listed'))root.append(node('p','Availability is assumed for this simulation; live stock is unknown.','fine'));snap.items.forEach(i=>{const line=node('div',undefined,'preview-item');line.append(node('span',`${i.quantity} × ${i.name}` + (Object.hasOwn(i,'spice_level') ? (Number.isInteger(i.spice_level) && i.spice_level >= 1 && i.spice_level <= 5 ? ` · listed spice ${i.spice_level}/5` : ' · spice unknown') : '')),node('strong',money(i.unit_price_paise*i.quantity)));root.append(line)});root.append(node('h3','Modelled item total '+money(snap.total_paise)),node('p',`Budget ${money(snap.constraints.budget_paise)} · profile ${snap.constraints.diet}${snap.constraints.request_diet ? ' · this order ' + snap.constraints.request_diet : ''} · allergens: ${[...new Set(snap.constraints.profile_allergens.concat(snap.constraints.request_allergens))].join(', ')||'none specified'}${snap.constraints.min_spice_level == null && snap.constraints.max_spice_level == null ? '' : ' · listed spice ' + (snap.constraints.min_spice_level ?? '1') + '–' + (snap.constraints.max_spice_level ?? '5') + '/5'}`),node('p','Fees and taxes are not modelled. '+(snap.eta_minutes == null ? 'ETA is unavailable.' : 'Demo ETA: '+snap.eta_minutes+' minutes.')+' Cross-contact cannot be ruled out. Expires '+new Date(data.expires_at).toLocaleTimeString(), 'fine'));if(stage==='AWAITING_HIGH_VALUE_APPROVAL')root.append(node('p','This total is above ₹2,000. Please confirm the amount a second time.'));const actions=node('div',undefined,'actions'),approve=node('button',stage==='AWAITING_HIGH_VALUE_APPROVAL'?'Confirm amount and place simulated order':'Approve simulated order','primary'), decline=node('button','Not now','secondary');approve.onclick=async()=>{approve.disabled=true;try{const result=await post('approve',{stage:stage==='AWAITING_HIGH_VALUE_APPROVAL'?'high_value':'order',review_id:data.review_id});if(result.status!=='OK'){announce(result.message+(result.recovery_expires_at?' Recovery window ends '+new Date(result.recovery_expires_at).toLocaleString()+'.':''));if(result.status==='UNKNOWN'){root.hidden=true;showRecovery({stage:stage==='AWAITING_HIGH_VALUE_APPROVAL'?'high_value':'order',review_id:data.review_id})}else if(!result.message.includes('no longer current'))root.hidden=true;return}if(result.approval==='AWAITING_HIGH_VALUE_APPROVAL'){showPreview(result.preview,result.approval);return}root.hidden=true;approval=null;if(result.cart)renderCart(result.cart);showOrder(result.order);announce('Simulated order placed.');}catch(e){root.hidden=true;showRecovery({stage:stage==='AWAITING_HIGH_VALUE_APPROVAL'?'high_value':'order',review_id:data.review_id});announce('The placement response was interrupted. Check its outcome before continuing.')}finally{approve.disabled=false}};decline.onclick=async()=>{try{const result=await post('decline',{review_id:data.review_id});root.hidden=true;approval=null;announce(result.status==='OK'?'Preview declined. Your cart is unchanged.':result.message)}catch(e){root.hidden=true;announce('Could not confirm the decline. Review the cart again.')}};actions.append(approve,decline);root.append(actions);approve.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});}
-  $('review').onclick=async()=>{$('preview').hidden=true;approval=null;try{const data=await post('preview');if(data.status!=='OK'){announce(data.message);return}showPreview(data.preview,data.approval)}catch(e){announce(e.message)}};
+  function showPreview(data, stage) {const root=$('preview');root.replaceChildren();root.hidden=false;approval=stage;const snap=data.preview;root.append(node('p','REVIEW YOUR ORDER','eyebrow'),node('h2',stage==='AWAITING_HIGH_VALUE_APPROVAL'?'One more confirmation':'Please review your cart'),node('p','Synthetic order · no payment or real delivery'));if(snap.items.some(i=>i.availability_source==='simulated-listed'))root.append(node('p','Availability is assumed for this simulation; live stock is unknown.','fine'));snap.items.forEach(i=>{const line=node('div',undefined,'preview-item');line.append(node('span',`${i.quantity} × ${i.name}` + (Object.hasOwn(i,'spice_level') ? (Number.isInteger(i.spice_level) && i.spice_level >= 1 && i.spice_level <= 5 ? ` · listed spice ${i.spice_level}/5` : ' · spice unknown') : '')),node('strong',money(i.unit_price_paise*i.quantity)));root.append(line)});root.append(node('h3','Modelled item total '+money(snap.total_paise)),node('p',`Budget ${money(snap.constraints.budget_paise)} · profile ${snap.constraints.diet}${snap.constraints.request_diet ? ' · this order ' + snap.constraints.request_diet : ''} · allergens: ${[...new Set(snap.constraints.profile_allergens.concat(snap.constraints.request_allergens))].join(', ')||'none specified'}${snap.constraints.min_spice_level == null && snap.constraints.max_spice_level == null ? '' : ' · listed spice ' + (snap.constraints.min_spice_level ?? '1') + '–' + (snap.constraints.max_spice_level ?? '5') + '/5'}`),node('p','Fees and taxes are not modelled. '+(snap.eta_minutes == null ? 'ETA is unavailable.' : 'Demo ETA: '+snap.eta_minutes+' minutes.')+' Cross-contact cannot be ruled out. Expires '+new Date(data.expires_at).toLocaleTimeString(), 'fine'));if(stage==='AWAITING_HIGH_VALUE_APPROVAL')root.append(node('p','This total is above ₹2,000. Please confirm the amount a second time.'));const actions=node('div',undefined,'actions'),approve=node('button',stage==='AWAITING_HIGH_VALUE_APPROVAL'?'Confirm amount and place simulated order':'Approve simulated order','primary'), decline=node('button','Not now','secondary');approve.onclick=async()=>{approve.disabled=true;try{const result=await post('approve',{stage:stage==='AWAITING_HIGH_VALUE_APPROVAL'?'high_value':'order',review_id:data.review_id});if(result.status!=='OK'){announce(result.message+(result.recovery_expires_at?' Recovery window ends '+new Date(result.recovery_expires_at).toLocaleString()+'.':''));if(result.status==='UNKNOWN'){root.hidden=true;showRecovery({stage:stage==='AWAITING_HIGH_VALUE_APPROVAL'?'high_value':'order',review_id:data.review_id})}else if(!result.message.includes('no longer current'))root.hidden=true;return}if(result.approval==='AWAITING_HIGH_VALUE_APPROVAL'){showPreview(result.preview,result.approval);return}root.hidden=true;approval=null;if(result.cart)renderCart(result.cart);product.completedOrder(result.order);announce('Simulated order placed.');}catch(e){root.hidden=true;showRecovery({stage:stage==='AWAITING_HIGH_VALUE_APPROVAL'?'high_value':'order',review_id:data.review_id});announce('The placement response was interrupted. Check its outcome before continuing.')}finally{approve.disabled=false}};decline.onclick=async()=>{try{const result=await post('decline',{review_id:data.review_id});root.hidden=true;approval=null;announce(result.status==='OK'?'Preview declined. Your cart is unchanged.':result.message)}catch(e){root.hidden=true;announce('Could not confirm the decline. Review the cart again.')}};actions.append(approve,decline);root.append(actions);approve.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});}
+  $('review').onclick=async()=>{$('preview').hidden=true;approval=null;try{const data=await post('preview');if(data.status!=='OK'){announce(data.message);return}product.openCheckout();showPreview(data.preview,data.approval)}catch(e){announce(e.message)}};
   function showContractRecovery() {
     contractUnresolved = true;
     if (cart) renderCart(cart);
@@ -2066,11 +2090,11 @@ function providerLabel(provider) {
   function showRecovery(retry=null){
     stopTracking();
     recoveryActive = true;
+    product.mountRecovery();
     $('cart').inert = true;
     $('recommendations').inert = true;
     $('review').disabled = true;
     const root=$('order');root.replaceChildren(node('p','PLACEMENT OUTCOME UNKNOWN','eyebrow'),node('h2','Check your order status'),node('p','The response was lost. Do not place another order while the outcome is unknown.'));root.hidden=false;const check=node('button','Check outcome','secondary');check.onclick=async()=>{try{let retried=null;if(retry){try{retried=await post('approve/retry',retry);}catch(_){/* Check the authoritative recovery path below. */}}const result=['OK','NOT_COMMITTED'].includes(retried?.status)?retried:await post('recover');if(result.status==='NOT_COMMITTED'){const state=await fetch('/api/genie/state',{cache:'no-store'});if(!state.ok){announce('The placement did not commit, but the cart could not be refreshed. Check again.');return;}const current=await state.json();if(!current.cart || current.cart_scope!==currentCartScope){announce('The session changed. Sign back into the original account to check the cart.');return;}recoveryActive=false;$('cart').inert=false;$('recommendations').inert=false;renderCart(current.cart);root.replaceChildren(node('p','NO ORDER PLACED','eyebrow'),node('h2','No placement committed'),node('p','The previous approval is no longer valid. Review a new preview before placing a simulated order.'));approval=null;announce('No placement committed. Review a new preview before ordering.');}else if(result.status==='OK'){if(result.read_only){const root=$('order');root.replaceChildren(node('p','READ-ONLY RECOVERY','eyebrow'),node('h2','Simulated order: '+result.order.state),node('p','This check is read-only. No new order was placed.'));root.hidden=false}else {
-      showOrder(result.order);
       const state = await fetch('/api/genie/state');
       if (state.ok) {
         recoveryActive = false;
@@ -2096,8 +2120,10 @@ function providerLabel(provider) {
     lastOrder = order.order_id;
     const generation = trackingGeneration;
     const root = $('order');
+    const stateLabel = order.state.toLowerCase().replaceAll('_', ' ');
+    root.dataset.orderId = order.order_id;
     root.replaceChildren(node('p', 'SIMULATED ORDER', 'eyebrow'),
-      node('h2', 'Your sample order is ' + order.state));
+      node('h2', 'Order ' + stateLabel));
     root.hidden = false;
     const description = node('p', 'No food will be delivered and no payment was taken.');
     const trackingStatus = node('p', 'Status updates automatically while this page is open.', 'fine');
@@ -2107,7 +2133,10 @@ function providerLabel(provider) {
     function renderTimeline(entries) {
       timeline.replaceChildren();
       for (const entry of entries || []) {
-        timeline.append(node('li', entry.state + ' · ' + new Date(entry.at).toLocaleTimeString()));
+        const step = node('li');
+        step.append(node('strong', entry.state.toLowerCase().replaceAll('_', ' ')),
+          node('span', new Date(entry.at).toLocaleTimeString()));
+        timeline.append(step);
       }
     }
     renderTimeline(order.timeline);
@@ -2207,11 +2236,9 @@ function providerLabel(provider) {
     document.body.classList.add('in-session');
     $('session-label').textContent = data.account ? 'ACCOUNT' : 'TEMPORARY SESSION';
     $('profile-link').hidden = !data.account;
-    $('account').hidden = true;
-    $('settings').hidden = !data.account;
+    $('settings').hidden = false;
     $('logout').hidden = !data.account;
     $('history').hidden = !data.account;
-    $('onboarding').hidden = true;
     $('chat-panel').hidden = false;
     $('provider').textContent = providerLabel(data.provider);
     if (data.account) {
@@ -2227,7 +2254,13 @@ function providerLabel(provider) {
     if (data.preview && !cartEditUnknown) showPreview(data.preview, data.approval);
     if (data.contract_recovery === 'UNKNOWN') showContractRecovery();
     if (data.approval === 'PLACEMENT_UNKNOWN') showRecovery();
-    else if (data.order_id) showOrder({order_id:data.order_id,state:'available to track'});
+    const route = product.route();
+    if (pendingInvite && data.account && route.page === 'home') {
+      product.setSession(data);
+      product.go('/group', {replace: true});
+    } else {
+      product.setSession(data);
+    }
   }
 
   window.addEventListener('storage', async event => {
@@ -2243,22 +2276,22 @@ function providerLabel(provider) {
     } catch (error) { announce('Could not refresh the cart. Check it before editing.'); }
   });
 
-  $('credentials').onsubmit = async e => {
-    e.preventDefault();
+  $('credentials').onsubmit = async event => {
+    event.preventDefault();
+    const fields = Object.fromEntries(new FormData(event.target));
+    const submit = event.target.querySelector('button[type=submit]');
+    submit.disabled = true;
     try {
-      await post('login', Object.fromEntries(new FormData(e.target)));
-      location.reload();
+      await post('login', fields);
+      location.assign(product.nextPath(pendingInvite ? '/group' : '/genie'));
     } catch (error) { announce(error.message); }
-  };
-  $('signup-toggle').onclick = () => {
-    $('settings').hidden = false;
-    $('settings-heading').textContent = 'Create your profile';
-    $('profile-submit').textContent = 'Create account';
-    $('profile-form').elements.address.focus();
+    finally { submit.disabled = false; }
   };
   $('profile-form').onsubmit = async e => {
     e.preventDefault();
-    const profile = Object.fromEntries(new FormData(e.target));
+    const {username, password, ...profile} = Object.fromEntries(new FormData(e.target));
+    const submit = $('profile-submit');
+    submit.disabled = true;
     profile.budget = Number(profile.budget);
     profile.allergens = profile.allergens.split(',').map(value => value.trim()).filter(Boolean);
     for (const key of ['latitude','longitude']) profile[key] = profile[key] === '' ? null : Number(profile[key]);
@@ -2270,27 +2303,29 @@ function providerLabel(provider) {
         if (state.ok) showAccountState(await state.json());
         announce(result.cart_needs_review ? 'Profile saved. Your cart is unchanged and needs review before checkout.' : result.cart_cleared ? 'Profile saved. The cart was cleared.' : 'Profile saved.');
       } else {
-        if (!$('credentials').reportValidity()) return;
-        const credentials = Object.fromEntries(new FormData($('credentials')));
-        const result = await post('signup', {...credentials, profile});
-        $('credentials').elements.password.value = '';
-        $('settings').hidden = true;
+        const result = await post('signup', {username, password, profile});
+        e.target.elements.password.value = '';
+        $('credentials').elements.username.value = username;
+        product.go(product.authPath('/login', product.nextPath('/genie')));
         announce(result.message);
-        $('credentials').elements.username.focus();
       }
     } catch (error) { announce(error.message); }
+    finally { submit.disabled = false; }
   };
   $('logout').onclick = async () => {
     voice?.dispose();
-    try { await post('logout'); location.reload(); }
+    try { await post('logout'); location.assign('/'); }
     catch (error) { announce(error.message); }
   };
   $('history').onclick = async () => {
+    const list = $('recent-orders');
+    const refresh = $('history');
+    refresh.disabled = true;
+    list.replaceChildren(node('li', 'Loading order history…'));
     try {
       const response = await fetch('/api/genie/orders');
       if (!response.ok) throw Error('Order history is unavailable.');
       const {orders} = await response.json();
-      const list = $('recent-orders');
       list.replaceChildren();
       const usualResponse = await fetch('/api/genie/usual');
       if (usualResponse.ok) {
@@ -2309,12 +2344,14 @@ function providerLabel(provider) {
       if (!orders.length) list.append(node('li','No simulated orders yet.'));
       for (const order of orders) {
         const row = node('li');
-        const button = node('button', order.state + ' · ' + money(order.snapshot.total_paise), 'secondary');
-        button.onclick = () => showOrder(order);
-        row.append(button);
+        const title = node('strong', order.state.toLowerCase().replaceAll('_', ' ') + ' · ' + money(order.snapshot.total_paise));
+        const details = node('p', order.snapshot.items.map(item => item.quantity + ' × ' + item.name).join(', '), 'fine');
+        const button = product.link('Track order', '/orders/' + encodeURIComponent(order.order_id), 'secondary');
+        row.append(title, details, button);
         list.append(row);
       }
-    } catch (error) { announce(error.message); }
+    } catch (error) { list.replaceChildren(node('li', error.message)); }
+    finally { refresh.disabled = cartEditUnknown; }
   };
   const contextForm=$('context-form');
   const contextSubmit=contextForm.querySelector('button[type=submit]');
@@ -2388,7 +2425,7 @@ function providerLabel(provider) {
       if(generation===contextGeneration){contextSubmit.disabled=false;contextWithdraw.disabled=false;contextLocation.disabled=false;}
     }
   });
-  let groupState=null, groupScope=null, groupInviteId=null;
+  let groupState=null, groupScope=null, groupInviteId=null, groupRender=0;
   let invitationStorage=null;
   try {invitationStorage=window.sessionStorage;} catch (_) { /* The URL fragment remains until joining. */ }
   const pendingInvite=window.twiggyGroupInvitation.capture(location,history,invitationStorage);
@@ -2397,12 +2434,67 @@ function providerLabel(provider) {
   discardInvite.onclick=()=>{window.twiggyGroupInvitation.clear(location,history,invitationStorage);$('group-token').value='';$('group-status').textContent='Invitation discarded.';};
   $('group-token').parentElement.insertAdjacentElement('afterend',discardInvite);
   function groupReady() { return groupState && groupScope===currentCartScope; }
+  function rememberedGroup() {
+    if (!currentCartScope) return null;
+    try { return sessionStorage.getItem('twiggy-open-group:' + currentCartScope); }
+    catch (_) { return null; }
+  }
+  function rememberGroup(id) {
+    const key = 'twiggy-open-group:' + currentCartScope;
+    try {
+      if (id) sessionStorage.setItem(key, id);
+      else sessionStorage.removeItem(key);
+    } catch (_) { /* The group remains usable without tab storage. */ }
+  }
+  async function addGroupDish(dishId) {
+    if (!groupReady()) {
+      const remembered = rememberedGroup();
+      if (!remembered) { product.go('/group'); return; }
+      try { await showGroup(remembered); }
+      catch (error) { announce(error.message); return; }
+    }
+    const scope = groupScope;
+    const id = groupState.group_id;
+    const mine = groupState.members.find(member => member.mine);
+    try {
+      const items = window.twiggyGroupSelection.add(mine?.items, dishId);
+      if (items === null) {
+        announce('That dish is already in your group basket. Change its quantity in the group controls.');
+        return;
+      }
+      await post(`groups/${encodeURIComponent(id)}/selections`, {
+        expected_revision: groupState.revision, expected_selection_revision: groupState.selection_revision, items
+      });
+      if (scope !== currentCartScope) return;
+      await showGroup(id);
+      announce('Dish added to your group. Review the basket before checkout.');
+    } catch (_) {
+      if (scope === currentCartScope) announce('The selection change could not be confirmed. Refresh the group before retrying.');
+    }
+  }
+  function showGroupRoute(id) {
+    product.go('/group?' + new URLSearchParams({id}), {focus: false});
+  }
   async function showGroup(id) {
+    const render = ++groupRender;
     const scope=currentCartScope; groupState=null; groupScope=null;
     const response=await fetch('/api/genie/groups/'+encodeURIComponent(id),{cache:'no-store'});
     if (!response.ok) throw Error('Group unavailable. Sign in or check the reference.');
     const state=await response.json(); if (!scope || scope!==currentCartScope) throw Error('Your session changed. Open the group again.');
+    const missing = [...new Set(state.members.flatMap(member => member.items.map(item => item.dish_id)))]
+      .filter(dishId => !knownGroupDishes.has(dishId)).slice(0, 100);
+    if (missing.length) {
+      try {
+        const query = new URLSearchParams(missing.map(dishId => ['id', dishId]));
+        const labels = await fetch('/api/catalog/dish-labels?' + query);
+        if (labels.ok) {
+          for (const [dishId, name] of Object.entries((await labels.json()).dishes)) knownGroupDishes.set(dishId, name);
+        }
+      } catch (_) { /* Use listing references when display names are unavailable. */ }
+    }
+    if (render !== groupRender || scope !== currentCartScope) return;
     groupState=state; groupScope=scope; $('group-id').value=state.group_id;
+    rememberGroup(state.group_id);
     const root=$('group-details'); root.replaceChildren();
     root.append(node('p',`Group ${state.role.toLowerCase()} · Basket ${state.budget_status.toLowerCase().replaceAll('_',' ')} · Checkout requires host review`));
     root.append(node('p',state.allow_multiple_restaurants?'Multiple restaurants enabled for simulated group orders.':'This group currently uses one restaurant.','fine'));
@@ -2411,7 +2503,7 @@ function providerLabel(provider) {
       root.append(node('p','To leave, remove your own selections and unlock your shares. If a shared basket includes you, the group must review and approve a basket without your shares first. Leaving invalidates the current checkout review.','fine'),leave);
       leave.onclick=async()=>{if(!groupReady())return;leave.disabled=true;try{
         const result=await post(`groups/${encodeURIComponent(state.group_id)}/leave`,{expected_revision:groupState.revision});
-        if(result.status!=='LEFT')throw Error();groupState=null;groupScope=null;root.replaceChildren(node('p','You left the group.','fine'));$('group-id').value='';$('group-status').textContent='You left. The remaining group must review its basket again.';
+        if(result.status!=='LEFT')throw Error();groupState=null;groupScope=null;rememberGroup(null);root.replaceChildren(node('p','You left the group.','fine'));$('group-id').value='';product.go('/group',{replace:true,focus:false});$('group-status').textContent='You left. The remaining group must review its basket again.';
       }catch(error){$('group-status').textContent=error.message||'Leave could not be completed. Review your selections and shared portions first.';}finally{leave.disabled=false;}};
     }
     if(state.role==='HOST'){
@@ -2421,8 +2513,13 @@ function providerLabel(provider) {
         await showGroup(state.group_id);$('group-status').textContent='Restaurant policy changed. Review selections and checkout again.';
       }catch(_){$('group-status').textContent='Could not change restaurant policy. Refresh the group.';}};root.append(policy);
     }
-    for (const member of state.members) {
-      const box=node('div'); box.append(node('p',(member.mine?'Your selections':'Participant')+' · '+member.status.toLowerCase().replaceAll('_',' ')));
+    const participants = node('div', undefined, 'participant-grid');
+    root.append(participants);
+    for (const member of [...state.members].sort((a, b) => Number(b.mine) - Number(a.mine))) {
+      const box=node('article', undefined, 'participant-card');
+      box.append(node('h3', member.mine ? 'You' : 'Participant'),
+        node('p', member.status.toLowerCase().replaceAll('_',' '), 'pill'));
+      if (!member.items.length) box.append(node('p', 'No individual dishes selected.', 'fine'));
       for (const item of member.items) box.append(node('p',`${groupDishLabel(item.dish_id)} × ${item.quantity}${item.locked?' (locked)':''}`,'fine'));
       if (state.role==='HOST' && !member.mine) {
         const reviewRemoval=node('button','Review participant removal','secondary');
@@ -2436,8 +2533,10 @@ function providerLabel(provider) {
         }catch(error){$('group-status').textContent=error.message||'Could not remove participant. Refresh the group.';}finally{remove.disabled=false;}};
         box.append(reviewRemoval,remove);
       }
-      root.append(box);
+      participants.append(box);
     }
+    const requirementsPanel = node('details');
+    requirementsPanel.append(node('summary', 'Your group requirements'));
     const requirementForm=node('form',undefined,'form-grid'), savedRequirements=state.own_requirements?.values || {};
     requirementForm.append(node('p','Your additional group requirements remain private to your account. Your account restrictions still apply. Saving changes requires the basket to be checked again.','fine'));
     const dietLabel=node('label','Additional diet '),groupDiet=node('select');
@@ -2460,7 +2559,8 @@ function providerLabel(provider) {
       await post(`groups/${state.group_id}/requirements`,{expected_revision:groupState.revision,expected_requirements_revision:state.own_requirements?.revision||0,requirements});
       await showGroup(state.group_id);$('group-status').textContent='Requirements saved. Review the basket.';
     }catch(_){$('group-status').textContent='Requirements could not be saved. Check values and refresh the group.';}};
-    root.append(requirementForm);
+    requirementsPanel.append(requirementForm);
+    root.append(requirementsPanel, product.link('Browse dishes to add', '/restaurants', 'secondary'));
     const mine=state.members.find(x=>x.mine); const form=node('form',undefined,'form-grid');
     if (mine?.items?.length) {
       const controls=node('div'); controls.append(node('h3','Your group selections'));
@@ -2975,12 +3075,12 @@ function providerLabel(provider) {
         approve.onclick=()=>submitApproval('order');panel.append(approve);root.prepend(panel);
       }catch(_){$('group-status').textContent='Checkout requires a current, verified selection for every participant. Refresh and review the group.';}finally{checkout.disabled=false;}};
       root.append(checkout);
-      const invite=node('button','Create invitation','secondary');invite.type='button';invite.onclick=async()=>{if(!groupReady())return;try{const result=await post(`groups/${state.group_id}/invitations`,{expected_revision:groupState.revision});groupInviteId=result.invite_id;await showGroup(state.group_id);const link=node('input');link.readOnly=true;link.value=location.origin+location.pathname+'#group-invite='+result.token;link.setAttribute('aria-label','Invitation link');$('group-details').prepend(link);$('group-status').textContent='Share this one-use link privately.';}catch(_){$('group-status').textContent='Invitation unavailable. Refresh the group.';}};root.append(invite);
+      const invite=node('button','Create invitation','secondary');invite.type='button';invite.onclick=async()=>{if(!groupReady())return;try{const result=await post(`groups/${state.group_id}/invitations`,{expected_revision:groupState.revision});groupInviteId=result.invite_id;await showGroup(state.group_id);const link=node('input');link.readOnly=true;link.value=location.origin+'/group#group-invite='+result.token;link.setAttribute('aria-label','Invitation link');$('group-details').prepend(link);$('group-status').textContent='Share this one-use link privately.';}catch(_){$('group-status').textContent='Invitation unavailable. Refresh the group.';}};root.append(invite);
       if(groupInviteId){const revoke=node('button','Revoke latest invitation','secondary');revoke.type='button';revoke.onclick=async()=>{if(!groupReady())return;try{await post(`groups/${state.group_id}/invitations/${groupInviteId}/revoke`,{expected_revision:groupState.revision});groupInviteId=null;await showGroup(state.group_id);$('group-status').textContent='Invitation revoked.';}catch(_){$('group-status').textContent='Could not revoke invitation. Refresh the group.';}};root.append(revoke);}
     }
   }
-  $('group-create').onclick=async()=>{try{const g=await post('groups',{});await showGroup(g.group_id);$('group-status').textContent='Group created. Save the group reference to return.';}catch(_){$('group-status').textContent='Sign in to create a group.';}};
-  $('group-load').onclick=async()=>{try{await showGroup($('group-id').value.trim());$('group-status').textContent='Group opened.';}catch(error){$('group-status').textContent=error.message;}};
+  $('group-create').onclick=async()=>{try{const g=await post('groups',{});showGroupRoute(g.group_id);}catch(_){$('group-status').textContent='Sign in to create a group.';}};
+  $('group-load').onclick=async()=>{try{const id = $('group-id').value.trim();if(!id) throw Error('Enter a group reference.');showGroupRoute(id);}catch(error){$('group-status').textContent=error.message;}};
   let closeGroupTracking=null, groupTrackingStatus=null;
   function stopGroupTracking(){
     closeGroupTracking?.();closeGroupTracking=null;
@@ -3107,7 +3207,7 @@ function providerLabel(provider) {
             if(scope!==currentCartScope)return;button.remove();remove.remove();root.append(node('p','Shared evidence removed from the active database. Orders are unchanged; backups may retain copies.','fine'));
           }catch(_){if(scope===currentCartScope)announce('Group evidence could not be removed.');}finally{remove.disabled=false;}};root.append(remove);}
     }catch(error){if(scope===currentCartScope)announce(error.message);}};
-  $('group-join').onclick=async()=>{let joined=false;try{const g=await post('groups/join',{token:$('group-token').value.trim()});joined=true;$('group-id').value=g.group_id;window.twiggyGroupInvitation.clear(location,history,invitationStorage);$('group-token').value='';await showGroup(g.group_id);$('group-status').textContent='Joined group.';}catch(_){$('group-status').textContent=joined?'Joined the group, but it could not be opened. Use the saved group reference to try again.':'Joining could not be confirmed. Sign in and ask the host for the group reference before retrying.';}};
+  $('group-join').onclick=async()=>{let joined=false;try{const g=await post('groups/join',{token:$('group-token').value.trim()});joined=true;$('group-id').value=g.group_id;window.twiggyGroupInvitation.clear(location,history,invitationStorage);$('group-token').value='';showGroupRoute(g.group_id);}catch(_){$('group-status').textContent=joined?'Joined the group, but it could not be opened. Use the saved group reference to try again.':'Joining could not be confirmed. Sign in and ask the host for the group reference before retrying.';}};
   const multilingualFollowupLabel=node('label',' Interpret as a follow-up to my saved search draft ');
   const multilingualFollowup=node('input');multilingualFollowup.type='checkbox';multilingualFollowupLabel.prepend(multilingualFollowup);
   $('multilingual-form').append(multilingualFollowupLabel);
@@ -3297,6 +3397,44 @@ function providerLabel(provider) {
     lastReply:()=>[...$('messages').querySelectorAll('.bubble.genie')].reverse().find(item=>item.textContent.trim())?.textContent || ''
   });
   window.addEventListener('pagehide',()=>voice.dispose());
+  product.connect({
+    addDish(id) {
+      if (recoveryActive || contractUnresolved || cartEditUnknown) {
+        announce('A previous change needs to be checked. Open your cart to continue.');
+        return;
+      }
+      return edit(id, 1);
+    },
+    hasGroup: () => groupReady() || Boolean(rememberedGroup()),
+    addGroupDish,
+    rememberDish(dish) { knownGroupDishes.set(dish.id, dish.name); },
+    loadHistory: () => $('history').onclick(),
+    loadPreferences: () => $('preference-load').click(),
+    async readUsual() {
+      const response = await fetch('/api/genie/usual', {cache: 'no-store'});
+      return response.ok ? (await response.json()).suggestion : null;
+    },
+    async openGroup(id) {
+      $('group-planning').open = true;
+      if (!id && !$('group-token').value && rememberedGroup()) {
+        product.go('/group?' + new URLSearchParams({id: rememberedGroup()}), {replace: true, focus: false});
+        return;
+      }
+      if (!id || (groupReady() && groupState.group_id === id)) return;
+      $('group-details').replaceChildren();
+      $('group-status').textContent = 'Opening group…';
+      try { await showGroup(id); $('group-status').textContent = 'Group opened.'; }
+      catch (error) { $('group-status').textContent = error.message; }
+    },
+    async readOrder(id) {
+      const result = await post('order/track', {order_id: id});
+      if (result.status !== 'OK') throw Error(result.message || 'Order unavailable in this session.');
+      return result.data;
+    },
+    showTrackedOrder: showOrder,
+    stopTracking,
+    recovering: () => recoveryActive
+  });
   fetch('/api/genie/state', {headers:{'X-Twiggy-Session-Probe':'1'}, cache:'no-store'}).then(r => {
     if (r.status === 410) {
       announce('Your session ended. Sign in again or check the outcome of an earlier placement.');
@@ -3309,6 +3447,13 @@ function providerLabel(provider) {
         }
       } catch (error) { /* Storage is unavailable; never infer an outcome. */ }
     }
+    if (!r.ok && ![401, 410].includes(r.status)) throw Error('Session unavailable.');
     return r.ok ? r.json() : null;
-  }).then(data => { if (data) showAccountState(data); }).catch(() => {});
+  }).then(data => {
+    if (data) showAccountState(data);
+    else if (pendingInvite && product.route().page === 'home') {
+      product.setSession(null);
+      product.go('/group', {replace: true});
+    } else product.setSession(null);
+  }).catch(() => { product.setSession(null, true); });
 })();

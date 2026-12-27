@@ -48,7 +48,7 @@ try {
  await send('Runtime.enable');await send('Page.enable');await send('Network.enable');
  for(const [name,width,height] of [['desktop',1440,900],['mobile',390,844]]){
   await send('Network.clearBrowserCookies');await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:name==='mobile'});
-  const expected=results.expected_auth_responses.length+1;monitor.beginNavigation();await send('Page.navigate',{url:base+'/'});
+  const expected=results.expected_auth_responses.length+1;monitor.beginNavigation();await send('Page.navigate',{url:base+'/start'});
   await until(()=>js("document.readyState==='complete' && !document.querySelector('#onboarding').hidden"));await until(()=>results.expected_auth_responses.length===expected);monitor.finishStartup();
   await js("document.querySelector('#entry [name=city]').value='Mysuru';document.querySelector('#entry [name=diet]').value='veg';document.querySelector('#entry [name=allergens]').value='';document.querySelector('#entry [name=budget]').value=500");
   await click('#entry button[type=submit]');await until(()=>js("!document.querySelector('#chat-panel').hidden"));
@@ -88,7 +88,7 @@ try {
   assert.deepEqual(db('state').cart,{[preserved.id]:2});
   await click('#review');await until(()=>js("!document.querySelector('#preview').hidden && !!document.querySelector('#preview button.primary')"));
   const finalReview=await js("fetch('/api/genie/state',{cache:'no-store'}).then(r=>r.json()).then(x=>x.preview.review_id)");
-  await screenshot(name+'-checkout');await click('#preview button.primary');await until(()=>js("!document.querySelector('#order').hidden && document.querySelector('#order').textContent.includes('SIMULATED ORDER')"));
+  await screenshot(name+'-checkout');await click('#preview button.primary');await until(()=>js("location.pathname.endsWith('/confirmation') && document.querySelector('#confirmation-result').textContent.includes('No payment')"));
   assert.equal(await js(`fetch('/api/genie/approve',{method:'POST',headers:{'Content-Type':'application/json','X-Twiggy-Request':'1'},body:JSON.stringify({stage:'order',review_id:${JSON.stringify(finalReview)}})}).then(r=>r.json()).then(x=>x.status)`),'REJECTED');
   assert.equal(db('state').orders,1);assert(await js('document.documentElement.scrollWidth <= innerWidth'));await screenshot(name+'-order');results.viewports.push({name,width,height,status:'PASS'});
  }

@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 ROOT_FILES=('.gitignore','.env.example','ARCHITECTURE.md','README.md','RESEARCH_DECISIONS.md',
             'app.js','index.html','styles.css','requirements.txt','requirements.lock')
-SCOPES={'backend':{'.py','.sql'},'frontend':{'.js','.html','.css'},
+SCOPES={'backend':{'.py','.sql'},'frontend':{'.js','.html','.css','.webp'},
         'tools':{'.py','.mjs','.cjs','.sh'},'evals':{'.py','.md'},
         'docs':{'.md','.txt'},'deploy':{'.example'}}
 EXCLUDED_DOCS={'docs/ORGANIZER_DATA.md','docs/RELEASE_CANDIDATE_2026-12-22.md'}

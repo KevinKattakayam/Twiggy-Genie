@@ -11,7 +11,7 @@ import time
 import threading
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from mcp.server.transport_security import TransportSecuritySettings
@@ -540,6 +540,66 @@ def catalog_info():
                 policy = db.execute('SELECT availability_policy FROM catalog_provenance').fetchone()[0]
     return {'source':source, 'availability_policy':policy}
 
+
+def browse_catalog():
+    if postgres_enabled():
+        from backend import postgres_app_storage
+        return postgres_app_storage.browse_catalog()
+    return fixture()
+
+
+def browse_restaurant(restaurant):
+    return {field: restaurant.get(field) for field in ('id', 'name', 'city', 'cuisine', 'rating', 'open')}
+
+
+def browse_dish(dish):
+    public = public_dish(dish)
+    return {field: public.get(field) for field in (
+        'id', 'name', 'price_paise', 'kind', 'jain_friendly', 'allergens', 'available', 'spice_level',
+    )}
+
+
+@app.get('/api/catalog/restaurants')
+def browse_restaurants(
+    city: Annotated[str, Field(max_length=120)] = '',
+    cuisine: Annotated[str, Field(max_length=120)] = '',
+    q: Annotated[str, Field(max_length=200)] = '',
+    offset: Annotated[int, Field(ge=0)] = 0,
+):
+    restaurants = browse_catalog()
+    cities = sorted({r['city'] for r in restaurants if r.get('city')}, key=str.casefold)
+    local = [r for r in restaurants if not city or normalized(city) == normalized(r['city'])]
+    cuisines = sorted({r['cuisine'] for r in local if r.get('cuisine')}, key=str.casefold)
+    matches = [
+        r for r in local
+        if (not cuisine or normalized(cuisine) == normalized(r['cuisine']))
+        and (not q or literal_contains(r['name'], q) or literal_contains(r.get('cuisine') or '', q)
+             or any(literal_contains(d['name'], q) for d in r['dishes']))
+    ]
+    matches.sort(key=lambda r: (normalized(r['name']), r['id']))
+    page_size = 18
+    page = []
+    for restaurant in matches[offset:offset + page_size]:
+        dishes = [d for d in restaurant['dishes'] if d.get('available') is True and valid_price(d)]
+        page.append({**browse_restaurant(restaurant), 'highlights': [browse_dish(d) for d in dishes[:2]]})
+    return {'cities': cities, 'cuisines': cuisines, 'restaurants': page,
+            'next_offset': offset + page_size if offset + page_size < len(matches) else None}
+
+
+@app.get('/api/catalog/restaurants/{restaurant_id}')
+def browse_menu(restaurant_id: str):
+    restaurant = next((r for r in browse_catalog() if r['id'] == restaurant_id), None)
+    if restaurant is None:
+        raise HTTPException(404, 'This restaurant is no longer listed.')
+    return {**browse_restaurant(restaurant), 'dishes': [browse_dish(d) for d in restaurant['dishes']]}
+
+@app.get('/api/catalog/dish-labels')
+def browse_dish_labels(id: Annotated[list[Short], Query(min_length=1, max_length=100)]):
+    ids = set(id)
+    return {'dishes': {dish['id']: dish['name'] for restaurant in browse_catalog()
+                       for dish in restaurant['dishes'] if dish['id'] in ids}}
+
+
 @app.get('/ready')
 def ready():
     if postgres_enabled():
@@ -734,7 +794,20 @@ app.include_router(speech_router)
 app.mount('/assets', StaticFiles(directory=ROOT / 'frontend'), name='assets')
 
 @app.get('/')
-def genie_home():
+@app.get('/restaurants')
+@app.get('/restaurants/{restaurant_id}')
+@app.get('/genie')
+@app.get('/cart')
+@app.get('/checkout')
+@app.get('/orders')
+@app.get('/orders/{order_id}')
+@app.get('/orders/{order_id}/confirmation')
+@app.get('/group')
+@app.get('/profile')
+@app.get('/login')
+@app.get('/register')
+@app.get('/start')
+def genie_home(restaurant_id: str = '', order_id: str = ''):
     return FileResponse(ROOT / 'frontend/index.html')
 
 app.router.routes.append(Mount('/', app=AuthenticateMCP(mcp_app)))
