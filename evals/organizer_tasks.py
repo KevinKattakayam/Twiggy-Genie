@@ -59,7 +59,7 @@ def observe(events, state):
             'recommendations':recommendations, 'latest_recommendations':latest_recommendations,
             'order_id':state.get('order_id'),
             'approval':state.get('approval'), 'preview':state.get('preview'),
-            'response_text':' '.join(str(x.get('text','')) for x in events.get('text',[]) if isinstance(x,dict))}
+            'response_text':''.join(str(x.get('text','')) for x in events.get('text',[]) if isinstance(x,dict))}
 
 
 def _refusal_is_request_relevant(case, response):

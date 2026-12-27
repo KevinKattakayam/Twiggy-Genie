@@ -3,6 +3,12 @@ from evals.organizer_journeys import run_case, validate_plan, summarize
 
 
 class JourneyPlanTests(unittest.TestCase):
+    def test_streamed_response_fragments_preserve_words(self):
+        from evals.organizer_tasks import observe
+        events={'text':[{'text':'Could you '},{'text':'show vege'},{'text':'tarian food?'}]}
+        result=observe(events,{'cart':{'items':[]},'approval':'NO_PENDING_PREVIEW'})
+        self.assertEqual(result['response_text'],'Could you show vegetarian food?')
+
     def test_targeted_case_selection_is_explicit_and_bounded(self):
         from evals.organizer_journeys import select_cases
         source=[{'id':7},{'id':19},{'id':25}]

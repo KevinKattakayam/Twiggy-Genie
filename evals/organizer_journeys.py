@@ -169,7 +169,7 @@ def _question_matches(events, contract):
     This is a conservative lexical precondition, not a semantic or official
     judge. The private contract and observed response still require review.
     """
-    text=' '.join(e.get('text','') for e in events.get('text',[]) if isinstance(e,dict) and isinstance(e.get('text'),str))
+    text=''.join(e.get('text','') for e in events.get('text',[]) if isinstance(e,dict) and isinstance(e.get('text'),str))
     questions=re.findall(r'[^.!?\n]*\?',text.casefold())
     def matches(question,term):
         return re.search(r'(?<!\w)'+re.escape(term.strip().casefold())+r'(?!\w)',question) is not None
@@ -633,7 +633,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     'input_tokens':meta.get('input_tokens'),'output_tokens':meta.get('output_tokens'),
                     'provider':meta.get('provider')})
                 if capture_private_questions:
-                    text=' '.join(e.get('text','') for e in events.get('text',[]) if isinstance(e,dict) and isinstance(e.get('text'),str))
+                    text=''.join(e.get('text','') for e in events.get('text',[]) if isinstance(e,dict) and isinstance(e.get('text'),str))
                     outcome['turns'][-1]['private_questions']=[q.strip()[:2000] for q in re.findall(r'[^.!?\n]*\?',text)[:10]]
                 if provider == 'demo':
                     reasons = {entry.get('reason') for entry in events.get('provider_limitation',[])
