@@ -140,5 +140,42 @@ class PostgresCanonicalImport(unittest.TestCase):
         finally:
             process.terminate();process.wait(timeout=10)
 
+    def test_reviewed_provider_search_runs_through_running_postgres_and_mcp(self):
+        import socket,threading,time
+        from unittest.mock import AsyncMock
+        import httpx,uvicorn
+        from backend import app,genie
+        from backend.tests.test_postgres_provider_search_v21 import model
+        self.assertEqual(self.cli().returncode,0)
+        with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+        url=f'http://127.0.0.1:{port}'
+        provider=AsyncMock(return_value=(model({'food_query':'Lentil','request_allergens':['peanut'],'unsupported':False}),{'prompt_tokens':12,'completion_tokens':4}))
+        env={'TWIGGY_STORAGE_BACKEND':'postgresql','TWIGGY_CATALOG_SOURCE':'unfamiliar-source',
+             'TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture-only','GROQ_MODEL':'fixture-model'}
+        config=uvicorn.Config(app.app,host='127.0.0.1',port=port,log_level='error',access_log=False,ws='none')
+        server=uvicorn.Server(config);thread=threading.Thread(target=server.run,daemon=True)
+        with patch.dict(os.environ,env),patch.object(genie,'MCP_URL',url+'/mcp'),patch.object(genie,'resilient_groq_complete',provider):
+            thread.start()
+            try:
+                for _ in range(100):
+                    if server.started:break
+                    if not thread.is_alive():self.fail('PostgreSQL application did not start')
+                    time.sleep(.1)
+                else:self.fail('PostgreSQL application did not become ready')
+                with httpx.Client(base_url=url,headers={'X-Twiggy-Request':'1'},timeout=20,trust_env=False) as client:
+                    credentials={'username':'v21'+uuid4().hex[:16],'password':'synthetic-password-12345'}
+                    profile={'diet':'veg','allergens':[],'city':'Newborough','budget':1000,'address':'Synthetic'}
+                    self.assertEqual(client.post('/api/genie/signup',json={**credentials,'profile':profile}).status_code,202)
+                    self.assertEqual(client.post('/api/genie/login',json=credentials).status_code,200)
+                    review=client.post('/api/genie/chat',json={'message':'Find Lentil without peanut'}).text
+                    self.assertIn('confirm search',review);self.assertNotIn('event: recommendations',review)
+                    results=client.post('/api/genie/chat',json={'message':'confirm search'}).text
+                    self.assertIn('event: recommendations',results);self.assertIn('plate-53',results)
+                    self.assertNotIn('plate-66',results);self.assertEqual(provider.await_count,1)
+                    self.assertEqual(client.get('/api/genie/state').json()['cart']['items'],[])
+            finally:
+                server.should_exit=True;thread.join(timeout=10)
+                self.assertFalse(thread.is_alive())
+
 
 if __name__=='__main__':unittest.main()
