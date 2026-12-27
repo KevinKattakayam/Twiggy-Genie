@@ -268,7 +268,7 @@ def _operation_link(db,payload,receipt_id):
 
 
 def inspect(path,uid,bearer,group_id,receipt_id):
-    """Return only an aggregate; private participant policy stays server-side."""
+    """Return the aggregate and the caller's own verified attribution."""
     with closing(connect(path,mode='ro')) as db:
         db.execute('BEGIN');_authorize(db,uid,bearer,group_id)
         row=db.execute('''SELECT event_type,operation_ref,payload,payload_sha256 FROM group_decision_receipts_v1 WHERE group_id=? AND receipt_id=?
@@ -283,12 +283,25 @@ def inspect(path,uid,bearer,group_id,receipt_id):
         except (ValueError,TypeError,KeyError,json.JSONDecodeError):return {'status':'INCONSISTENT_EVIDENCE','authorization':'NOT_GRANTED'}
         if valid!='VERIFIED':return {'status':'INCONSISTENT_EVIDENCE','authorization':'NOT_GRANTED'}
         linked=_operation_link(db,payload,receipt_id)
+        personal={}
+        if linked and payload['event']=='ORDER_PLACED':
+            # Only the requesting captured participant's own attribution is
+            # exposed. Prices and quantities come from verified evidence, not
+            # the current catalog or other participants' private data.
+            participant=next((m for m in payload['participants'] if m['user_id']==uid),None)
+            if participant is None:return {'status':'INCONSISTENT_EVIDENCE','authorization':'NOT_GRANTED'}
+            prices={d['id']:d['price_paise'] for restaurant in payload['catalog'] for d in restaurant['dishes']}
+            own=[{'dish_id':dish,'quantity':slot['quantity'],'unit_price_paise':prices[dish],
+                  'subtotal_paise':slot['quantity']*prices[dish]}
+                 for slot,dish in zip(participant['slots'],participant['assignment'])]
+            personal={'my_items':own,'my_subtotal_paise':sum(item['subtotal_paise'] for item in own)}
         return {'receipt_id':receipt_id,'event':row[0],
                 'status':'VERIFIED_AGAINST_CAPTURED_EVIDENCE' if linked else 'OPERATION_EVIDENCE_MISSING',
                 'subtotal_paise':payload['subtotal_paise'],'participant_count':len(payload['participants']),
                 'catalog_revision':payload['bindings']['catalog_revision'],
                 'historical_scope':'SELECTED_FACTS_ONLY','current_state':'NOT_CHECKED',
                 'authenticity':'NOT_ESTABLISHED','authorization':'NOT_GRANTED',
+                **personal,
                 **({'change_summary':payload['change_summary']} if linked and 'change_summary' in payload else {})}
 
 

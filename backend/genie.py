@@ -1448,6 +1448,14 @@ class SharedDishReview(SharedDishQuote):
     expected_bindings: dict
 
 
+@router.post('/groups/{group_id}/shared-dish/whole-units/propose')
+async def propose_shared_whole_units(group_id: str,body: SharedDishReview,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    guard(request,x_twiggy_request);session=session_for(twiggy_session);uid=group_owner(twiggy_session)
+    return group_call(group_shared_dishes.propose_whole_units,uid,session['token'],group_id,body.expected_revision,
+        body.dish_id,body.quantity,[share.model_dump() for share in body.shares],body.quote_id,body.expected_bindings)
+
+
 @router.post('/groups/{group_id}/shared-dish/reviews')
 async def create_shared_dish_review(group_id: str,body: SharedDishReview,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_shared_dishes

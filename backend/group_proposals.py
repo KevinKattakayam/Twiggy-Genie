@@ -70,23 +70,30 @@ def _changes(db,group_id,slots,assignment):
     return changes
 
 def create(path,uid,bearer,group_id,revision,slots,assignment,expected_bindings,*,now=None):
-    stamp=time.time() if now is None else now
     with closing(connect(path,mode='rw')) as db,db:
-        db.execute('BEGIN IMMEDIATE');_actor(db,uid,bearer)
-        group=groups._group(db,uid,group_id,revision,host=True)
-        bindings=verifier.current_bindings(db,uid,group_id,revision)
-        if bindings!=expected_bindings:raise groups.GroupConflict('Group changed. Review again.')
-        checked=verifier.verify_in_transaction(db,uid,group_id,revision,slots,assignment)
-        if checked['status']!='VERIFIED':raise groups.GroupConflict('Group basket cannot be verified.')
-        changes=_changes(db,group_id,slots,assignment)
-        if not changes:raise groups.GroupConflict('No selection changes to review.')
-        if db.execute("SELECT count(*) FROM group_proposals_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:
-            raise groups.GroupConflict('Too many pending group reviews.')
-        proposal_id=secrets.token_urlsafe(24);encoded={'slots':slots,'assignment':assignment,'bindings':bindings}
-        digest=sha256(_canonical(encoded).encode()).hexdigest()
-        db.execute('INSERT INTO group_proposals_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                   (proposal_id,group_id,uid,group[1],_canonical(bindings),_fingerprint(db,group_id),_canonical(slots),_canonical(assignment),digest,'PREPARED',None,stamp+TTL,stamp))
-        return {'proposal_id':proposal_id,'status':'PREPARED','expires_at':stamp+TTL,'affected_members':len(changes),'subtotal_paise':checked['subtotal_paise'],'checkout_authorization':'NOT_GRANTED'}
+        db.execute('BEGIN IMMEDIATE')
+        return create_in_transaction(db,uid,bearer,group_id,revision,slots,assignment,expected_bindings,now=now)
+
+
+def create_in_transaction(db,uid,bearer,group_id,revision,slots,assignment,expected_bindings,*,now=None):
+    """Create the standard reviewed proposal within an existing write transaction."""
+    if not db.in_transaction:raise groups.GroupConflict('Transaction required.')
+    stamp=time.time() if now is None else now
+    _actor(db,uid,bearer)
+    group=groups._group(db,uid,group_id,revision,host=True)
+    bindings=verifier.current_bindings(db,uid,group_id,revision)
+    if bindings!=expected_bindings:raise groups.GroupConflict('Group changed. Review again.')
+    checked=verifier.verify_in_transaction(db,uid,group_id,revision,slots,assignment)
+    if checked['status']!='VERIFIED':raise groups.GroupConflict('Group basket cannot be verified.')
+    changes=_changes(db,group_id,slots,assignment)
+    if not changes:raise groups.GroupConflict('No selection changes to review.')
+    if db.execute("SELECT count(*) FROM group_proposals_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]>=10:
+        raise groups.GroupConflict('Too many pending group reviews.')
+    proposal_id=secrets.token_urlsafe(24);encoded={'slots':slots,'assignment':assignment,'bindings':bindings}
+    digest=sha256(_canonical(encoded).encode()).hexdigest()
+    db.execute('INSERT INTO group_proposals_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+               (proposal_id,group_id,uid,group[1],_canonical(bindings),_fingerprint(db,group_id),_canonical(slots),_canonical(assignment),digest,'PREPARED',None,stamp+TTL,stamp))
+    return {'proposal_id':proposal_id,'status':'PREPARED','expires_at':stamp+TTL,'affected_members':len(changes),'subtotal_paise':checked['subtotal_paise'],'checkout_authorization':'NOT_GRANTED'}
 
 def inspect(path,uid,group_id,proposal_id,*,now=None,bearer_digest=None):
     with closing(connect(path,mode='rw')) as db,db:

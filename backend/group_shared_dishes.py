@@ -225,3 +225,53 @@ def revoke_approval(path,uid,group_id,review_id,*,bearer_digest=None):
         if not row:raise groups.GroupConflict('Shared-dish review is unavailable.')
         changed=db.execute('DELETE FROM group_shared_review_approvals_v1 WHERE review_id=? AND user_id=?',(review_id,uid)).rowcount
         return {'status':'REVOKED','review_id':review_id,'changed':bool(changed),'checkout_authorization':'NOT_GRANTED'}
+
+
+def propose_whole_units(path,uid,bearer,group_id,expected_revision,dish_id,quantity,shares,quote_id,bindings,*,now=None):
+    """Create an ordinary reviewed group proposal for complete catalog units.
+
+    Each positive weight means that many whole purchased units; these are not
+    nutritional portions. The units must sum exactly to quantity. The proposal
+    preserves all existing selections and uses the existing independently
+    verified approval, application, checkout and receipt path.
+    """
+    import time
+    stamp=time.time() if now is None else now
+    if (not isinstance(shares,list) or any(not isinstance(s,dict) or set(s)!={'member_id','weight'} or type(s['weight']) is not int for s in shares)
+        or type(quantity) is not int or sum(s['weight'] for s in shares)!=quantity):
+        raise groups.GroupConflict('Whole-unit allocations must exactly equal the quantity.')
+    if not isinstance(quote_id,str) or len(quote_id)!=64 or not isinstance(bindings,dict):
+        raise groups.GroupConflict('Quote unavailable.')
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');group_proposals._actor(db,uid,bearer)
+        quoted=_quote_in_transaction(db,uid,group_id,expected_revision,dish_id,quantity,shares,expected_bindings=bindings)
+        if quoted.get('status')!='VERIFIED_QUOTE' or quoted.get('quote_id')!=quote_id:
+            raise groups.GroupConflict('Quote changed. Review it again.')
+        if any(s['cost_paise']!=s['weight']*quoted['unit_price_paise'] for s in quoted['shares']):
+            raise groups.GroupConflict('Whole-unit costs do not reconcile.')
+        increments={s['member_id']:s['weight'] for s in shares}
+        slots=[];assignment=[]
+        members=db.execute('SELECT user_id,member_id FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall()
+        for member_uid,member_id in members:
+            current=dict(db.execute('SELECT dish_id,quantity FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? ORDER BY dish_id',(group_id,member_uid)).fetchall())
+            if member_id in increments:current[dish_id]=current.get(dish_id,0)+increments[member_id]
+            for chosen,qty in sorted(current.items()):
+                slots.append({'member_id':member_id,'quantity':qty,'candidates':[chosen]});assignment.append(chosen)
+        verifier_bindings=group_allocation_verifier.current_bindings(db,uid,group_id,expected_revision)
+        encoded={'slots':slots,'assignment':assignment,'bindings':verifier_bindings}
+        digest=sha256(group_proposals._canonical(encoded).encode()).hexdigest()
+        prior=db.execute("""SELECT proposal_id FROM group_proposals_v1 WHERE group_id=? AND host_user_id=? AND group_revision=?
+                            AND request_hash=? AND state='PREPARED' AND expires_at>? ORDER BY created_at LIMIT 1""",
+                         (group_id,uid,expected_revision,digest,stamp)).fetchone()
+        if prior:
+            row=group_proposals._state(db,uid,group_id,prior[0],host=True,now=stamp)
+            checked_slots,checked_assignment,checked=group_proposals._validate(db,uid,group_id,row)
+            changes=group_proposals._changes(db,group_id,checked_slots,checked_assignment)
+            result={'proposal_id':prior[0],'status':'PREPARED','expires_at':row[9],
+                    'affected_members':len(changes),'subtotal_paise':checked['subtotal_paise'],
+                    'checkout_authorization':'NOT_GRANTED','replayed':True}
+        else:
+            result={**group_proposals.create_in_transaction(db,uid,bearer,group_id,expected_revision,slots,assignment,verifier_bindings,now=stamp),'replayed':False}
+        return {**result,'shared_dish_id':dish_id,'additional_quantity':quantity,
+                'additional_subtotal_paise':quoted['subtotal_paise'],'unit_allocation':quoted['shares'],
+                'portion_semantics':'WHOLE_CATALOG_UNITS_NOT_NUTRITIONAL_SERVINGS'}
