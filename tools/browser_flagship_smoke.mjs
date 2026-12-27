@@ -64,7 +64,7 @@ try {
  for(const [name,width,height] of [['desktop',1440,900],['mobile',390,844]]) {
   await send('Network.clearBrowserCookies');await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:name==='mobile'});
   const expectedProbes=results.expected_auth_responses.length+1;
-  step=name+'_navigation';monitor.beginNavigation();await send('Page.navigate',{url:base+'/'});await check("document.readyState==='complete' && !document.querySelector('#onboarding').hidden");
+  step=name+'_navigation';monitor.beginNavigation();await send('Page.navigate',{url:base+'/start'});await check("document.readyState==='complete' && !document.querySelector('#onboarding').hidden");
   await until(()=>results.expected_auth_responses.length===expectedProbes);monitor.finishStartup();
   assert(await js('document.documentElement.scrollWidth <= innerWidth'));
   await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});
@@ -87,8 +87,8 @@ try {
   assert.equal(await js("fetch('/api/genie/meal-intent/allocation').then(r=>r.json()).then(x=>x.status)"),'CONSISTENT');
   step=name+'_checkout';await click('#review');await check("!document.querySelector('#preview').hidden && !!document.querySelector('#preview button.primary')");
   assert(await js("document.querySelector('#preview').textContent.includes('allergens: peanut') && !document.querySelector('#preview').textContent.includes('allergens: peanut, peanut')"));await screenshot(name+'-checkout-review');
-  await click('#preview button.primary');await check("!document.querySelector('#order').hidden && document.querySelector('#order').textContent.includes('SIMULATED ORDER')");
-  assert.equal(db('state').orders,1);assert(await js('document.documentElement.scrollWidth <= innerWidth'));await js("document.querySelector('#order').scrollIntoView({block:'center'})");await screenshot(name+'-order');
+  await click('#preview button.primary');await check("location.pathname.endsWith('/confirmation') && document.querySelector('#confirmation-result').textContent.includes('No payment')");
+  assert.equal(db('state').orders,1);assert(await js('document.documentElement.scrollWidth <= innerWidth'));await screenshot(name+'-order');
   db('restore',target);target=null;results.viewports.push({name,width,height,status:'PASS',orders:1,overflow:false});
  }
  assert.equal(results.page_errors,0);assert.deepEqual(results.failed_requests,[]);assert.equal(results.expected_auth_responses.length,2);results.functional_status='PASS';

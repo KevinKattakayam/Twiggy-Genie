@@ -185,6 +185,13 @@ def _catalog(db):
     return generation,int(revision),source,[{**r,'catalog_source':source} for r in json.loads(raw)]
 
 
+def browse_catalog():
+    dsn, epoch = _settings()
+    with connection(dsn) as db, transaction(db):
+        _guard(db, epoch)
+        return _catalog(db)[3]
+
+
 def _conf(version,raw='{}'):
     """Read a closed, validated constraints schema; corrupt rows fail closed."""
     base={'budget_paise':None,'request_allergens':[],'max_eta_minutes':None,'per_item_budget_paise':None,'request_diet':None,'spice_required':False,'min_spice_level':None,'max_spice_level':None}
