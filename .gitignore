@@ -15,3 +15,12 @@ coverage/
 htmlcov/
 *.log
 /private_inputs/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.pem
+*.key
+*.wav
+*.webm
+*.zip

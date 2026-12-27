@@ -4,12 +4,61 @@ Twiggy Genie is a simulated food-ordering assistant. It verifies catalog facts,
 maintains persistent carts, and requires customer approval before checkout.
 Customers can order through chat or use a remote Streamable HTTP MCP client.
 
+**Live application:** https://3.110.4.54 · **MCP:** https://3.110.4.54/mcp
+
+The live service is a simulated ordering system: it does not charge a payment
+method or dispatch a real delivery. Create a disposable account through the
+application signup screen; there is no shared public test password. Keep any
+evaluation bearer token private. The live deployment uses HTTPS, FastAPI, the
+official MCP SDK, SQLite and Groq; the synthetic catalog remains available for
+local development. See [deployment](docs/DEPLOYMENT.md) and
+[architecture](ARCHITECTURE.md) for the operational and trust boundaries.
+
+| Capability | Evidence and current limit |
+| --- | --- |
+| Accounts, profiles, carts and simulated orders | Implemented; authenticated external MCP checkout, tracking, cancellation and restart persistence verified. |
+| Eight MCP tools and approval | Official client verified against the live service; backend confirmation and high-value checks remain authoritative. |
+| Chat and dietary safeguards | A live Groq chat-driven Jain, peanut-excluding, budget-constrained journey completed; behavior for every possible input is not established. |
+| Streaming and tracking | Tracking events verified; progressive provider text under the production token budget remains unverified. |
+| Preference, group, multilingual and context features | Implemented; focused evidence exists, but full external group checkout and broad multilingual acceptance remain open. |
+| Voice | Implemented with controlled checks; physical microphone and intelligible Hindi/Hinglish acceptance remain open. |
+
+Organizer data and original test cases are not distributed here because
+redistribution permission has not been established. The dataset and problem
+statement are provided by **India AI Open by AccioJob**. Obtain the archive
+from the [official dataset download](https://d2ufls9ug2ki79.cloudfront.net/uploaded/1797832421911-twiggy_genie_v1.zip)
+or the [participant portal](https://indiaaiopen.acciojob.com/aiopen/), subject
+to the organizer's terms. Keep the archive, database and audit outside Git:
+
+```sh
+umask 077
+mkdir -p "$HOME/twiggy-private"
+curl -fL 'https://d2ufls9ug2ki79.cloudfront.net/uploaded/1797832421911-twiggy_genie_v1.zip' \
+  -o "$HOME/twiggy-private/organizer.zip"
+sh tools/initialize_production_catalog.sh /tmp/twiggy-venv/bin/python \
+  "$HOME/twiggy-private/organizer.zip" "$HOME/twiggy-private/twiggy.sqlite3" \
+  "$HOME/twiggy-private/import-audit.json"
+```
+
+The initialization uses a listed-item simulator availability assumption;
+it does not establish live merchant stock. See [catalog adapters](docs/CATALOG_ADAPTERS.md)
+and the [deployment guide](docs/DEPLOYMENT.md) before deploying or importing.
+
+AI assistance, including OpenAI Codex, was used in implementation, tests and
+documentation. Application logic, tool outputs and test evidence remain subject
+to human review; model output does not authorize checkout.
+
+The remaining sections include historical checkpoint reports; their statements
+about deployment or available evidence describe the named checkpoint, not
+necessarily the current live service. Final frontend screenshots and a final
+integrated release have not yet been verified.
+
 V54 verified a local journey with a live Groq turn and chat-driven item selection.
 The customer reviewed a Jain, peanut-excluding request with a ₹499.99 whole-order
 limit, selected an eligible ₹200 dish, approved cart review and checkout, tracked
-the simulated order, and cancelled it. The connected organizer run attempted 25
-unique original cases and recorded 25 indeterminate outcomes. External HTTPS
-acceptance and device-based voice acceptance are pending.
+the simulated order, and cancelled it. The connected V54 organizer run attempted
+25 unique original cases and recorded 25 indeterminate outcomes. Device-based
+voice acceptance remains pending.
 
 V55 attempted all 40 original organizer intents across two immutable source
 snapshots. The combined results were 22 verified successes and 18 indeterminate,

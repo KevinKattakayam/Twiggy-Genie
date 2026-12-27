@@ -2,6 +2,45 @@
 
 > This document records successive development snapshots. Statements about the organizer format being unknown and capabilities not yet implemented describe earlier revisions; consult the current source and release-readiness record for present status.
 
+## Current deployment overview
+
+```mermaid
+flowchart LR
+  Browser[Browser and Genie UI] -->|HTTPS / SSE| Proxy[Nginx TLS and request limits]
+  Client[Official MCP client] -->|HTTPS /mcp| Proxy
+  Proxy --> App[FastAPI and MCP SDK]
+  App --> DB[(Persistent SQLite)]
+  App -->|bounded inference| Groq[Groq API]
+```
+
+The deployed service uses a single Lightsail instance, a private persistent
+SQLite database and a loopback application listener behind the HTTPS proxy.
+SQLite permits a compact persistent deployment but serializes writers; this
+topology is not horizontally scalable. The catalog is imported privately and
+is not a live merchant feed. Backups and staged releases are described in
+[the deployment guide](docs/DEPLOYMENT.md).
+
+```mermaid
+sequenceDiagram
+  actor Customer
+  participant UI as Genie
+  participant API as Commerce / MCP
+  participant DB as SQLite
+  Customer->>UI: Review cart and request checkout
+  UI->>API: Preview authenticated cart
+  API->>DB: Bind confirmation to owner and cart snapshot
+  API-->>UI: Confirmation and total
+  Customer->>UI: Explicit approval (and additional approval above ₹2,000)
+  UI->>API: Place with confirmation
+  API->>DB: Revalidate, consume confirmation and persist order atomically
+```
+
+The backend verifies identity, cart state, expiry, dietary requirements and
+budget rather than trusting model text. Unknown placement outcomes require
+reconciliation instead of a blind retry. The production token budget currently
+precludes verified progressive provider text; tool activity and tracking have
+separate streaming paths. Full current-release integration remains pending.
+
 `POST /api/eval/token` creates a fresh SQLite user and stores only a SHA-256 digest of a random bearer token. The FastAPI app hosts the official MCP SDK Streamable HTTP endpoint at `/mcp`. Request-scoped ASGI authentication resolves each token to its user; tool callers cannot supply a user ID. Stateless transport avoids carrying identity between requests. SDK localhost host and Origin checks remain enabled. Eval token issuance has no rate limit, expiry, revocation or production authentication; this service is for loopback development only.
 
 The synthetic fixture is copied once into a SQLite development catalog. Search and menu read that catalog, and checkout reads the profile, catalog, cart and constraints in a SQLite transaction. There is no live merchant feed. The organizer format remains unknown; a future adapter must audit nulls, diet/allergen semantics, hours and location before importing. Unknown allergen metadata is not treated as an empty list, and menu labels cannot rule out cross-contact.
