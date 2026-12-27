@@ -524,6 +524,66 @@ async def resume_commerce_request(request_id: str, body: ResumeRequest, request:
             raise HTTPException(503,'Could not complete the fresh search. Try again.') from None
 
 
+class CartReviewCheckpointSave(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    kind: Literal['cart_edit','targeted_repair','conversational_requirements']
+    proposal_id: str = Field(min_length=16,max_length=120)
+
+
+class CartReviewCheckpointRevision(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    expected_revision: int = Field(ge=1)
+
+
+@router.post('/cart-review-checkpoints')
+async def save_cart_review_checkpoint(body: CartReviewCheckpointSave,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import cart_review_checkpoint
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s);require_resolved(s)
+        if body.proposal_id not in s.get('proposal_ids',set()):raise HTTPException(409,'Review unavailable. Request a new review.')
+        try:return cart_review_checkpoint.capture(DB,s['uid'],body.kind,body.proposal_id,bearer_digest=sha256(s['token'].encode()).hexdigest())
+        except commerce.Rejected as error:raise HTTPException(409,str(error)) from None
+
+
+@router.get('/cart-review-checkpoints')
+async def list_cart_review_checkpoints(twiggy_session: str | None=Cookie(default=None)):
+    from backend import cart_review_checkpoint
+    s=session_for(twiggy_session);ensure_active(s)
+    try:return {'reviews':cart_review_checkpoint.list_owner(DB,s['uid'],bearer_digest=sha256(s['token'].encode()).hexdigest())}
+    except commerce.Rejected:raise HTTPException(401,'Session unavailable.') from None
+
+
+@router.post('/cart-review-checkpoints/{checkpoint_id}/resume')
+async def resume_cart_review_checkpoint(checkpoint_id: str,body: CartReviewCheckpointRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import cart_review_checkpoint
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s);require_resolved(s);bearer=sha256(s['token'].encode()).hexdigest()
+        try:
+            saved=cart_review_checkpoint.inspect(DB,s['uid'],checkpoint_id,body.expected_revision,bearer_digest=bearer)
+            scope=proposals.advance_scope(DB,s['uid'],twiggy_session)
+            result=proposals.create(DB,s['uid'],saved['kind'],scope=scope,expected_cart_version=saved['cart_version'],
+                expected_state_hash=saved['state_hash'],**saved['intent'])
+            clear_pending(s);s['proposal_ids']=set()
+            if result['proposals']:
+                cart_review_checkpoint.close(DB,s['uid'],checkpoint_id,body.expected_revision,bearer_digest=bearer)
+                s['proposal_ids']={item['proposal_id'] for item in result['proposals']}
+            return {'kind':saved['kind'],'state_changed':saved['state_changed'],'result':public_data(result),'prior_approval_restored':False}
+        except commerce.Rejected as error:raise HTTPException(409,str(error)) from None
+
+
+@router.post('/cart-review-checkpoints/{checkpoint_id}/delete')
+async def delete_cart_review_checkpoint(checkpoint_id: str,body: CartReviewCheckpointRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import cart_review_checkpoint
+    guard(request,x_twiggy_request);s=session_for(twiggy_session)
+    async with s['lock']:
+        ensure_active(s)
+        try:cart_review_checkpoint.close(DB,s['uid'],checkpoint_id,body.expected_revision,bearer_digest=sha256(s['token'].encode()).hexdigest())
+        except commerce.Rejected as error:raise HTTPException(409,str(error)) from None
+        return {'status':'DELETED'}
+
+
 @router.get('/request-checkpoints')
 async def list_request_checkpoints(twiggy_session: str | None = Cookie(default=None)):
     from backend import request_checkpoint

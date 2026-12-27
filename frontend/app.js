@@ -830,6 +830,20 @@ function providerLabel(provider) {
     root.append(node('p','These results cover only supplied choices. The requirement, basket, and checkout each need your approval.','fine'));
     root.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
   }
+  function saveCartReviewButton(proposal,kind,scope) {
+    const save=node('button','Save this review for later','secondary');save.type='button';save.hidden=true;
+    fetch('/api/genie/cart-review-checkpoints',{cache:'no-store'}).then(response=>{
+      if(response.ok&&scope===currentCartScope)save.hidden=false;
+    }).catch(()=>{});
+    save.onclick=async()=>{save.disabled=true;try{
+      if(scope!==currentCartScope)return;
+      await post('cart-review-checkpoints',{kind,proposal_id:proposal.proposal_id});
+      announce('Review saved. Resuming creates a fresh review and does not apply or approve a change.');
+      void loadSavedCartReviews();
+    }catch(error){announce(error.message || 'The review could not be saved.');}finally{save.disabled=false;}};
+    return save;
+  }
+
   function showConversationalRequirements(result) {
     const proposal=result?.proposals?.[0],review=proposal?.review,before=review?.before?.constraints,after=review?.snapshot?.constraints;
     if(!proposal||!before||!after){announce('The requirements could not be reviewed.');return;}
@@ -854,7 +868,7 @@ function providerLabel(provider) {
     }catch(_){root.hidden=true;showContractRecovery();announce('The outcome could not be confirmed. Check the order change before retrying.');}finally{accept.disabled=false;}};
     decline.onclick=async()=>{decline.disabled=true;try{const result=await post('proposals/decline',{proposal_id:proposal.proposal_id});root.hidden=true;announce(result.message);}
       catch(_){announce('The review could not be declined. Check the order.');}finally{decline.disabled=false;}};
-    card.append(accept,decline);root.append(card);accept.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
+    card.append(accept,decline,saveCartReviewButton(proposal,'conversational_requirements',scope));root.append(card);accept.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
   }
   function showConversationalCartEdit(result) {
     const proposal=result?.proposals?.[0],review=proposal?.review,change=review?.cart_change;
@@ -883,7 +897,7 @@ function providerLabel(provider) {
     }catch(_){root.hidden=true;showContractRecovery();announce('The outcome could not be confirmed. Check the order change before retrying.');}finally{accept.disabled=false;}};
     decline.onclick=async()=>{decline.disabled=true;try{const result=await post('proposals/decline',{proposal_id:proposal.proposal_id});root.hidden=true;announce(result.message);}
       catch(_){announce('The review could not be declined. Check the current cart.');}finally{decline.disabled=false;}};
-    card.append(accept,decline);root.append(card);accept.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
+    card.append(accept,decline,saveCartReviewButton(proposal,'cart_edit',scope));root.append(card);accept.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});
   }
   function showTargetedReplacement(item) {
     if (!Number.isInteger(cart?.cart_version) || recoveryActive || contractUnresolved || cartEditUnknown) return;
@@ -1301,6 +1315,7 @@ function providerLabel(provider) {
         };
         if (!unchanged) card.append(approve);
         card.append(decline);
+        if(kind==='repair' && review.targeted_replacement)card.append(saveCartReviewButton(proposal,'targeted_repair',currentCartScope));
         root.append(card);
       }
       root.focus({preventScroll:true});
@@ -1703,6 +1718,38 @@ function providerLabel(provider) {
     finally { button.disabled=false; }
   };
   $('entry').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const data=await post('session',{city:String(f.get('city')).trim(),diet:f.get('diet'),allergens:String(f.get('allergens')).split(',').map(x=>x.trim()).filter(Boolean),budget:Number(f.get('budget')),use_demo_location:f.has('use_demo_location')});$('onboarding').hidden=true;$('account').hidden=true;$('settings').hidden=true;$('chat-panel').hidden=false;document.body.classList.add('in-session');$('session-label').textContent='TEMPORARY SESSION';$('location-mode').hidden=!data.profile.use_demo_location;$('provider').textContent=providerLabel(data.provider);renderCart(data.cart);if(!checkCartMarker(data.cart_scope)) announce(data.profile.use_demo_location ? 'Temporary session started with a synthetic catalog location, not your address.' : 'Temporary development session started.');void refreshPendingCartOperations();}catch(err){announce(err.message)}};
+  const savedCartReviews=node('div');let savedReviewsScope=null;savedCartReviews.hidden=true;
+  $('checkpoint-list').insertAdjacentElement('afterend',savedCartReviews);
+  async function loadSavedCartReviews(){
+    const scope=currentCartScope;if(!scope)return;
+    if(savedReviewsScope!==scope){savedCartReviews.hidden=true;savedCartReviews.replaceChildren();savedReviewsScope=scope;}
+    try{
+      const response=await fetch('/api/genie/cart-review-checkpoints',{cache:'no-store'});
+      if(!response.ok)throw Error();const data=await response.json();if(scope!==currentCartScope)return;
+      if(!Array.isArray(data.reviews))throw Error();
+      savedCartReviews.hidden=false;savedCartReviews.replaceChildren(node('h3','Saved cart reviews'),
+        node('p','A fresh review uses current cart and menu facts. No earlier approval is restored.','fine'));
+      if(!data.reviews.length)savedCartReviews.append(node('p','No saved cart reviews are available.','fine'));
+      for(const review of data.reviews){
+        const label={cart_edit:'Cart change',targeted_repair:'Replacement search',conversational_requirements:'Order requirements'}[review.kind]||'Cart review';
+        const row=node('div');row.append(node('p',label+' · '+new Date(review.created_at*1000).toLocaleString(),'fine'));
+        const resume=node('button','Review again','secondary'),remove=node('button','Delete saved review','secondary');resume.type=remove.type='button';
+        resume.onclick=async()=>{resume.disabled=true;try{
+          const response=await post('cart-review-checkpoints/'+encodeURIComponent(review.checkpoint_id)+'/resume',{expected_revision:review.revision});
+          if(scope!==currentCartScope)return;
+          if(response.kind==='cart_edit')showConversationalCartEdit(response.result);
+          else if(response.kind==='conversational_requirements')showConversationalRequirements(response.result);
+          else if(response.kind==='targeted_repair')await requestProposal('repair',null,null,false,{},response.result);
+          announce(response.state_changed?'Cart, profile or catalog changed. Review the new result before applying.':'Review the fresh result before applying; no earlier approval was restored.');
+          await loadSavedCartReviews();
+        }catch(error){announce(error.message||'The saved review could not be resumed.');}finally{resume.disabled=false;}};
+        remove.onclick=async()=>{remove.disabled=true;try{await post('cart-review-checkpoints/'+encodeURIComponent(review.checkpoint_id)+'/delete',{expected_revision:review.revision});await loadSavedCartReviews();}
+          catch(error){announce(error.message||'The saved review could not be deleted.');}finally{remove.disabled=false;}};
+        row.append(resume,remove);savedCartReviews.append(row);
+      }
+    }catch(_){if(scope===currentCartScope){savedCartReviews.hidden=true;savedCartReviews.replaceChildren();}}
+  }
+  $('checkpoint-refresh').addEventListener('click',()=>void loadSavedCartReviews());
   $('checkpoint-purge').onclick=async()=>{
     try {
       const result=await post('request-checkpoints/purge-expired');
@@ -2070,6 +2117,7 @@ function providerLabel(provider) {
     }
     renderCart(data.cart);
     checkCartMarker(data.cart_scope);
+    void loadSavedCartReviews();
     void refreshPendingCartOperations();
     void restoreRequestDraft();
     if (data.preview && !cartEditUnknown) showPreview(data.preview, data.approval);
