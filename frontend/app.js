@@ -1706,8 +1706,65 @@ function providerLabel(provider) {
   document.querySelectorAll('.quick-prompts [data-prompt]').forEach(button => {
     button.addEventListener('click', () => { $('message').value = button.dataset.prompt; $('message').focus(); });
   });
-  $('composer').onsubmit=async e=>{e.preventDefault();if(busy)return; const message=$('message').value.trim();if(!message)return; $('message').value='';$('recommendations').replaceChildren();announce('Processing your request.');bubble(message,'user'); const reply=bubble('','genie'); $('proposal').hidden=true; $('preview').hidden=true;approval=null; busy=true;$('composer').setAttribute('aria-busy','true');$('composer').querySelector('button').disabled=true;$('review').disabled=true;
-    try {const response=await fetch('/api/genie/chat',{method:'POST',headers:{'Content-Type':'application/json','X-Twiggy-Request':'1'},body:JSON.stringify({message})});if(!response.ok)throw Error('Chat unavailable.');const reader=response.body.getReader(),decoder=new TextDecoder();let buffer=''; while(true){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});let at;while((at=buffer.indexOf('\n\n'))>=0){const frame=buffer.slice(0,at);buffer=buffer.slice(at+2);const type=frame.match(/^event: (.+)$/m)?.[1],raw=frame.match(/^data: (.+)$/m)?.[1];if(!raw)continue;const data=JSON.parse(raw);if(type==='text')reply.textContent+=data.text;if(type==='tool_started'){$('trace').append(node('li',data.label+'…'));announce(data.label+'…');}if(type==='tool_completed')$('trace').append(node('li',data.label+': '+(data.status==='OK'?'done':data.status==='UNKNOWN'?'outcome unconfirmed':'not completed')));if(type==='city_recommendations'){ $('city-check').open=true; renderCityCheck(data); }if(type==='recommendations')recommendations(data);if(type==='grounded_recommendations')groundedRecommendations(data);if(type==='spice_continuation_review')showNumericSpiceContinuationReview(data);if(type==='spice_impact')showConversationalSpiceImpact(data);if(type==='budget_review')showBudgetReview(data);if(type==='meal_operation_review')showMealOperationReview(data);if(type==='meal_batch_review')showMealBatchReview(data);if(type==='meal_basket_review')await requestProposal(data.kind,null,null,Boolean(data.choices_truncated),{},data);if(type==='restriction_review')showRestrictionReview(data,data.kind,data.target);if(type==='cart')renderCart(data);if(type==='error')reply.textContent+=(reply.textContent?' ': '')+data.message;}} if(!reply.textContent)reply.textContent='No response received.';}catch(err){reply.textContent='Chat could not finish. Check your cart before trying again.';}finally{busy=false;$('composer').querySelector('button').disabled=false;$('composer').setAttribute('aria-busy','false');if($('status').textContent==='Processing your request.' || $('status').textContent.endsWith('…')) announce('Response ready.');if(cart)renderCart(cart);}
+  // Re-read authoritative cart after the stream; never retry a model request or
+  // infer whether an interrupted mutation succeeded from assistant text.
+  async function syncChatCart(scope) {
+    const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),5000);
+    try {
+      const response=await fetch('/api/genie/state',{cache:'no-store',signal:controller.signal});
+      if (!response.ok) return false;
+      const state=await response.json();
+      if (scope!==currentCartScope || state.cart_scope!==scope || !state.cart) return false;
+      renderCart(state.cart); return true;
+    } catch (_) { return false; } finally { clearTimeout(timer); }
+  }
+  $('composer').onsubmit=async e=>{
+    e.preventDefault();if(busy)return;
+    const message=$('message').value.trim();if(!message)return;
+    const scope=currentCartScope;
+    $('message').value='';$('recommendations').replaceChildren();announce('Processing your request.');
+    bubble(message,'user');const reply=bubble('','genie');$('proposal').hidden=true;$('preview').hidden=true;approval=null;
+    busy=true;$('composer').setAttribute('aria-busy','true');$('composer').querySelector('button').disabled=true;$('review').disabled=true;
+    let finished=false;
+    try {
+      const response=await fetch('/api/genie/chat',{method:'POST',headers:{'Content-Type':'application/json','X-Twiggy-Request':'1'},body:JSON.stringify({message})});
+      if(!response.ok)throw Error('Chat unavailable.');
+      const result=await window.readTwiggyChatStream(response.body,async(type,data)=>{
+        if (scope!==currentCartScope) throw Error('Session changed');
+        if(type==='text')reply.textContent+=data.text;
+        if(type==='tool_started'){$('trace').append(node('li',data.label+'…'));announce(data.label+'…');}
+        if(type==='tool_completed')$('trace').append(node('li',data.label+': '+(data.status==='OK'?'done':data.status==='UNKNOWN'?'outcome unconfirmed':'not completed')));
+        if(type==='city_recommendations'){$('city-check').open=true;renderCityCheck(data);}
+        if(type==='recommendations')recommendations(data);
+        if(type==='grounded_recommendations')groundedRecommendations(data);
+        if(type==='spice_continuation_review')showNumericSpiceContinuationReview(data);
+        if(type==='spice_impact')showConversationalSpiceImpact(data);
+        if(type==='budget_review')showBudgetReview(data);
+        if(type==='meal_operation_review')showMealOperationReview(data);
+        if(type==='meal_batch_review')showMealBatchReview(data);
+        if(type==='meal_basket_review')await requestProposal(data.kind,null,null,Boolean(data.choices_truncated),{},data);
+        if(type==='restriction_review')showRestrictionReview(data,data.kind,data.target);
+        if(type==='cart')renderCart(data);
+        if(type==='error')reply.textContent+=(reply.textContent?' ':'')+data.message;
+      });
+      if(result.applicationError) throw Error('Chat reported an error');
+      finished=true;
+      if(!reply.textContent)reply.textContent='No response received.';
+    } catch (_) {
+      if(scope===currentCartScope){
+        $('proposal').hidden=true;$('preview').hidden=true;approval=null;
+        reply.textContent+=(reply.textContent?'\n\n':'')+'The response did not finish. Check the cart and recent requests before trying again; work already sent may still complete.';
+        void refreshPendingCartOperations();
+      }
+    } finally {
+      if(scope===currentCartScope){
+        const synchronized=await syncChatCart(scope);
+        busy=false;$('composer').querySelector('button').disabled=false;$('composer').setAttribute('aria-busy','false');
+        if(cart)renderCart(cart);
+        announce(!finished?'Response interrupted. Check the cart and recent requests before trying again.':
+          synchronized?'Response ready.':'Response finished, but the cart could not be refreshed. Check it before continuing.');
+      } else { busy=false;$('composer').querySelector('button').disabled=false;$('composer').setAttribute('aria-busy','false'); }
+    }
   };
   function showPreview(data, stage) {const root=$('preview');root.replaceChildren();root.hidden=false;approval=stage;const snap=data.preview;root.append(node('p','REVIEW YOUR ORDER','eyebrow'),node('h2',stage==='AWAITING_HIGH_VALUE_APPROVAL'?'One more confirmation':'Please review your cart'),node('p','Synthetic order · no payment or real delivery'));if(snap.items.some(i=>i.availability_source==='simulated-listed'))root.append(node('p','Availability is assumed for this simulation; live stock is unknown.','fine'));snap.items.forEach(i=>{const line=node('div',undefined,'preview-item');line.append(node('span',`${i.quantity} × ${i.name}` + (Object.hasOwn(i,'spice_level') ? (Number.isInteger(i.spice_level) && i.spice_level >= 1 && i.spice_level <= 5 ? ` · listed spice ${i.spice_level}/5` : ' · spice unknown') : '')),node('strong',money(i.unit_price_paise*i.quantity)));root.append(line)});root.append(node('h3','Modelled item total '+money(snap.total_paise)),node('p',`Budget ${money(snap.constraints.budget_paise)} · profile ${snap.constraints.diet}${snap.constraints.request_diet ? ' · this order ' + snap.constraints.request_diet : ''} · allergens: ${[...new Set(snap.constraints.profile_allergens.concat(snap.constraints.request_allergens))].join(', ')||'none specified'}${snap.constraints.min_spice_level == null && snap.constraints.max_spice_level == null ? '' : ' · listed spice ' + (snap.constraints.min_spice_level ?? '1') + '–' + (snap.constraints.max_spice_level ?? '5') + '/5'}`),node('p','Fees and taxes are not modelled. '+(snap.eta_minutes == null ? 'ETA is unavailable.' : 'Demo ETA: '+snap.eta_minutes+' minutes.')+' Cross-contact cannot be ruled out. Expires '+new Date(data.expires_at).toLocaleTimeString(), 'fine'));if(stage==='AWAITING_HIGH_VALUE_APPROVAL')root.append(node('p','This total is above ₹2,000. Please confirm the amount a second time.'));const actions=node('div',undefined,'actions'),approve=node('button',stage==='AWAITING_HIGH_VALUE_APPROVAL'?'Confirm amount and place simulated order':'Approve simulated order','primary'), decline=node('button','Not now','secondary');approve.onclick=async()=>{approve.disabled=true;try{const result=await post('approve',{stage:stage==='AWAITING_HIGH_VALUE_APPROVAL'?'high_value':'order',review_id:data.review_id});if(result.status!=='OK'){announce(result.message+(result.recovery_expires_at?' Recovery window ends '+new Date(result.recovery_expires_at).toLocaleString()+'.':''));if(result.status==='UNKNOWN'){root.hidden=true;showRecovery({stage:stage==='AWAITING_HIGH_VALUE_APPROVAL'?'high_value':'order',review_id:data.review_id})}else if(!result.message.includes('no longer current'))root.hidden=true;return}if(result.approval==='AWAITING_HIGH_VALUE_APPROVAL'){showPreview(result.preview,result.approval);return}root.hidden=true;approval=null;if(result.cart)renderCart(result.cart);showOrder(result.order);announce('Simulated order placed.');}catch(e){root.hidden=true;showRecovery({stage:stage==='AWAITING_HIGH_VALUE_APPROVAL'?'high_value':'order',review_id:data.review_id});announce('The placement response was interrupted. Check its outcome before continuing.')}finally{approve.disabled=false}};decline.onclick=async()=>{try{const result=await post('decline',{review_id:data.review_id});root.hidden=true;approval=null;announce(result.status==='OK'?'Preview declined. Your cart is unchanged.':result.message)}catch(e){root.hidden=true;announce('Could not confirm the decline. Review the cart again.')}};actions.append(approve,decline);root.append(actions);approve.focus({preventScroll:true});root.scrollIntoView({behavior:'instant',block:'start'});}
   $('review').onclick=async()=>{$('preview').hidden=true;approval=null;try{const data=await post('preview');if(data.status!=='OK'){announce(data.message);return}showPreview(data.preview,data.approval)}catch(e){announce(e.message)}};
