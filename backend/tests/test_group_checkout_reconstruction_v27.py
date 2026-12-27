@@ -4,7 +4,7 @@ from hashlib import sha256
 import copy,json,os,sqlite3,unittest
 from pathlib import Path
 from unittest.mock import patch
-from backend import collaborative_groups as groups,group_shared_basket as basket,group_fractional_checkout as checkout
+from backend import collaborative_groups as groups,group_shared_basket as basket,group_fractional_checkout as checkout,commerce
 from backend import group_checkout_reconstruction as evidence,evidence_auth_v14 as auth,order_evidence_export,restore_lab
 from backend.dev_api import connect
 from backend.tests import test_shared_basket_v22 as basket_fixture
@@ -43,6 +43,11 @@ class GroupReconstructionTests(unittest.TestCase):
         for uid in (1,2,3):basket.approve(self.db,uid,self.other_group,other_review,bearer_digest=self.digests[uid])
         other_applied=basket.apply(self.db,1,self.other_group,other_review,bearer_digest=self.digests[1])
         self.other_draft=checkout.preview(self.db,1,checkout_fixture.TOKENS[1],checkout_fixture.SESSION,self.other_group,other_applied['group_revision'])
+        from backend.tests.test_commerce import FIXTURE
+        with closing(connect(self.db)) as db,db:
+            db.execute("INSERT INTO users(id,diet,allergens,city,budget) VALUES(4,'veg','[]','Pune',500)")
+        commerce.update_cart(self.db,4,FIXTURE,'d4',1,'add',None,None,None,None,False)
+        self.individual_confirmation=commerce.preview(self.db,4,FIXTURE)['confirmation_id']
         restore_lab.backup(self.db,self.ref,self.backup)
         order_evidence_export.configure(self.db,str(self.dest),'group-reconstruction-synthetic')
         auth.configure(self.ref,str(self.keys),'synthetic-producer',evidence_directory=str(self.dest))

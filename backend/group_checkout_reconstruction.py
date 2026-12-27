@@ -105,7 +105,9 @@ def capture_committed(db,uid,group,checkout,order,confirmation,now,before):
     if before['covered']:body.update(order_id=order,confirmation_hash=confirmation,placed_at=now,group_event_id=event[0],lifecycle_event_id=lifecycle[0])
     else:body['coverage']='PRECONDITIONS_NOT_IN_BACKUP'
     _validate(body)
-    db.execute('INSERT INTO group_checkout_reconstruction_evidence_v1(group_id,checkout_id,payload,payload_sha256) VALUES(?,?,?,?)',(group,checkout,_canonical(body),_hash(body)))
+    cursor=db.execute('INSERT INTO group_checkout_reconstruction_evidence_v1(group_id,checkout_id,payload,payload_sha256) VALUES(?,?,?,?)',(group,checkout,_canonical(body),_hash(body)))
+    from backend import ordered_reconstruction
+    ordered_reconstruction.capture(db,'group_checkout',cursor.lastrowid,_id(group,checkout),_hash(body),body['before'],bool(body.get('coverage')))
 
 
 def _validate(body):

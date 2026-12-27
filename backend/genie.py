@@ -1817,6 +1817,13 @@ async def group_repair_plan(group_id: str,body: GroupAllocationRequest,request: 
     return group_authorized_call(group_allocation.repair,twiggy_session,group_id,body.expected_revision,[slot.model_dump() for slot in body.slots],max_combinations=body.max_combinations)
 
 
+@router.post('/groups/{group_id}/repair/automatic')
+async def group_automatic_repair(group_id: str,body: GroupRevision,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_allocation
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_allocation.automatic_repair,twiggy_session,group_id,body.expected_revision)
+
+
 @router.post('/groups/{group_id}/allocation/verify')
 async def group_allocation_verify(group_id: str,body: GroupAllocationVerification,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_allocation_verifier

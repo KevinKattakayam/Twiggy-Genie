@@ -178,3 +178,49 @@ def repair(path,uid,group_id,expected_revision,slots,*,max_combinations=1000,bea
     This function does not apply choices or grant participant/checkout approval.
     """
     return plan(path,uid,group_id,expected_revision,slots,max_combinations=max_combinations,_repair=True,bearer_digest=bearer_digest)
+
+
+def automatic_repair(path,uid,group_id,expected_revision,*,bearer_digest=None):
+    """Discover bounded candidate pools for existing individual selections.
+
+    No food is invented for a participant without a saved selection. The
+    existing solver and independent verifier produce a non-authorizing proposal;
+    an active shared basket will need fresh combined review after application.
+    """
+    from collections import Counter
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest);groups._group(db,uid,group_id,expected_revision,host=True)
+        members=db.execute('SELECT user_id,member_id FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall()
+        restaurants=commerce.catalog(db);revision=catalog_revision.current(db)
+        counts=Counter(d['id'] for restaurant in restaurants for d in restaurant['dishes'])
+        uncertain=any(count!=1 for count in counts.values())
+        choices={}
+        for restaurant in restaurants:
+            city=restaurant.get('city')
+            if not isinstance(city,str) or not city.strip():uncertain=True;continue
+            if restaurant.get('open') is None:uncertain=True
+            for dish in restaurant['dishes']:
+                if dish.get('available') is None:uncertain=True
+                if restaurant.get('open') is True and dish.get('available') is True and counts[dish['id']]==1:
+                    choices.setdefault(city.casefold(),set()).add(dish['id'])
+        slots=[];truncated=False
+        for member_uid,member_id in members:
+            user=commerce.profile(db,member_uid);city=user.get('city')
+            if not isinstance(city,str) or not city.strip():return {'status':'NEEDS_CUSTOMER_DECISION','reason':'participant_city_unavailable','authorization':'NOT_GRANTED'}
+            eligible=sorted(choices.get(city.casefold(),set()))
+            selected=db.execute('SELECT dish_id,quantity,locked FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? ORDER BY dish_id',(group_id,member_uid)).fetchall()
+            if not selected:return {'status':'NEEDS_CUSTOMER_DECISION','reason':'participant_has_no_selection','authorization':'NOT_GRANTED'}
+            for dish,quantity,locked in selected:
+                pool=[dish] if locked else [dish]+[candidate for candidate in eligible if candidate!=dish]
+                if len(pool)>20:truncated=True
+                slots.append({'member_id':member_id,'quantity':quantity,'candidates':pool[:20]})
+        if len(slots)>20 or sum(slot['quantity'] for slot in slots)>20:
+            return {'status':'UNSUPPORTED','reason':'existing_solver_capacity','authorization':'NOT_GRANTED'}
+        active=bool(db.execute('SELECT 1 FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone())
+    result=repair(path,uid,group_id,expected_revision,slots,bearer_digest=bearer_digest)
+    if result.get('catalog_revision')!=revision:
+        raise groups.GroupConflict('Catalog changed. Request a new repair.')
+    result.update(slots=slots,discovery_scope='BOUNDED_CURRENT_CATALOG',catalog_exhaustive=not (truncated or uncertain),
+                  shared_basket_requires_fresh_review=active)
+    if result.get('status')=='INFEASIBLE' and (truncated or uncertain):result['status']='NO_VERIFIED_ALLOCATION'
+    return result

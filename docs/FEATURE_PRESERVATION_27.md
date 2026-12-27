@@ -920,3 +920,41 @@ truncated search is not an infeasibility proof. These options still change only
 shared dish identities: individual-selection repair, share changes, participant
 departure repair, selective approvals and the existing basket-size limits remain
 open. The local HTTP check is not real-browser acceptance.
+
+## V28 — Selected cross-stream recovery and individual repair (partial)
+
+`python -m backend.ordered_reconstruction --help` describes an opt-in ordered
+coordinator for two existing authenticated streams: individual placement and
+combined-group checkout. Both source policies must be enrolled against the
+same backup before ordering is enabled, and their evidence must still match
+the backup at enrollment. A hash-linked ordering entry is written in the same
+SQLite transaction as each covered source effect and its evidence. Operators
+export both source evidence and ordered evidence, then reconstruct ordered
+entries in sequence. The coordinator authenticates the ordered prefix and
+source references and delegates effects to the existing fenced reconstruction
+handlers. A separate operator lock serializes coordinator calls; a post-effect
+interruption can be retried through the handlers' idempotent verification.
+
+This is **not** comprehensive unified ordering: cart edits, proposals,
+cancellations, group mutations and other effects are not in this journal.
+Legacy records do not gain ordering retroactively. Existing direct source
+handlers remain available and do not enforce this coordinator's ordering.
+The demonstrated cross-stream sequence uses independent operations whose exact
+preconditions are already in the enrolled backup; a cart change that creates a
+later review or checkout confirmation remains outside the existing handlers'
+coverage. Source gaps block later ordered reconstruction, delivery remains
+unresolved, the unobserved tail remains unknown, and admission remains blocked.
+Local same-host loss simulation is not independent disaster recovery.
+
+The group interface also offers current-catalog discovery for repair of saved
+individual selections. It uses the existing bounded group solver, independent
+verification, affected-participant approvals and transactional proposal apply.
+It does not invent a selection for a member who has none. Candidate pools and
+purchased units remain limited to the existing 20-item/20-unit solver bounds;
+truncation is not evidence of infeasibility. An active shared basket becomes
+stale after an individual change and needs a fresh combined review before
+checkout. Automated combined individual/shared repair, share changes, active
+selection departure repair, selective combined-basket approval preservation and
+group-mutation reconstruction remain open. Local HTTP tests are not real-browser
+or live-provider acceptance. M1–M6, G1–G3, B1–B4, A–M and the provisional
+226-cluster inventory remain in scope.

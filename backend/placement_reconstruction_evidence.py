@@ -92,8 +92,10 @@ def capture_committed(db,uid,confirmation,order_id,placed_at,before):
     if before['covered']:body.update(order_id=order_id,placed_at=placed_at,event_id=event[0])
     else:body['coverage']='PRECONDITIONS_NOT_IN_BACKUP'
     _validate(body)
-    db.execute('INSERT INTO placement_reconstruction_evidence_v1(user_id,confirmation_hash,payload,payload_sha256) VALUES(?,?,?,?)',
+    cursor=db.execute('INSERT INTO placement_reconstruction_evidence_v1(user_id,confirmation_hash,payload,payload_sha256) VALUES(?,?,?,?)',
                (uid,confirmation,_canonical(body),_hash(body)))
+    from backend import ordered_reconstruction
+    ordered_reconstruction.capture(db,'placement',cursor.lastrowid,_id(uid,confirmation),_hash(body),body['before'],bool(body.get('coverage')))
 
 
 def _validate(body):

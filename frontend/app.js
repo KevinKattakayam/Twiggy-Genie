@@ -2619,7 +2619,20 @@ function providerLabel(provider) {
       }
       allocation.append(candidateEditor);
       const resultArea=node('div');resultArea.setAttribute('aria-live','polite');
-      const planButton=node('button','Check allocation','secondary');planButton.value='allocation';const repairButton=node('button','Check repair','secondary');repairButton.value='repair';allocation.append(planButton,repairButton,resultArea);
+      const planButton=node('button','Check allocation','secondary');planButton.value='allocation';const repairButton=node('button','Check repair','secondary');repairButton.value='repair';
+      const automatic=node('button','Find individual selection repair','secondary');automatic.type='button';automatic.onclick=async()=>{automatic.disabled=true;try{
+        const result=await post(`groups/${state.group_id}/repair/automatic`,{expected_revision:groupState.revision});
+        resultArea.replaceChildren(node('p',`Individual repair: ${result.status}. ${result.reason||''}`));
+        if(result.status==='FEASIBLE'){
+          resultArea.append(node('p',`Independently checked · ${money(result.subtotal_paise)} · ${result.catalog_exhaustive?'Catalog candidates checked within solver bounds':'Candidate search was bounded'}.`,'fine'));
+          if(result.shared_basket_requires_fresh_review)resultArea.append(node('p','Any applied individual change makes the shared basket require a fresh review before checkout.','fine'));
+          for(const item of result.repair_review?.changes||[]){const before=item.before?`${groupDishLabel(item.before.dish_id)} × ${item.before.quantity}`:'none';resultArea.append(node('p',`${item.member_id===state.member_id?'You':'Participant'}: ${before} → ${groupDishLabel(item.after.dish_id)} × ${item.after.quantity}`,'fine'));}
+          const review=node('button','Request participant review','secondary');review.type='button';review.onclick=async()=>{try{
+            const proposal=await post(`groups/${state.group_id}/proposals`,{expected_revision:result.group_revision,slots:result.slots,assignment:result.assignments.map(item=>item.dish_id),expected_bindings:result.bindings});await showReview(proposal.proposal_id);
+          }catch(_){announce('Repair changed or is unavailable. Refresh and try again.');}};resultArea.append(review);
+        }
+      }catch(_){resultArea.replaceChildren(node('p','Individual repair could not be checked. Refresh the group and its selections.'));}finally{automatic.disabled=false;}};
+      allocation.append(planButton,repairButton,automatic,resultArea);
       allocation.onsubmit=async event=>{event.preventDefault();if(!groupReady())return;try{
         const slots=rows.flatMap(({member,candidates})=>{const lines=candidates.value.split('\n').map(x=>x.trim()).filter(Boolean);if(!lines.length)throw Error('Include every participant.');return lines.map(line=>{const [quantity,...choices]=line.split(',').map(x=>x.trim());if(!/^[1-9]\d*$/.test(quantity)||!choices.length||choices.some(x=>!x))throw Error('Invalid meal slot.');return {member_id:member.member_id,quantity:Number(quantity),candidates:choices};});});
         const mode=event.submitter?.value==='repair'?'repair':'allocation';
