@@ -46,6 +46,12 @@ class SharedBasketHTTP(unittest.TestCase):
      result=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{review}/apply');self.assertEqual(result.status_code,200,result.text);return result.json()
     applied=review_and_apply(items,state['revision']);active=host.get(f'/api/genie/groups/{gid}/shared-basket').json();self.assertEqual(active['status'],'ACTIVE')
     by_dish={v['dish_id']:v['selection_id'] for v in active['items']}
+    locked_member=items[0]['shares'][0]['member_id']
+    owner=next(c for c in clients if any(m['mine'] and m['member_id']==locked_member for m in c.get(f'/api/genie/groups/{gid}').json()['members']))
+    locked=owner.post(f'/api/genie/groups/{gid}/shared-basket/selections/{by_dish["d4"]}/lock',json={'expected_revision':applied['group_revision'],'locked':True})
+    self.assertEqual(locked.status_code,200,locked.text);applied['group_revision']=locked.json()['group_revision']
+    blocked=host.post(f'/api/genie/groups/{gid}/shared-dish/selection/{active["basket_id"]}/remove',json={'expected_revision':applied['group_revision']})
+    self.assertEqual(blocked.status_code,409,blocked.text)
     with sqlite3.connect(database) as db:
      catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0]);next(d for r in catalog for d in r['dishes'] if d['id']=='unfamiliar-dish')['price_paise']=21001
      db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog,sort_keys=True,separators=(',',':')),))
@@ -57,6 +63,7 @@ class SharedBasketHTTP(unittest.TestCase):
     result=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/approve',json={'stage':'order'});self.assertEqual(result.json()['status'],'COMMITTED',result.text)
     receipts=[c.get(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}').json() for c in clients]
     self.assertEqual(sum(r['my_subtotal_paise'] for r in receipts),61001);self.assertEqual(sum(len(r['my_shared_shares']) for r in receipts),4)
+    self.assertEqual(sum(share['locked_by_me'] for receipt in receipts for share in receipt['my_shared_shares']),1)
     self.assertEqual(participants[0].post(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/cancel').status_code,409)
     cancelled=host.post(f'/api/genie/groups/{gid}/fractional-checkout/{draft["checkout_id"]}/cancel')
     self.assertEqual(cancelled.json()['status'],'OK',cancelled.text)

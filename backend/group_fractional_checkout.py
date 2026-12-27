@@ -250,7 +250,8 @@ def inspect(path,uid,group_id,checkout_id,*,bearer_digest=None,now=None):
         selections=e.get('selections') if e.get('version')==2 else [e['selection']]
         own_shares=[{'selection_id':selection.get('selection_id'),'dish_id':selection['dish_id'],
                      'purchased_quantity':selection['quantity'],'weight':share['weight'],'cost_paise':share['cost_paise'],
-                     'total_weight':sum(s['weight'] for s in selection['shares'])}
+                     'total_weight':sum(s['weight'] for s in selection['shares']),
+                     'locked_by_me':any(lock.get('selection_id')==selection.get('selection_id') and lock.get('member_id')==member['member_id'] for lock in e.get('locks',[]))}
                     for selection in selections for share in selection['shares'] if share['member_id']==member['member_id']]
         prices={d['id']:d['price_paise'] for r in e['catalog'] for d in r['dishes']}
         own_items=[{'dish_id':i['dish_id'],'quantity':i['quantity'],'unit_price_paise':prices[i['dish_id']],

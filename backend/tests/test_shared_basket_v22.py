@@ -78,4 +78,66 @@ class BasketTests(unittest.TestCase):
         state=groups.inspect(self.db,1,self.gid)
         item['shares']=[{'member_id':member['member_id'],'weight':1} for member in state['members']]
         with self.assertRaises(groups.GroupConflict):basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])
+
+    def test_participant_lock_binds_selection_cost_and_checkout_review(self):
+        from backend import group_shared_dishes as shared
+        from backend.dev_api import connect
+        import json
+        state=groups.inspect(self.db,1,self.gid);member2=next(m['member_id'] for m in groups.inspect(self.db,2,self.gid)['members'] if m['mine'])
+        shares=[{'member_id':m['member_id'],'weight':i+1} for i,m in enumerate(state['members'])]
+        item={'selection_id':None,'dish_id':'d4','quantity':1,'shares':shares}
+        review=basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        selected=basket.inspect_active(self.db,2,self.gid,bearer_digest=self.digests[2])['items'][0]
+        lock=basket.set_lock(self.db,2,self.gid,applied['group_revision'],selected['selection_id'],True,bearer_digest=self.digests[2])
+        revision=lock['group_revision'];self.assertEqual(lock['status'],'LOCKED')
+        self.assertEqual(basket.inspect_active(self.db,2,self.gid,bearer_digest=self.digests[2])['status'],'STALE')
+        locked_item={**item,'selection_id':selected['selection_id']}
+        with self.assertRaises(groups.GroupConflict):basket.propose(self.db,1,self.gid,revision,[{**locked_item,'quantity':2}],bearer_digest=self.digests[1])
+        with self.assertRaises(groups.GroupConflict):shared.remove_fractional(self.db,1,self.gid,revision,applied['basket_id'],bearer_digest=self.digests[1])
+        with self.assertRaises(groups.GroupConflict):groups.remove_member(self.db,1,self.gid,member2,revision,bearer_digest=self.digests[1])
+        other=basket.set_lock(self.db,3,self.gid,revision,selected['selection_id'],False,bearer_digest=self.digests[3])
+        self.assertEqual(other['status'],'UNCHANGED')
+        review=basket.propose(self.db,1,self.gid,revision,[locked_item],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        reapplied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        draft=checkout.preview(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,reapplied['group_revision'])
+        with connect(self.db) as db:
+            evidence=json.loads(db.execute('SELECT evidence FROM group_fractional_checkouts_v1 WHERE checkout_id=?',(draft['checkout_id'],)).fetchone()[0])
+        self.assertTrue(checkout.verify(evidence))
+        evidence['locks'][0]['cost_paise']+=1
+        self.assertFalse(checkout.verify(evidence))
+        self.assertEqual(checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'order')['status'],'COMMITTED')
+        receipt=checkout.inspect(self.db,2,self.gid,draft['checkout_id'],bearer_digest=self.digests[2])
+        self.assertTrue(receipt['my_shared_shares'][0]['locked_by_me'])
+
+    def test_locked_share_can_be_unlocked_after_catalog_change(self):
+        from backend.dev_api import connect
+        import json
+        state=groups.inspect(self.db,1,self.gid);shares=[{'member_id':m['member_id'],'weight':1} for m in state['members']]
+        item={'selection_id':None,'dish_id':'d4','quantity':1,'shares':shares}
+        review=basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        ident=basket.inspect_active(self.db,2,self.gid,bearer_digest=self.digests[2])['items'][0]['selection_id']
+        locked=basket.set_lock(self.db,2,self.gid,applied['group_revision'],ident,True,bearer_digest=self.digests[2])
+        with connect(self.db) as db:
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0]);next(d for r in catalog for d in r['dishes'] if d['id']=='d4')['price_paise']+=3
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog,sort_keys=True,separators=(',',':')),))
+        with self.assertRaises(groups.GroupConflict):basket.propose(self.db,1,self.gid,locked['group_revision'],[{**item,'selection_id':ident}],bearer_digest=self.digests[1])
+        unlocked=basket.set_lock(self.db,2,self.gid,locked['group_revision'],ident,False,bearer_digest=self.digests[2])
+        self.assertEqual(unlocked['status'],'UNLOCKED')
+        self.assertEqual(basket.propose(self.db,1,self.gid,unlocked['group_revision'],[{**item,'selection_id':ident}],bearer_digest=self.digests[1])['status'],'PREPARED')
+
+    def test_new_lock_invalidates_an_existing_checkout_preview(self):
+        state=groups.inspect(self.db,1,self.gid);shares=[{'member_id':m['member_id'],'weight':1} for m in state['members']]
+        item={'selection_id':None,'dish_id':'d4','quantity':1,'shares':shares}
+        review=basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        draft=checkout.preview(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,applied['group_revision'])
+        ident=basket.inspect_active(self.db,2,self.gid,bearer_digest=self.digests[2])['items'][0]['selection_id']
+        basket.set_lock(self.db,2,self.gid,applied['group_revision'],ident,True,bearer_digest=self.digests[2])
+        with self.assertRaises(groups.GroupConflict):checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'order')
 if __name__=='__main__':unittest.main()

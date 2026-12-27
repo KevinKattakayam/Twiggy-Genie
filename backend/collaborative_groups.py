@@ -126,6 +126,8 @@ def remove_member(path,uid,group_id,member_id,expected_revision,*,bearer_digest=
         db.execute('BEGIN IMMEDIATE');_authority(db,uid,bearer_digest);row=_group(db,uid,group_id,expected_revision,host=True)
         member=db.execute("SELECT user_id FROM collaborative_members_v1 WHERE group_id=? AND member_id=? AND role='PARTICIPANT'",(group_id,member_id)).fetchone()
         if not member:raise GroupConflict('Participant unavailable.')
+        if db.execute('SELECT 1 FROM group_shared_selection_locks_v1 WHERE group_id=? AND member_id=? LIMIT 1',(group_id,member_id)).fetchone():
+            raise GroupConflict('The participant must unlock their shared selection before leaving.')
         # Explicitly remove selections even if database foreign keys are disabled.
         db.execute('DELETE FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))
         db.execute('DELETE FROM collaborative_requirements_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))

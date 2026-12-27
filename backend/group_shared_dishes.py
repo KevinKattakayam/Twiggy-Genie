@@ -448,6 +448,8 @@ def remove_fractional(path,uid,group_id,expected_revision,selection_id,*,bearer_
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
         groups._group(db,uid,group_id,expected_revision,host=True);groups._id(selection_id)
+        if db.execute('SELECT 1 FROM group_shared_selection_locks_v1 WHERE group_id=? LIMIT 1',(group_id,)).fetchone():
+            raise groups.GroupConflict('A participant must unlock the shared selection before removing the basket.')
         if db.execute('UPDATE group_fractional_selections_v1 SET active=0 WHERE group_id=? AND selection_id=? AND active=1',(group_id,selection_id)).rowcount!=1:
             raise groups.GroupConflict('Shared selection is unavailable.')
         db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))

@@ -17,6 +17,22 @@ SCHEMA='SHARED_BASKET_V22'
 def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False)
 def digest(value):return sha256(canonical(value).encode()).hexdigest()
 
+def _locks(db,group_id):
+    rows=db.execute('''SELECT selection_id,member_id,user_id,dish_id,quantity,weight,cost_paise,created_at
+        FROM group_shared_selection_locks_v1 WHERE group_id=? ORDER BY selection_id,member_id''',(group_id,)).fetchall()
+    return [{'selection_id':r[0],'member_id':r[1],'user_id':r[2],'dish_id':r[3],'quantity':r[4],
+             'weight':r[5],'cost_paise':r[6],'created_at':r[7]} for r in rows]
+
+def _locks_match(locks,items,members):
+    identities={m[1]:m[0] for m in members};selected={i['selection_id']:i for i in items}
+    for lock in locks:
+        item=selected.get(lock['selection_id'])
+        if identities.get(lock['member_id'])!=lock['user_id'] or not item:return False
+        share=next((s for s in item['shares'] if s['member_id']==lock['member_id']),None)
+        if (item['dish_id']!=lock['dish_id'] or item['quantity']!=lock['quantity'] or not share
+            or share['weight']!=lock['weight'] or share['cost_paise']!=lock['cost_paise']):return False
+    return True
+
 def _compute(db,uid,group_id,revision,items):
     group=groups._group(db,uid,group_id,revision,host=True)
     if not isinstance(items,list) or not 1<=len(items)<=20:raise groups.GroupConflict('Choose one to twenty shared selections.')
@@ -54,14 +70,18 @@ def _compute(db,uid,group_id,revision,items):
     for item in normalized:
         if counts[item['dish_id']]!=1:raise groups.GroupConflict('Catalog facts unavailable.')
         restaurants.add(index[item['dish_id']][0]['id'])
+    locks=_locks(db,group_id)
+    if not _locks_match(locks,normalized,members):raise groups.GroupConflict('A locked shared selection or cost would change. Ask its owner to unlock it.')
     if physical>20:raise groups.GroupConflict('The basket exceeds the twenty purchased-unit limit.')
     if len(restaurants)>1 and not groups.multiple_restaurants(db,group_id):raise groups.GroupConflict('Multiple restaurants are not enabled.')
     if group[2] is not None and total>group[2]:raise groups.GroupConflict('The shared budget would be exceeded.')
     personal_items=[{'dish_id':dish,'quantity':qty,'subtotal_paise':index[dish][1]['price_paise']*qty}
                     for dish,qty in sorted(personal_counts.items())]
     if sum(item['subtotal_paise'] for item in personal_items)!=personal_total:raise groups.GroupConflict('Personal items changed.')
-    return {'schema':SCHEMA,'items':sorted(normalized,key=lambda x:x['selection_id']),'bindings':bindings,
+    result={'schema':SCHEMA,'items':sorted(normalized,key=lambda x:x['selection_id']),'bindings':bindings,
             'personal_items':personal_items,'personal_subtotal_paise':personal_total,'total_paise':total}
+    if locks:result['locks']=locks
+    return result
 
 def _request_items(items):
     return [{'selection_id':i['selection_id'],'dish_id':i['dish_id'],'quantity':i['quantity'],
@@ -126,8 +146,10 @@ def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         items=[]
         for item in payload['basket']['items']:
             own=next((s for s in item['shares'] if s['member_id']==member[1]),None)
+            relevant=[lock for lock in payload['basket'].get('locks',[]) if lock['selection_id']==item['selection_id']]
             items.append({'selection_id':item['selection_id'],'dish_id':item['dish_id'],'quantity':item['quantity'],
-                'subtotal_paise':item['subtotal_paise'],'my_share':own})
+                'subtotal_paise':item['subtotal_paise'],'my_share':own,
+                'my_lock':any(lock['member_id']==member[1] for lock in relevant),'lock_count':len(relevant)})
         previous=[]
         prior=_active(db,group_id)
         if prior:
@@ -169,8 +191,8 @@ def apply(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         if prior:db.execute('UPDATE group_fractional_selections_v1 SET active=0 WHERE selection_id=? AND group_id=? AND active=1',(prior[0],group_id))
         if db.execute("UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=? AND revision=? AND state='ACTIVE'",(group_id,row[1])).rowcount!=1:raise groups.GroupConflict('Group changed.')
         newrev=row[1]+1;computed=_compute(db,uid,group_id,newrev,_request_items(payload['basket']['items']))
-        for key in ('items','personal_items','personal_subtotal_paise','total_paise'):
-            if computed[key]!=payload['basket'][key]:raise groups.GroupConflict('Basket changed. Review again.')
+        for key in ('items','personal_items','personal_subtotal_paise','total_paise','locks'):
+            if computed.get(key)!=payload['basket'].get(key):raise groups.GroupConflict('Basket changed. Review again.')
         basket_id=secrets.token_urlsafe(24)
         db.execute('INSERT INTO group_fractional_selections_v1(selection_id,group_id,review_id,group_revision,quote_json,created_at) VALUES(?,?,?,?,?,?)',(basket_id,group_id,review_id,newrev,canonical(computed),stamp))
         return {'status':'APPLIED','basket_id':basket_id,'group_revision':newrev,'replayed':False,'checkout_authorization':'NOT_GRANTED'}
@@ -182,7 +204,7 @@ def capture(db,uid,group_id,revision,row,quote,now):
     try:
         payload=json.loads(review[1])
         if payload['schema']!=SCHEMA or digest(payload)!=review[0]:raise ValueError()
-        if any(payload['basket'][k]!=quote[k] for k in ('items','personal_items','personal_subtotal_paise','total_paise')):raise ValueError()
+        if any(payload['basket'].get(k)!=quote.get(k) for k in ('items','personal_items','personal_subtotal_paise','total_paise','locks')):raise ValueError()
         if _compute(db,uid,group_id,revision,_request_items(quote['items']))!=quote:raise ValueError()
         prior=payload['previous']
         if prior:
@@ -214,6 +236,7 @@ def capture(db,uid,group_id,revision,row,quote,now):
     evidence={'version':2,'group_id':group_id,'selection_id':row[0],'group_revision':revision,'bindings':quote['bindings'],
         'shared_budget_paise':group[2],'allow_multiple_restaurants':groups.multiple_restaurants(db,group_id),
         'participants':members,'catalog':catalog,'selections':quote['items'],'approvals':approvals}
+    if quote.get('locks'):evidence['locks']=quote['locks']
     evidence['snapshot']=snapshot(catalog,members,quote['items'])
     if evidence['snapshot']['total_paise']!=quote['total_paise'] or not verify(evidence):raise groups.GroupConflict('Combined basket could not be verified.')
     return evidence
@@ -232,6 +255,9 @@ def verify(e):
         people=e['participants'];selections=e['selections'];catalog=e['catalog']
         if not 1<=len(people)<=20 or not 1<=len(selections)<=20:return False
         if len({m['member_id'] for m in people})!=len(people) or len({m['user_id'] for m in people})!=len(people):return False
+        locks=e.get('locks',[])
+        if (not isinstance(locks,list) or len({(x['selection_id'],x['member_id']) for x in locks})!=len(locks)
+            or not _locks_match(locks,selections,[(m['user_id'],m['member_id'],None) for m in people])):return False
         index={d['id']:(r,d) for r in catalog for d in r['dishes']};counts=Counter(d['id'] for r in catalog for d in r['dishes'])
         member_ids={m['member_id'] for m in people};identities=set();costs=Counter();physical=0
         for selection in selections:
@@ -292,9 +318,42 @@ def inspect_active(path,uid,group_id,*,bearer_digest=None,now=None):
                 try:capture(db,group[0],group_id,row[2],row,quote,stamp)
                 except groups.GroupConflict:valid=False
         except (ValueError,KeyError,TypeError):return {'status':'STALE','basket_id':row[0]}
-        items=[]
+        locks=_locks(db,group_id);items=[]
         for item in quote['items']:
             own=next((s for s in item['shares'] if s['member_id']==member[0]),None)
-            items.append({'selection_id':item['selection_id'],'dish_id':item['dish_id'],'quantity':item['quantity'],'subtotal_paise':item['subtotal_paise'],'my_share':own})
+            relevant=[lock for lock in locks if lock['selection_id']==item['selection_id']]
+            items.append({'selection_id':item['selection_id'],'dish_id':item['dish_id'],'quantity':item['quantity'],'subtotal_paise':item['subtotal_paise'],'my_share':own,
+                          'my_lock':any(lock['member_id']==member[0] for lock in relevant),'lock_count':len(relevant)})
         return {'status':'ACTIVE' if valid else 'STALE','basket_id':row[0],'group_revision':row[2],'items':items,'total_paise':quote['total_paise'],
                 'facts':'CURRENTLY_VERIFIED' if valid else 'HISTORICAL_REVIEW_REQUIRED'}
+
+
+def set_lock(path,uid,group_id,revision,selection_id,locked,*,bearer_digest=None,now=None):
+    """A participant locks or unlocks only their own exact selection and share."""
+    groups._id(selection_id)
+    if type(locked) is not bool:raise groups.GroupConflict('Invalid lock request.')
+    stamp=time.time() if now is None else now
+    with closing(connect(path,mode='rw')) as db,db:
+        db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
+        group=groups._group(db,uid,group_id,revision)
+        member=db.execute('SELECT member_id FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',(group_id,uid)).fetchone()
+        if not member:raise groups.GroupConflict('Participant unavailable.')
+        existing=db.execute('SELECT 1 FROM group_shared_selection_locks_v1 WHERE group_id=? AND selection_id=? AND member_id=? AND user_id=?',(group_id,selection_id,member[0],uid)).fetchone()
+        if bool(existing)==locked:return {'status':'UNCHANGED','group_revision':revision,'locked':locked}
+        if locked:
+            row=db.execute('SELECT selection_id,review_id,group_revision,quote_json FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone()
+            if not row or row[2]!=revision:raise groups.GroupConflict('Basket needs a current review before locking.')
+            try:
+                quote=json.loads(row[3])
+                if quote.get('schema')!=SCHEMA:raise ValueError()
+                capture(db,group[0],group_id,revision,row,quote,stamp)
+                item=next(i for i in quote['items'] if i['selection_id']==selection_id)
+                share=next(s for s in item['shares'] if s['member_id']==member[0])
+            except (ValueError,KeyError,TypeError,StopIteration,groups.GroupConflict):raise groups.GroupConflict('Your current shared selection could not be verified.') from None
+            db.execute('INSERT INTO group_shared_selection_locks_v1 VALUES(?,?,?,?,?,?,?,?,?)',
+                (group_id,selection_id,member[0],uid,item['dish_id'],item['quantity'],share['weight'],share['cost_paise'],stamp))
+        else:
+            db.execute('DELETE FROM group_shared_selection_locks_v1 WHERE group_id=? AND selection_id=? AND member_id=? AND user_id=?',(group_id,selection_id,member[0],uid))
+        if db.execute("UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=? AND revision=? AND state='ACTIVE'",(group_id,revision)).rowcount!=1:
+            raise groups.GroupConflict('Group changed.')
+        return {'status':'LOCKED' if locked else 'UNLOCKED','group_revision':revision+1,'locked':locked,'checkout_authorization':'NOT_GRANTED'}

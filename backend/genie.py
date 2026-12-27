@@ -1630,6 +1630,17 @@ async def inspect_active_shared_basket(group_id: str,twiggy_session: str | None=
     return group_authorized_call(group_shared_basket.inspect_active,twiggy_session,group_id)
 
 
+class SharedBasketLock(GroupRevision):
+    locked: bool
+
+
+@router.post('/groups/{group_id}/shared-basket/selections/{selection_id}/lock')
+async def change_shared_basket_lock(group_id: str,selection_id: str,body: SharedBasketLock,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_basket
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_basket.set_lock,twiggy_session,group_id,body.expected_revision,selection_id,body.locked)
+
+
 class SharedDishReplacementReview(SharedDishReview):
     selection_id: str = Field(min_length=20,max_length=80)
 

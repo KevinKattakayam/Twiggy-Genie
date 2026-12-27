@@ -2422,7 +2422,12 @@ function providerLabel(provider) {
       if(scope!==currentCartScope)return;basketArea.replaceChildren();
       if(!['ACTIVE','STALE'].includes(value.status)||!Array.isArray(value.items)){basketArea.append(node('p',value.status==='STALE'?'Shared basket needs a new review.':'No combined shared basket is active.','fine'));return;}
       basketArea.append(node('p',`${value.status==='STALE'?'Historical total; current facts need review: ':'Combined basket total '}${money(value.total_paise)}.`));
-      for(const item of value.items){basketArea.append(node('p',`${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}`,'fine'));}
+      for(const item of value.items){basketArea.append(node('p',`${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}${item.lock_count?' · '+item.lock_count+' participant lock(s)':''}`,'fine'));
+        if(item.my_share){const lock=node('button',`${item.my_lock?'Unlock':'Lock'} my share of ${groupDishLabel(item.dish_id)}`,'secondary');lock.type='button';
+          lock.disabled=!item.my_lock&&value.status!=='ACTIVE';lock.onclick=async()=>{lock.disabled=true;try{
+            await post(basketBase+'/selections/'+encodeURIComponent(item.selection_id)+'/lock',{expected_revision:groupState.revision,locked:!item.my_lock});
+            await showGroup(state.group_id);announce('Lock updated. Review the basket again before checkout.');
+          }catch(_){announce('Lock could not be changed. Refresh the group and review.');}finally{lock.disabled=false;}};basketArea.append(lock);}}
       if(state.role==='HOST'){
         const remove=node('button','Remove combined shared basket','secondary');remove.type='button';remove.onclick=async()=>{try{
           await post(`groups/${encodeURIComponent(state.group_id)}/shared-dish/selection/${encodeURIComponent(value.basket_id)}/remove`,{expected_revision:groupState.revision});await showGroup(state.group_id);
@@ -2471,7 +2476,7 @@ function providerLabel(provider) {
         const r=await fetch('/api/genie/'+basketBase+'/reviews/'+encodeURIComponent(id),{cache:'no-store'});if(!r.ok)throw Error();const value=await r.json();basketReviews.replaceChildren(node('p',`Combined total ${money(value.total_paise)}; this review does not authorize checkout.`));
         for(const item of (value.personal_items||[]))basketReviews.append(node('p',`Individual selections: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}`,'fine'));
         for(const item of (value.previous_items||[]))basketReviews.append(node('p',`Before: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}`,'fine'));
-        for(const item of value.items)basketReviews.append(node('p',`Proposed: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}`,'fine'));
+        for(const item of value.items)basketReviews.append(node('p',`Proposed: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}${item.my_lock?' · locked by you':''}`,'fine'));
         if(value.approval_required){const yes=node('button','Approve combined basket','secondary');yes.type='button';yes.onclick=async()=>{try{await post(basketBase+'/reviews/'+encodeURIComponent(id)+'/approve');announce('Basket approval recorded.');}catch(_){announce('Approval needs a fresh review.');}};basketReviews.append(yes);}
         if(state.role==='HOST'&&value.all_approved){const apply=node('button','Apply approved basket','secondary');apply.type='button';apply.onclick=async()=>{try{await post(basketBase+'/reviews/'+encodeURIComponent(id)+'/apply');await showGroup(state.group_id);announce('Basket applied. Review checkout separately.');}catch(_){announce('Basket changed; review again.');}};basketReviews.append(apply);}
       }catch(_){announce('Basket review unavailable.');}};basketReviews.append(open);}
@@ -2633,7 +2638,7 @@ function providerLabel(provider) {
       const value=await response.json();if(scope!==currentCartScope)return;
       root.append(node('p',`Simulated shared order: ${value.order.state}. Historical receipt is unsigned; current menu facts are not checked.`,'fine'));
       for(const item of (value.my_items||[]))root.append(node('p',`${item.quantity} × ${groupDishLabel(item.dish_id)} · ${money(item.subtotal_paise)}`,'fine'));
-      for(const share of (value.my_shared_shares||[]))root.append(node('p',`${groupDishLabel(share.dish_id)} · ${share.purchased_quantity} purchased · your declared shared weight ${share.weight} of ${share.total_weight}; cost ${money(share.cost_paise)}. Not a nutritional serving size.`,'fine'));
+      for(const share of (value.my_shared_shares||[]))root.append(node('p',`${groupDishLabel(share.dish_id)} · ${share.purchased_quantity} purchased · your declared shared weight ${share.weight} of ${share.total_weight}; cost ${money(share.cost_paise)}${share.locked_by_me?' · locked by you':''}. Not a nutritional serving size.`,'fine'));
       root.append(node('p',`Your captured subtotal ${money(value.my_subtotal_paise)}.`,'fine'));
       if(value.order.state==='PLACED'){
         const cancel=node('button','Cancel shared order (host only)','secondary');cancel.type='button';cancel.onclick=async()=>{cancel.disabled=true;try{
