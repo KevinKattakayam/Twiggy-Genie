@@ -732,6 +732,8 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
             verification = allocation_verifier.verify(user,conf,catalog,meal_slots,assignment)
             if verification['status'] != 'VERIFIED' or verification['subtotal_paise'] != proposal['snapshot']['total_paise']:
                 raise commerce.Rejected('Meal allocation could not be reverified.')
+        from backend import proposal_reconstruction_evidence
+        proposal_capture=proposal_reconstruction_evidence.capture_before(db,uid,digest,proposal)
         if proposal['kind'] == 'alternatives':
             conf[proposal['limit']] = proposal['value']
         elif proposal['kind'] == 'clear_diet':
@@ -816,6 +818,7 @@ def apply(db_path, uid, token, *, now=None, workflow_authority=None, bearer_dige
                     workflow_authority[2] if workflow_authority is not None else None,
                     time.time() if now is None else now))
         contract_recovery.applied(db, uid, digest)
+        proposal_reconstruction_evidence.capture_committed(db,uid,digest,proposal_capture)
         if proposal['kind'] in {'budgets','request_requirements','spice'}:
             checked['_continuation_state_hash'] = current(db, uid)[-1]
         return checked
