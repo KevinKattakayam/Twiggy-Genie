@@ -8,6 +8,7 @@ from contextlib import closing
 from hashlib import sha256
 import json
 import heapq
+import os
 import secrets
 import time
 from backend import collaborative_groups as groups, commerce, group_shared_dishes as shared, request_intelligence
@@ -126,24 +127,38 @@ def _create_review(db,uid,group_id,revision,previous,computed,stamp):
     return {'review_id':review,'status':'PREPARED','total_paise':computed['total_paise'],'checkout_authorization':'NOT_GRANTED'}
 
 
+def _repair_limit(name,default,maximum):
+    try:
+        value=int(os.environ.get(name,str(default)))
+        if not 1<=value<=maximum:raise ValueError()
+        return value
+    except (TypeError,ValueError):raise groups.GroupConflict('Repair search configuration is invalid.') from None
+
+
 def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
-    """Create a verified review from bounded, current catalog-driven alternatives.
+    """Create verified reviews from bounded, current catalog-driven alternatives.
 
     The search changes dish identities only: quantities, participant weights and
     all participant-owned locks remain fixed. It never grants checkout authority.
     """
     stamp=time.time() if now is None else now
-    candidate_limit=512; combination_limit=500
+    candidate_limit=_repair_limit('TWIGGY_GROUP_REPAIR_CANDIDATES',512,4096)
+    combination_limit=_repair_limit('TWIGGY_GROUP_REPAIR_COMBINATIONS',500,5000)
+    alternative_limit=_repair_limit('TWIGGY_GROUP_REPAIR_ALTERNATIVES',3,5)
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
         groups._group(db,uid,group_id,revision,host=True)
         previous=_active(db,group_id)
         if not previous:raise groups.GroupConflict('No combined basket to repair.')
+        pending=db.execute("SELECT count(*) FROM group_shared_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]
+        alternative_limit=min(alternative_limit,10-pending)
+        if alternative_limit<1:raise groups.GroupConflict('Too many pending reviews.')
         try:
             saved=json.loads(previous[1]);old=saved['items'] if saved.get('schema')==SCHEMA else [{**saved,'selection_id':previous[0]}]
             items=_request_items(old)
             if not 1<=len(items)<=20:raise ValueError()
         except (TypeError,ValueError,KeyError):raise groups.GroupConflict('Existing basket needs reconciliation.') from None
+        if candidate_limit<len(items):raise groups.GroupConflict('Repair candidate limit is below the number of selections.')
         locks=_locks(db,group_id);locked={entry['selection_id'] for entry in locks}
         catalog=commerce.catalog(db);counts=Counter(d['id'] for r in catalog for d in r['dishes'])
         candidates=sorted(dish for dish,count in counts.items() if count==1)
@@ -167,7 +182,7 @@ def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             options.append(valid)
         def priority(indices):
             return (sum(options[i][n]!=items[i]['dish_id'] for i,n in enumerate(indices)),indices)
-        start=(0,)*len(items);heap=[priority(start)];seen={start};tested=0
+        start=(0,)*len(items);heap=[priority(start)];seen={start};tested=0;alternatives=[]
         while heap and tested<combination_limit:
             _,indices=heapq.heappop(heap);tested+=1
             proposed=[{**item,'dish_id':options[i][indices[i]]} for i,item in enumerate(items)]
@@ -175,14 +190,17 @@ def repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
             except groups.GroupConflict:computed=None
             if computed is not None:
                 review=_create_review(db,uid,group_id,revision,previous,computed,stamp)
-                return {**review,'search_complete':False,'candidate_checks':checks,'combinations_checked':tested,
-                    'changed_selections':sum(proposed[i]['dish_id']!=items[i]['dish_id'] for i in range(len(items))),
-                    'message':'A current verified basket is ready for every participant to review. Costs may have changed.'}
+                alternatives.append({**review,'changed_selections':sum(proposed[i]['dish_id']!=items[i]['dish_id'] for i in range(len(items)))})
+                if len(alternatives)>=alternative_limit:break
             for i,index in enumerate(indices):
                 if index+1<len(options[i]):
                     nxt=indices[:i]+(index+1,)+indices[i+1:]
                     if nxt not in seen:seen.add(nxt);heapq.heappush(heap,priority(nxt))
-        complete=not heap and not incomplete and not unknown
+        complete=not heap and not incomplete and not unknown and len(alternatives)<alternative_limit
+        if alternatives:
+            return {**alternatives[0],'alternatives':alternatives,'search_complete':complete,
+                'candidate_checks':checks,'combinations_checked':tested,
+                'message':'Compare the current eligible baskets. Every participant must review the chosen basket.'}
         return {'status':'NO_VERIFIED_ALTERNATIVE' if complete and not locks else 'NEEDS_CUSTOMER_DECISION',
                 'search_complete':complete,'candidate_checks':checks,'combinations_checked':tested,
                 'message':'No verified basket was found within this search. Check locks, budgets and participant requirements.',
@@ -263,6 +281,14 @@ def apply(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
             if computed.get(key)!=payload['basket'].get(key):raise groups.GroupConflict('Basket changed. Review again.')
         basket_id=secrets.token_urlsafe(24)
         db.execute('INSERT INTO group_fractional_selections_v1(selection_id,group_id,review_id,group_revision,quote_json,created_at) VALUES(?,?,?,?,?,?)',(basket_id,group_id,review_id,newrev,canonical(computed),stamp))
+        # Other reviews of the previous revision are stale after this apply.
+        # Retire only combined-basket reviews; the selected review remains
+        # available as historical evidence for checkout and receipts.
+        siblings=db.execute("SELECT review_id,quote_json FROM group_shared_reviews_v1 WHERE group_id=? AND group_revision=? AND review_id<>? AND state='PREPARED'",(group_id,row[1],review_id)).fetchall()
+        for sibling,raw in siblings:
+            try:is_basket=json.loads(raw).get('schema')==SCHEMA
+            except (ValueError,TypeError):is_basket=False
+            if is_basket:db.execute("UPDATE group_shared_reviews_v1 SET state='WITHDRAWN' WHERE review_id=? AND state='PREPARED'",(sibling,))
         return {'status':'APPLIED','basket_id':basket_id,'group_revision':newrev,'replayed':False,'checkout_authorization':'NOT_GRANTED'}
 
 def capture(db,uid,group_id,revision,row,quote,now):

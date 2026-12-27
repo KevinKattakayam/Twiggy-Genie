@@ -906,3 +906,17 @@ prefix, but does not establish causal ordering against cart, proposal, placement
 cancellation or group mutation streams. An unobserved tail is unknown. Shared
 basket application, repair, departure and group cancellation are not covered.
 Local same-host loss simulation is not independent disaster recovery.
+
+V27 shared-basket repair can create up to three distinct review choices by
+default. The group interface displays each total and change count and opens the
+existing participant-scoped review; all members still approve the chosen
+basket. Applying one review retires the other combined-basket reviews bound to
+the previous group revision. Candidate checks, combined-basket checks and
+returned choices are configurable through `TWIGGY_GROUP_REPAIR_CANDIDATES`
+(default 512, maximum 4096), `TWIGGY_GROUP_REPAIR_COMBINATIONS` (default 500,
+maximum 5000), and `TWIGGY_GROUP_REPAIR_ALTERNATIVES` (default 3, maximum 5).
+Existing review-capacity limits can reduce the number of choices. Bounded or
+truncated search is not an infeasibility proof. These options still change only
+shared dish identities: individual-selection repair, share changes, participant
+departure repair, selective approvals and the existing basket-size limits remain
+open. The local HTTP check is not real-browser acceptance.

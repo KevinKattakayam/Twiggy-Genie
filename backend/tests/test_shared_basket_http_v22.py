@@ -61,11 +61,20 @@ class SharedBasketHTTP(unittest.TestCase):
     generated=host.post(f'/api/genie/groups/{gid}/shared-basket/repair',json={'expected_revision':applied['group_revision']})
     self.assertEqual(generated.status_code,200,generated.text);self.assertEqual(generated.json()['status'],'PREPARED',generated.text)
     self.assertEqual(generated.json()['changed_selections'],1);repair_id=generated.json()['review_id']
+    alternatives=generated.json()['alternatives'];self.assertGreaterEqual(len(alternatives),2)
+    self.assertEqual(len({item['review_id'] for item in alternatives}),len(alternatives))
+    candidate_dishes=[]
+    for candidate in alternatives:
+     candidate_view=host.get(f'/api/genie/groups/{gid}/shared-basket/reviews/{candidate["review_id"]}').json()
+     candidate_dishes.append(tuple(sorted((item['selection_id'],item['dish_id']) for item in candidate_view['items'])))
+    self.assertEqual(len(set(candidate_dishes)),len(candidate_dishes))
     view=host.get(f'/api/genie/groups/{gid}/shared-basket/reviews/{repair_id}').json()
     self.assertTrue(any(item['selection_id']==by_dish['d4'] and item['dish_id']=='d4' for item in view['items']))
     self.assertFalse(any(item['dish_id']=='unfamiliar-dish' for item in view['items']))
     for client in clients:self.assertEqual(client.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{repair_id}/approve').status_code,200)
     repaired_result=host.post(f'/api/genie/groups/{gid}/shared-basket/reviews/{repair_id}/apply');self.assertEqual(repaired_result.status_code,200,repaired_result.text);applied=repaired_result.json()
+    remaining_ids=host.get(f'/api/genie/groups/{gid}/shared-basket/reviews').json()['review_ids']
+    self.assertTrue(all(candidate['review_id'] not in remaining_ids for candidate in alternatives if candidate['review_id']!=repair_id))
     repaired=[{**item,'selection_id':by_dish[item['dish_id']],**({'dish_id':'unfamiliar-replacement'} if item['dish_id']=='unfamiliar-dish' else {})} for item in items]
     self.assertEqual(host.get(f'/api/genie/groups/{gid}/shared-basket').json()['items'][0]['selection_id'] in by_dish.values(),True)
     departing=next(c for c in participants if any(m['mine'] and m['member_id']==members[2] for m in c.get(f'/api/genie/groups/{gid}').json()['members']))

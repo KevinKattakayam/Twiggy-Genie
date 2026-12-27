@@ -2487,7 +2487,13 @@ function providerLabel(provider) {
       if(state.role==='HOST'){
         const repair=node('button','Find a verified basket repair','secondary');repair.type='button';repair.onclick=async()=>{repair.disabled=true;try{
           const result=await post(basketBase+'/repair',{expected_revision:groupState.revision});
-          announce(result.status==='PREPARED'?'Repair review created. Open combined basket reviews for participant approval.':result.message||'No verified repair found.');
+          if(result.status==='PREPARED'&&Array.isArray(result.alternatives)){
+            const choices=node('div');choices.append(node('p','Choose a repair to inspect. Every participant must approve the selected basket.','fine'));
+            result.alternatives.forEach((alternative,index)=>{const choice=node('button',`Inspect repair ${index+1} · ${money(alternative.total_paise)} · ${alternative.changed_selections} changed`,'secondary');choice.type='button';choice.onclick=async()=>{
+              await listBasket.onclick();const target=[...basketReviews.querySelectorAll('button')].find(button=>button.dataset.reviewId===alternative.review_id);
+              if(target)target.click();else announce('This review is no longer available.');};choices.append(choice);});basketArea.append(choices);
+            announce('Repair choices are ready for review.');
+          }else announce(result.message||'No verified repair found.');
         }catch(_){announce('Repair could not be checked. Refresh the group and review its requirements.');}finally{repair.disabled=false;}};basketArea.append(repair);
         const remove=node('button','Remove combined shared basket','secondary');remove.type='button';remove.onclick=async()=>{try{
           await post(`groups/${encodeURIComponent(state.group_id)}/shared-dish/selection/${encodeURIComponent(value.basket_id)}/remove`,{expected_revision:groupState.revision});await showGroup(state.group_id);
@@ -2532,7 +2538,7 @@ function providerLabel(provider) {
     }
     const basketReviews=node('div'),listBasket=node('button','Show combined basket reviews','secondary');listBasket.type='button';
     listBasket.onclick=async()=>{try{const response=await fetch('/api/genie/'+basketBase+'/reviews',{cache:'no-store'});if(!response.ok)throw Error();const data=await response.json();basketReviews.replaceChildren();
-      for(const id of data.review_ids){const open=node('button','Inspect combined basket review','secondary');open.type='button';open.onclick=async()=>{try{
+      for(const id of data.review_ids){const open=node('button','Inspect combined basket review','secondary');open.type='button';open.dataset.reviewId=id;open.onclick=async()=>{try{
         const r=await fetch('/api/genie/'+basketBase+'/reviews/'+encodeURIComponent(id),{cache:'no-store'});if(!r.ok)throw Error();const value=await r.json();basketReviews.replaceChildren(node('p',`Combined total ${money(value.total_paise)}; this review does not authorize checkout.`));
         for(const item of (value.personal_items||[]))basketReviews.append(node('p',`Individual selections: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}`,'fine'));
         for(const item of (value.previous_items||[]))basketReviews.append(node('p',`Before: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise):''}`,'fine'));
