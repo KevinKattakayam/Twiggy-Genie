@@ -126,9 +126,9 @@ def scope_answer(message: str) -> Literal['whole', 'item', 'cancel'] | None:
     text = re.sub(r"^(?:please )?(?:(?:i meant|i mean|it is|it's|that is|that's|the budget is) )?"
                   r'(?:for )?(?:the )?', '', text)
     text = re.sub(r'\s+please$', '', text).strip()
-    if text in {'total', 'whole order', 'whole cart', 'entire order', 'entire cart', 'order total', 'everything'}:
+    if text in {'total', 'total budget', 'whole budget', 'whole order', 'whole cart', 'entire order', 'entire cart', 'order total', 'everything'}:
         return 'whole'
-    if text in {'each', 'per dish', 'per item', 'per portion', 'each dish', 'each item', 'each portion'}:
+    if text in {'each', 'per dish', 'per item', 'per portion', 'each dish', 'each item', 'each portion', 'each dish budget', 'per item budget', 'per dish budget'}:
         return 'item'
     if text in {'cancel', 'no', 'never mind', 'nevermind'}:
         return 'cancel'

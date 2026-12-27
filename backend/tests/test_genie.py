@@ -1855,6 +1855,25 @@ class GenieTest(unittest.TestCase):
             self.assertEqual(c.get('/api/genie/state').json()['approval'],'AWAITING_HIGH_VALUE_APPROVAL')
             self.assertEqual(self.post(c,'approve',{'stage':'high_value'})['approval'],'ORDER_PLACED')
 
+    def test_high_value_review_requires_current_dual_approval(self):
+        with closing(self.make_client(5000)) as c:
+            self.assertEqual(self.post(c,'cart',{'dish_id':'d4','quantity':11})['result']['status'],'OK')
+            self.assertEqual(self.post(c,'approve',{'stage':'order','review_id':'missing'})['status'],'REJECTED')
+            first=self.post(c,'preview')['preview']['review_id']
+            self.assertEqual(self.post(c,'approve',{'stage':'high_value','review_id':first})['status'],'REJECTED')
+            self.assertEqual(self.post(c,'approve',{'stage':'order','review_id':'wrong'})['status'],'REJECTED')
+            accepted=self.post(c,'approve',{'stage':'order','review_id':first})
+            self.assertEqual(accepted['approval'],'AWAITING_HIGH_VALUE_APPROVAL')
+            second=accepted['preview']['review_id']
+            self.assertNotEqual(first,second)
+            self.assertEqual(self.post(c,'approve',{'stage':'high_value','review_id':first})['status'],'REJECTED')
+            self.assertEqual(self.post(c,'approve',{'stage':'order','review_id':second})['status'],'REJECTED')
+            placed=self.post(c,'approve',{'stage':'high_value','review_id':second})
+            self.assertEqual(placed['approval'],'ORDER_PLACED')
+            self.assertEqual(self.post(c,'approve',{'stage':'high_value','review_id':second})['status'],'REJECTED')
+            with sqlite3.connect(self.db) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM orders WHERE id=?',(placed['order']['order_id'],)).fetchone()[0],1)
+
     def test_stale_decline_preserves_current_preview(self):
         with closing(self.make_client()) as browser:
             self.post(browser, 'cart', {'dish_id': 'd4', 'quantity': 1})

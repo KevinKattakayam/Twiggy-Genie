@@ -32,6 +32,8 @@ class BudgetIntentTest(unittest.TestCase):
         self.assertEqual((pending.status, pending.reason, pending.pending_amount_paise), ('clarify', 'scope_needed', 29999))
         self.assertEqual(scope_answer('the total please'), 'whole')
         self.assertEqual(scope_answer('The budget is for the entire order.'), 'whole')
+        self.assertEqual(scope_answer('The total budget.'), 'whole')
+        self.assertEqual(scope_answer('The per item budget.'), 'item')
         self.assertEqual(scope_answer('I meant for each portion.'), 'item')
         self.assertEqual(scope_answer('per dish'), 'item')
         self.assertIsNone(scope_answer('yes'))
