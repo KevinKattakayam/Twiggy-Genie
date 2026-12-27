@@ -3,6 +3,13 @@ from backend.combined_request import extract, explicit_spice_bounds, has_qualita
 
 
 class CombinedRequestTest(unittest.TestCase):
+    def test_jain_and_vegetarian_are_compatible_requirements(self):
+        from backend.combined_request import extract
+        result=extract('Find Jain vegetarian food without peanuts under ₹500 total')
+        self.assertIsNotNone(result)
+        self.assertEqual(result.food.requested_diet,'jain')
+        self.assertEqual(result.food.request_allergens,['peanut'])
+
     def test_explicit_constraints_and_strict_time(self):
         parsed = extract('find two portions paneer under ₹500 total under 30 minutes no moong phali vegetarian')
         self.assertEqual(parsed.budget_text, 'under ₹500 total')

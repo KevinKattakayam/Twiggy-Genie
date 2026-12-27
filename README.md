@@ -10,6 +10,8 @@
 
 A live Groq evaluation of the 40 original first-turn requests at source manifest `21398b464e129caa449b32fcff66140f0d9a9bd776c91dca35e68ddd473e20b4` recorded 15 verified outcomes and 25 indeterminate outcomes. The verified outcomes were five discoveries, five refusals, and five clarifications. No ordering journey was verified in that source-only run. The run observed no constraint violations, unauthorized effects, or duplicate effects. These results are provisional and are not official organizer acceptance. A later diagnostic found that the evaluator inserted spaces between streamed text fragments, which has been corrected.
 
+A subsequent live synthetic-account journey reviewed and applied a Jain, peanut-exclusion and ₹500 total-budget request, selected a verified ₹200 dish through the application, approved checkout, tracked the simulated order and cancelled it. The attempted chat addition received an incomplete provider response and made no cart change, so this does not establish chat-only ordering reliability. This journey used the development catalog and does not change the organizer first-turn results.
+
 The FastAPI app provides a connected Genie interface, server-side approval flow, authenticated MCP client and a synthetic cart-to-order simulator. It is not a real-payment commerce system. A deterministic scripted provider is available for development.
 
 The protected development source passed 638 backend tests, 17 independent

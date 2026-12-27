@@ -123,6 +123,8 @@ def extract_constrained_discovery(message: str) -> FoodContinuation | None:
         r'(?:\s+(?:without|no)\s+(soy|milk|dairy|peanut|peanuts|egg|eggs))?\s*[.!?]?\s*', message)
     if not match: return None
     diet,food,restaurant,allergen=match.groups()
+    if not restaurant and food.casefold() in {'food','dish','dishes','options','meals'}:
+        food=''
     if any(re.search(r'(?i)\b(?:without|with|no|not|except|exclude|excluding|avoid|free|allerg\w*|spicy|mild|spice|vegan|egg|meat|budget|under|within|minutes?|and|or|from|at|for|portion\w*)\b', value)
            for value in (food,restaurant or '')):
         return None

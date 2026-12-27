@@ -76,8 +76,6 @@ def extract(message: str) -> CombinedRequest | None:
     if len({m.group(1).casefold() for m in diets} - {'veg', 'vegetarian'}) > 1:
         return None
     diet_values = {m.group(1).casefold() for m in diets}
-    if 'jain' in diet_values and diet_values & {'veg', 'vegetarian'}:
-        return None
     quantity = 1
     if quantities:
         number = quantities[0].group(1).casefold()

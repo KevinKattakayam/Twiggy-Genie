@@ -4,6 +4,13 @@ from backend.food_continuation import extract_constrained_discovery
 
 
 class FoodContinuationTest(unittest.TestCase):
+    def test_broad_diet_discovery_does_not_search_for_the_word_dishes(self):
+        for message in ('Show Jain dishes','Find vegetarian food','search for veg options'):
+            with self.subTest(message=message):
+                intent=extract_constrained_discovery(message)
+                self.assertIsNotNone(intent)
+                self.assertEqual(intent.food_query,'')
+
     def test_constrained_read_only_frame_requires_complete_supported_text(self):
         intent=extract_constrained_discovery('find vegetarian golden lentil millet from sample kitchen without soy')
         self.assertEqual((intent.food_query,intent.restaurant_query,intent.requested_diet,intent.request_allergens),
