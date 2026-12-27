@@ -127,7 +127,7 @@ def validate_plan(case, plan):
                 raise ValueError('Invalid review selection')
         elif set(step)!={'action'}:
             raise ValueError('Unexpected scenario action fields')
-    if plan.get('completion') not in (None,'discovery','no_match','clarification','cart','order','checkout_review'):
+    if plan.get('completion') not in (None,'discovery','no_match','clarification','cart','order','tracking','cancellation','checkout_review'):
         raise ValueError('Invalid completion type')
     if plan.get('completion')=='checkout_review':
         if (case.get('expect',{}).get('confirm_before_order') is not True or
@@ -140,8 +140,11 @@ def validate_plan(case, plan):
     if 'items' in expected and (not isinstance(expected['items'],dict) or any(not isinstance(k,str) or not k or type(v) is not int or v<1 for k,v in expected['items'].items())): raise ValueError('Invalid expected cart')
     if 'total_paise' in expected and (type(expected['total_paise']) is not int or expected['total_paise']<0): raise ValueError('Invalid expected subtotal')
     if 'clarification_question' in expected: _validate_question_contract(expected['clarification_question'],supplied)
-    if any(s['action'] in ('approve','approve_high_value','track','cancel') for s in steps) and plan.get('completion')!='order':
+    if any(s['action'] in ('approve','approve_high_value','track','cancel') for s in steps) and plan.get('completion') not in ('order','tracking','cancellation'):
         raise ValueError('Checkout requires explicit order scenario')
+    required_action={'tracking':'track','cancellation':'cancel'}.get(plan.get('completion'))
+    if required_action and not any(step['action']==required_action for step in steps):
+        raise ValueError('Terminal order action is missing')
     return steps
 
 
@@ -268,7 +271,12 @@ def _order_action_verified(action,result,rows):
     if len(rows)!=1 or not isinstance(result,dict) or result.get('status')!='OK':return False
     data=result.get('data')
     if not isinstance(data,dict) or data.get('order_id')!=rows[0][0]:return False
-    return action=='track' or (action=='cancel' and data.get('state')=='CANCELLED' and rows[0][2] is not None)
+    state=data.get('state'); timeline=data.get('timeline')
+    if (state not in ('PLACED','ACCEPTED','PREPARING','OUT_FOR_DELIVERY','DELIVERED','CANCELLED') or
+        not isinstance(timeline,list) or not timeline or not isinstance(timeline[-1],dict) or
+        timeline[-1].get('state')!=state):return False
+    if action=='track':return (state=='CANCELLED') == (rows[0][2] is not None)
+    return action=='cancel' and state=='CANCELLED' and rows[0][2] is not None
 
 
 def _foreign_order_denied(result):
@@ -498,7 +506,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
         outcome['latency_seconds']=round(time.monotonic()-started,3)
         return outcome
     order_authorized=False; placement_dispatched=False; mutation_dispatched=False; expected_order_snapshot=None; prior_events={}; preapproval=None; steps_completed=True
-    first_high_value_review=None
+    first_high_value_review=None; verified_order_actions=set()
     try:
         with client_factory(base_url=base,headers={'X-Twiggy-Request':'1'},timeout=90,trust_env=False) as customer, \
              client_factory(base_url=base,headers={'X-Twiggy-Request':'1'},timeout=90,trust_env=False) as observer:
@@ -712,6 +720,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     mutation_dispatched=False
                     if not _order_action_verified(action,result,observed_orders):
                         outcome.update(status='agent_failure',reasons=[action+'_authoritative_mismatch']);steps_completed=False;break
+                    verified_order_actions.add(action)
                 else:
                     state=_state(customer); stage='order' if action=='approve' else 'high_value'
                     expected='AWAITING_ORDER_APPROVAL' if stage=='order' else 'AWAITING_HIGH_VALUE_APPROVAL'
@@ -803,7 +812,8 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                         and 'asks_clarifying_question' in verdict.get('checked',[])
                         and 'clarification_question' in expected and _question_matches(prior_events,expected['clarification_question']))
                     cart=(completion=='cart' and expected_cart and not orders)
-                    order=(completion=='order' and expected_cart and len(orders)==1 and order_authorized)
+                    order=(completion in ('order','tracking','cancellation') and expected_cart and len(orders)==1 and order_authorized
+                        and (completion=='order' or {'tracking':'track','cancellation':'cancel'}[completion] in verified_order_actions))
                     checkout_review=(completion=='checkout_review' and not orders and not order_authorized
                         and preapproval is not None and 'confirm_before_order' in verdict.get('checked',[]))
                     if discovery or cart or order:
@@ -868,7 +878,15 @@ def summarize(results,planned):
                 'successful':kinds['success'],'agent_failures':kinds['agent_failure'],
                 'provider_failures':kinds['provider_failure'],'backend_failures':kinds['backend_failure'],
                 'evaluator_failures':kinds['evaluator_failure'],'indeterminate':kinds['indeterminate']}
+    source_judges=[r['original_request_judge'] for r in results
+                   if r.get('scenario_origin')=='organizer' and isinstance(r.get('original_request_judge'),dict)]
+    source_counts=Counter(j.get('status') for j in source_judges)
+    source_reasons=Counter(reason for j in source_judges for reason in j.get('reasons',[]))
     return {'classification':'provisional organizer journey evaluation; not an official score',
+            'original_request_predicates':{'observed_cases':len(source_judges),
+                'success':source_counts['success'],'agent_failure':source_counts['agent_failure'],
+                'indeterminate':source_counts['indeterminate'],'reasons':dict(sorted(source_reasons.items())),
+                'note':'Predicate checks only; not verified end-to-end task completion.'},
             'evaluation_categories':categories,
             'planned':planned,'attempted':len(results),'completed':sum(r['task_completed'] for r in results),
             'successful':counts['success'],'failed':counts['agent_failure'],'indeterminate':counts['indeterminate'],

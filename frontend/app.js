@@ -2283,13 +2283,29 @@ function providerLabel(provider) {
     } catch (_) {$('context-result').textContent='Device location unavailable. You can enter coordinates or continue without weather.';}
     finally {button.disabled=false;}
   };
+  const contextForm=$('context-form');
+  contextForm.elements.timezone.value=window.twiggyContextLocation.localTimezone(window.Intl);
+  const contextSubmit=contextForm.querySelector('button[type=submit]');
+  $('context-withdraw').addEventListener('click', async () => {
+    const button=$('context-withdraw'), timezone=contextForm.elements.timezone.value.trim();
+    if(!timezone){$('context-result').textContent='Enter your time zone to withdraw context preferences.';return;}
+    button.disabled=true;contextSubmit.disabled=true;
+    try {
+      await post('context',{timezone_name:timezone,weather_consent:false,latitude:null,longitude:null,ranking_rules:[]});
+      contextForm.elements.weather.checked=false;contextForm.elements.rank.checked=false;
+      contextForm.elements.latitude.value='';contextForm.elements.longitude.value='';
+      $('context-result').textContent='Weather consent and temporary context preferences withdrawn.';
+    } catch (_) {$('context-result').textContent='Could not withdraw context preferences. Check your time zone and try again.';}
+    finally {button.disabled=false;contextSubmit.disabled=false;}
+  });
   $('context-form').addEventListener('submit', async event => {
     event.preventDefault(); const form=event.currentTarget, weather=form.elements.weather.checked;
     const lat=form.elements.latitude.value, lon=form.elements.longitude.value;
     if (weather && (lat === '' || lon === '')) { $('context-result').textContent='Enter both coordinates to request weather.'; return; }
+    const cuisine=form.elements.cuisine.value.trim();
+    if (form.elements.rank.checked && !cuisine) { $('context-result').textContent='Enter a cuisine to use the temporary ranking rule.'; return; }
+    contextSubmit.disabled=true;$('context-withdraw').disabled=true;
     try {
-      const cuisine=form.elements.cuisine.value.trim();
-      if (form.elements.rank.checked && !cuisine) { $('context-result').textContent='Enter a cuisine to use the temporary ranking rule.'; return; }
       const context=await post('context',{timezone_name:form.elements.timezone.value,weather_consent:weather,
         latitude:weather ? Number(lat) : null, longitude:weather ? Number(lon) : null,
         ranking_rules:form.elements.rank.checked ? [{trigger:form.elements.trigger.value,cuisine}] : []});
@@ -2304,6 +2320,7 @@ function providerLabel(provider) {
         license.target='_blank';license.rel='noopener noreferrer';$('context-result').append(license);
       }
     } catch (error) { $('context-result').textContent='Context is unavailable. You can continue ordering.'; }
+    finally {contextSubmit.disabled=false;$('context-withdraw').disabled=false;}
   });
   let groupState=null, groupScope=null, groupInviteId=null;
   let invitationStorage=null;
@@ -2900,17 +2917,20 @@ function providerLabel(provider) {
       groupTrackingStatus.textContent='Tracking paused. Select Track this order to resume.';
     stopGroupTracking();groupTrackingStatus=status;const generation=groupTrackingGeneration;
     const active=()=>generation===groupTrackingGeneration && scope===currentCartScope && status.isConnected;
-    const update=value=>{if(!active() || typeof value!=='string')return;
-      status.textContent=`Simulated order: ${value}. No payment or delivery.`;onStatus(value);
-      if(['CANCELLED','DELIVERED'].includes(value))stopGroupTracking();};
-    const poll=async()=>{if(!active())return;try{const response=await fetch(url,{cache:'no-store'});
-      if(!response.ok)throw Error();update(extract(await response.json()));
-    }catch(_){if(active())status.textContent='Group status unavailable. Checking again shortly.';}
-      if(active())groupTrackingTimer=setTimeout(poll,10000);};
+    let requestSequence=0;
+    const refresh=async()=>{if(!active())return;const sequence=++requestSequence;try{
+      const response=await fetch(url,{cache:'no-store'});if(!response.ok)throw Error();
+      const result=await response.json(), value=extract(result);
+      if(!active() || sequence!==requestSequence || typeof value!=='string')return;
+      status.textContent=`Simulated order: ${value}. No payment or delivery.`;onStatus(result);
+      if(['CANCELLED','DELIVERED'].includes(value))stopGroupTracking();
+    }catch(_){if(active() && sequence===requestSequence)status.textContent='Group status unavailable. Checking again shortly.';}};
+    const poll=async()=>{await refresh();if(active()){clearTimeout(groupTrackingTimer);groupTrackingTimer=setTimeout(poll,10000);}};
     if(typeof EventSource==='undefined'){poll();return;}
     groupTrackingStream=new EventSource(url+'/events');
     groupTrackingStream.addEventListener('status',event=>{if(!active()){if(generation===groupTrackingGeneration)stopGroupTracking();return;}try{
-      const value=JSON.parse(event.data);clearTimeout(groupTrackingTimer);groupTrackingTimer=null;update(value.state);
+      const value=JSON.parse(event.data);if(typeof value.state!=='string')throw Error();
+      clearTimeout(groupTrackingTimer);groupTrackingTimer=null;void poll();
     }catch(_){if(active())status.textContent='Group status unavailable.';}});
     groupTrackingStream.onerror=()=>{if(!active()){if(generation===groupTrackingGeneration)stopGroupTracking();return;}
       if(!groupTrackingTimer){status.textContent='Live updates unavailable. Checking status automatically.';poll();}};
@@ -2927,7 +2947,7 @@ function providerLabel(provider) {
     const response=await fetch(`/api/genie/groups/${encodeURIComponent(groupId)}/orders`,{cache:'no-store'});if(!response.ok)throw Error('Group orders unavailable.');
     const data=await response.json();if(!data.orders.length)root.append(node('p','No committed group order is available.','fine'));
     for(const entry of data.orders){if(entry.status!=='COMMITTED'){root.append(node('p','An order needs reconciliation.','fine'));continue;}
-      const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const scope=currentCartScope,url=`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`;const tracked=await fetch(url,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();if(scope!==currentCartScope)return;const localEvent={pending:'Local order history update pending.',recorded:'Local order history recorded.',intervention_required:'Local order history needs attention.',unknown:'Local order history unavailable.'}[info.local_lifecycle_event]||'Local order history unavailable.';const panel=node('div'),status=node('p',`Simulated order: ${info.state}. No payment or delivery.`);status.setAttribute('role','status');panel.append(status,node('p',localEvent,'fine'));const partRows=[];for(const part of (info.restaurant_orders||[])){const row=node('p',`Restaurant ${part.restaurant_id}: ${part.state}, subtotal ${money(part.subtotal_paise)}. Simulated.`, 'fine');panel.append(row);partRows.push({row,part});}root.append(panel);watchGroupOrder(url,status,scope,value=>value.state,state=>{for(const {row,part} of partRows)row.textContent=`Restaurant ${part.restaurant_id}: ${state}, subtotal ${money(part.subtotal_paise)}. Simulated.`;});}catch(_){announce('Group order status unavailable.');}};root.append(button);}
+      const button=node('button','Track simulated group order','secondary');button.type='button';button.onclick=async()=>{try{const scope=currentCartScope,url=`/api/genie/groups/${encodeURIComponent(groupId)}/orders/${encodeURIComponent(entry.order_id)}`;const tracked=await fetch(url,{cache:'no-store'});if(!tracked.ok)throw Error();const info=await tracked.json();if(scope!==currentCartScope)return;const localEvent={pending:'Local order history update pending.',recorded:'Local order history recorded.',intervention_required:'Local order history needs attention.',unknown:'Local order history unavailable.'}[info.local_lifecycle_event]||'Local order history unavailable.';const panel=node('div'),status=node('p',`Simulated order: ${info.state}. No payment or delivery.`);status.setAttribute('role','status');panel.append(status,node('p',localEvent,'fine'));const parts=node('div');panel.append(parts);const renderParts=order=>{parts.replaceChildren();for(const part of (order.restaurant_orders||[]))parts.append(node('p',`Restaurant ${part.restaurant_id}: ${part.state}, subtotal ${money(part.subtotal_paise)}. Simulated.`, 'fine'));};renderParts(info);root.append(panel);watchGroupOrder(url,status,scope,value=>value.state,renderParts);}catch(_){announce('Group order status unavailable.');}};root.append(button);}
   }catch(error){announce(error.message||'Group order status unavailable.');}};
   const fractionalOrders=node('button','Check shared orders','secondary');fractionalOrders.type='button';
   $('group-orders').insertAdjacentElement('afterend',fractionalOrders);
@@ -2944,8 +2964,9 @@ function providerLabel(provider) {
       const value=await response.json();if(scope!==currentCartScope)return;
       const status=node('p',`Simulated order: ${value.order.state}. No payment or delivery.`,'fine');status.setAttribute('role','status');
       root.append(status,node('p','Historical receipt is unsigned; current menu facts are not checked.','fine'));
+      const parts=node('div');root.append(parts);const renderParts=result=>{parts.replaceChildren();for(const part of (result.order.restaurant_orders||[]))parts.append(node('p',`Restaurant ${part.restaurant_id}: ${part.state}, subtotal ${money(part.subtotal_paise)}. Simulated.`, 'fine'));};renderParts(value);
       const track=node('button','Track this order','secondary');track.type='button';
-      track.onclick=()=>watchGroupOrder('/api/genie/'+base+'/'+encodeURIComponent(id),status,scope,result=>result.order.state);
+      track.onclick=()=>watchGroupOrder('/api/genie/'+base+'/'+encodeURIComponent(id),status,scope,result=>result.order.state,renderParts);
       root.append(track);track.onclick();
       for(const item of (value.my_items||[]))root.append(node('p',`${item.quantity} × ${groupDishLabel(item.dish_id)} · ${money(item.subtotal_paise)}`,'fine'));
       for(const share of (value.my_shared_shares||[]))root.append(node('p',`${groupDishLabel(share.dish_id)} · ${share.purchased_quantity} purchased · your declared shared weight ${share.weight} of ${share.total_weight}; cost ${money(share.cost_paise)}${share.locked_by_me?' · locked by you':''}. Not a nutritional serving size.`,'fine'));

@@ -1433,6 +1433,16 @@ def set_session(response, request, uid, token, profile, *, expiry=None):
                'approval':'NO_PENDING_PREVIEW', 'lock':asyncio.Lock(), 'order_id':None}
     if expiry is not None:
         session['expires_at'] = expiry
+        if os.environ.get('TWIGGY_STORAGE_BACKEND','sqlite').strip().lower() == 'sqlite':
+            try:
+                from backend import chat_continuation
+                restored = chat_continuation.load(DB, uid)
+                session['history'] = restored['history']
+                session['_continuation_revision'] = restored['revision']
+                session['_restored_conversation'] = restored['restored']
+            except Exception:
+                # A failed context read never restores execution authority.
+                diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
     SESSIONS[sid] = session
     response.set_cookie('twiggy_session', sid, httponly=True, samesite='strict',
                         secure=request.url.scheme == 'https', path='/',
@@ -4124,9 +4134,18 @@ async def apply_quantity_edit(mcp, pending, item):
             '_cart_event':confirmed_cart_event(result)}
 
 
-async def model_tool(mcp, name, raw_arguments, message, seen_mutations):
+async def model_tool(mcp, name, raw_arguments, message, seen_mutations, *, restored_context=False):
     try:
-        args = json.loads(raw_arguments)
+        if restored_context and name == 'add_to_cart':
+            return {'status':'CLARIFY', 'message':'The earlier conversation cannot authorize a cart change. Review the request, or type /new to start a fresh conversation.'}
+        def unique_fields(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError('Duplicate tool argument')
+                result[key] = value
+            return result
+        args = json.loads(raw_arguments, object_pairs_hook=unique_fields)
         if not isinstance(args, dict):
             return {'status': 'REJECTED', 'message': 'Invalid tool arguments.'}
         # Negated mutations must never become model-authorized writes. Mixed
@@ -4168,6 +4187,12 @@ async def model_tool(mcp, name, raw_arguments, message, seen_mutations):
         if name in {'search_restaurants', 'add_to_cart'} and re.search(r'(?i)\b(?:spicy|mild|spice\s+(?:level|levels))\b', message):
             return {'status':'CLARIFY', 'message':'What listed spice range from 1 to 5 would you like for this order? Some dishes may not have a listed level.'}
         intent = quantity_edit_intent(message) if name == 'add_to_cart' else None
+        # A provider cannot turn an ordinary addition into a removal,
+        # replacement or absolute edit. Those effects require independently
+        # established quantity intent or the customer-reviewed proposal path.
+        if name == 'add_to_cart' and (args.get('replace_dish_id') is not None or
+                (args.get('operation', 'add') != 'add' and intent is None)):
+            return {'status':'CLARIFY','message':'Please review the requested cart change before it is applied. Nothing changed.'}
         if name == 'add_to_cart' and not intent and not re.search(r'(?i)\b(add|order|put|make|swap|replace|remove|change|set|take)\b', message):
             result = {'status':'REJECTED','message':'Cart changes require a clear request from the user.'}
         elif name == 'add_to_cart':
@@ -4390,7 +4415,7 @@ async def openai_turn(message, s, mcp):
                     return
                 yield ('tool_started', {'label':LABELS.get(name,'Checking your request')})
                 try:
-                    result = await model_tool(mcp, name, item.get('arguments', '{}'), message, seen_mutations)
+                    result = await model_tool(mcp, name, item.get('arguments', '{}'), message, seen_mutations, restored_context=s.get('_restored_conversation',False))
                 except CartUpdateUnconfirmed:
                     for update in unconfirmed_cart_events():
                         yield update
@@ -5075,7 +5100,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 mutation_marker = MUTATION_TRACE.set(mutation)
                 if name in names:
                     try:
-                        result = await model_tool(mcp, name, function['arguments'], message, seen_mutations)
+                        result = await model_tool(mcp, name, function['arguments'], message, seen_mutations, restored_context=s.get('_restored_conversation',False))
                     except CartUpdateUnconfirmed:
                         for update in unconfirmed_cart_events():
                             yield update
@@ -5152,6 +5177,37 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
             if s['approval'] in {'PLACEMENT_UNKNOWN', 'PLACING_ORDER'}:
                 yield event('error', {'message':'The last placement outcome is unknown. Check its status before continuing.'})
                 yield event('done', {})
+                return
+            if body.message.strip().casefold() == '/new':
+                if '_continuation_revision' in s:
+                    try:
+                        from backend import chat_continuation
+                        s['_continuation_revision'] = chat_continuation.reset(DB, s['uid'], s['_continuation_revision'])
+                    except Exception:
+                        yield event('error', {'message':'Could not reset the saved conversation. Please try again.'})
+                        yield event('done', {})
+                        return
+                # Invalidate all live proposal scopes as well as transient UI
+                # references; a reset must never preserve an approval capability.
+                try:
+                    proposals.advance_scope(DB, s['uid'], twiggy_session)
+                except Exception:
+                    yield event('error', {'message':'Could not reset the conversation scope. Please try again.'})
+                    yield event('done', {})
+                    return
+                s['history'] = []
+                s['_restored_conversation'] = False
+                s['proposal_ids'] = set()
+                s.pop('meal_operation_review', None)
+                s.pop('multilingual_review', None)
+                s.pop('pending_budget', None)
+                s.pop('pending_quantity', None)
+                s.pop('food_continuation', None)
+                s.pop('spice_pending', None)
+                s.pop('recommendation_context', None)
+                clear_pending(s)
+                yield event('text', {'text':'Started a fresh conversation. Your cart and saved restrictions are unchanged.'})
+                yield event('done', {'provider':'application','mcp_calls':0})
                 return
             s['_chat_turn']=s.get('_chat_turn',0)+1
             if s.get('multilingual_review',{}).get('chat'):
@@ -5607,6 +5663,10 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
         execution.journal_path=DB
         execution.journal_session=twiggy_session
         token=workflow_context.CURRENT.set(execution)
+        continuation_fingerprint = None
+        if '_continuation_revision' in s:
+            try: continuation_fingerprint = proposals.clarification_fingerprint(DB, s['uid'])
+            except Exception: pass
         try:
             # Publish only an already-persisted cancellation target. A client
             # can stop future admissions while an already dispatched call may
@@ -5622,5 +5682,14 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
         finally:
             try:execution.finish_journal()
             except Exception:diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
+            if '_continuation_revision' in s and s.get('history') and continuation_fingerprint is not None:
+                try:
+                    from backend import chat_continuation
+                    s['_continuation_revision'] = chat_continuation.save(DB, s['uid'], s['_continuation_revision'], s['history'], expected_fingerprint=continuation_fingerprint)
+                except Exception:
+                    # A concurrent state or revision change makes retained
+                    # conversational context non-authoritative in this session.
+                    s['_restored_conversation'] = True
+                    diagnostics.emit({'event':'local_application_failure','classification':'local_integration_failure'})
             workflow_context.CURRENT.reset(token)
     return StreamingResponse(execution_stream(), media_type='text/event-stream', headers={'Cache-Control':'no-store', 'X-Accel-Buffering':'no'})

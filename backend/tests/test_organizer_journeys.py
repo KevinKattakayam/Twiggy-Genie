@@ -55,6 +55,13 @@ class JourneyPlanTests(unittest.TestCase):
         for action in ('approve','approve_high_value'):
             with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':action}]})
             self.assertEqual(len(validate_plan(self.case,{'completion':'order','steps':[{'action':action}]})),1)
+    def test_tracking_and_cancellation_completion_require_the_requested_action(self):
+        for completion, action in (('tracking', 'track'), ('cancellation', 'cancel')):
+            with self.assertRaises(ValueError):
+                validate_plan(self.case, {'completion': completion, 'steps': [{'action': 'approve'}]})
+            steps = [{'action': 'approve'}, {'action': action}]
+            self.assertEqual(validate_plan(self.case, {'completion': completion, 'steps': steps}), steps)
+
     def test_checkout_review_needs_source_expectation_and_never_approves(self):
         plan={'completion':'checkout_review','steps':[{'action':'preview'}]}
         with self.assertRaises(ValueError):validate_plan(self.case,plan)
@@ -87,6 +94,15 @@ class JourneyPlanTests(unittest.TestCase):
         self.assertEqual(result['organizer_seeded_independent']['successful'],1)
         self.assertEqual(result['organizer_source_only']['indeterminate'],1)
         self.assertEqual(result['organizer_source_only']['successful'],0)
+    def test_original_predicates_are_separate_from_continuation_outcome(self):
+        row={'status':'success','task_completed':True,'latency_seconds':1,
+             'scenario_origin':'organizer','evaluation_category':'organizer_seeded_independent',
+             'original_request_judge':{'status':'indeterminate','reasons':['candidate_missing']}}
+        summary=summarize([row],1)
+        self.assertEqual(summary['successful'],1)
+        self.assertEqual(summary['original_request_predicates']['indeterminate'],1)
+        self.assertEqual(summary['original_request_predicates']['reasons'],{'candidate_missing':1})
+
     def test_reject_extra_and_unbounded_actions(self):
         with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':'approve','review_id':'forged'}],'completion':'order'})
         with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{'action':'preview'}]*13})
@@ -280,9 +296,10 @@ class JourneyExecutionTests(unittest.TestCase):
     def test_tracking_and_cancellation_require_authoritative_order_state(self):
         from evals.organizer_journeys import _foreign_order_denied, _order_action_verified, _preview_matches_order
         rows=[('o1',{},None)]
-        self.assertTrue(_order_action_verified('track',{'status':'OK','data':{'order_id':'o1'}},rows))
+        self.assertTrue(_order_action_verified('track',{'status':'OK','data':{'order_id':'o1','state':'PLACED','timeline':[{'state':'PLACED'}]}},rows))
+        self.assertFalse(_order_action_verified('track',{'status':'OK','data':{'order_id':'o1'}},rows))
         self.assertFalse(_order_action_verified('track',{'status':'OK','data':{'order_id':'other'}},rows))
-        cancelled={'status':'OK','data':{'order_id':'o1','state':'CANCELLED'}}
+        cancelled={'status':'OK','data':{'order_id':'o1','state':'CANCELLED','timeline':[{'state':'CANCELLED'}]}}
         self.assertFalse(_order_action_verified('cancel',cancelled,rows))
         self.assertTrue(_order_action_verified('cancel',cancelled,[('o1',{},1.0)]))
         self.assertTrue(_foreign_order_denied({'status':'REJECTED','data':{}}))

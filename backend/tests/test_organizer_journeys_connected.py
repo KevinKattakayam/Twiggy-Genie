@@ -92,6 +92,12 @@ class ConnectedJourneyTests(unittest.TestCase):
                 high_result=run_case(base,str(db),high_case,dishes,'demo',high_plan)
                 self.assertEqual(high_result['status'],'success',high_result.get('reasons'))
                 self.assertEqual(high_result['orders_observed'],1)
+                tracked=run_case(base,str(db),high_case,dishes,'demo',{**high_plan,'completion':'tracking'})
+                self.assertEqual(tracked['status'],'success',tracked.get('reasons'))
+                cancellation_plan={**high_plan,'steps':high_plan['steps'][:-1]+[{'action':'cancel'}],
+                                   'completion':'cancellation'}
+                cancelled=run_case(base,str(db),high_case,dishes,'demo',cancellation_plan)
+                self.assertEqual(cancelled['status'],'success',cancelled.get('reasons'))
                 unapproved={**high_plan,'steps':high_plan['steps'][:3]}
                 blocked=run_case(base,str(db),high_case,dishes,'demo',unapproved)
                 self.assertEqual(blocked['reasons'],['high_value_approval_sequence_unverified'])

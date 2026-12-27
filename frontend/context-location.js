@@ -20,5 +20,13 @@
       } catch (_) { reject(Error('Location unavailable.')); }
     });
   }
-  return {approximate};
+  // The browser supplies a location-specific IANA zone without disclosing coordinates.
+  // An empty result leaves the field editable when the browser cannot determine it.
+  function localTimezone(intl) {
+    try {
+      const value=intl?.DateTimeFormat?.().resolvedOptions().timeZone;
+      return typeof value === 'string' && value.length <= 80 ? value : '';
+    } catch (_) { return ''; }
+  }
+  return {approximate, localTimezone};
 });

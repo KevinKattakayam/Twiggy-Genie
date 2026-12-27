@@ -322,6 +322,17 @@ class GenieGuardTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('spice range from 1 to 5', result['message'])
             call.assert_not_awaited()
 
+    async def test_provider_cannot_change_operation_or_hide_duplicate_arguments(self):
+        with patch.object(genie, 'call', AsyncMock()) as call:
+            for raw in (
+                '{"dish_id":"d4","operation":"remove"}',
+                '{"dish_id":"d4","operation":"replace","replace_dish_id":"d5"}',
+                '{"dish_id":"d4","operation":"add","operation":"remove"}',
+            ):
+                result = await genie.model_tool(None, 'add_to_cart', raw, 'Add the dish', set())
+                self.assertIn(result['status'], {'CLARIFY', 'REJECTED'})
+            call.assert_not_awaited()
+
     async def test_model_cannot_invoke_cart_recovery_fence(self):
         with patch.object(genie, 'call', AsyncMock()) as call:
             result = await genie.execute_tool(None, 'add_to_cart', {'dish_id':'', 'operation':'fence'})
