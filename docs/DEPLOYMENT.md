@@ -57,6 +57,25 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 python -m unittest backend.tests.te
 
 ## Repeatable local setup
 
+To prepare an update without changing the running service, stage a reviewed
+source tree and create a private database backup using new destination paths:
+
+```sh
+python -m tools.stage_release --source /srv/twiggy/candidate \
+  --destination /var/lib/twiggy/releases/RELEASE_ID \
+  --database /var/lib/twiggy/twiggy.sqlite3 \
+  --backup /var/lib/twiggy/backups/RELEASE_ID.sqlite3 \
+  --manifest-sha256 EXPECTED_MANIFEST_SHA256
+```
+
+Run staging as the service user with private release and backup directories.
+The command verifies the manifest and all staged files, rejects existing paths,
+and checks backup integrity. It does not activate the candidate. Validate its
+dependencies, migrations and workflows on a separate restored copy first.
+Retain the running source tree and backup. A rollback after database migrations
+requires checking old-source schema compatibility. Restoring the backup can
+discard later transactions and requires a separate recovery decision.
+
 For an organizer-backed deployment, initialize a new private persistent database
 and an audit file outside the source tree. The listed availability policy treats
 listed dishes as available in the simulator. Keep both files private.
