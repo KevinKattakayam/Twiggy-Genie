@@ -53,7 +53,7 @@ def _snapshot(catalog,participants,selection):
 
 def _capture(db,uid,group_id,revision,*,now=None):
     group=groups._group(db,uid,group_id,revision,host=True)
-    row=db.execute('SELECT selection_id,review_id,group_revision,quote_json FROM group_fractional_selections_v1 WHERE group_id=?',(group_id,)).fetchone()
+    row=db.execute('SELECT selection_id,review_id,group_revision,quote_json FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone()
     if not row or row[2]!=revision:raise groups.GroupConflict('Shared selection needs review.')
     review=db.execute("SELECT state,expires_at FROM group_shared_reviews_v1 WHERE review_id=? AND group_id=?",(row[1],group_id)).fetchone()
     if not review or review[0]!='PREPARED' or (time.time() if now is None else now)>=review[1]:raise groups.GroupConflict('Shared approvals expired. Request a new review.')

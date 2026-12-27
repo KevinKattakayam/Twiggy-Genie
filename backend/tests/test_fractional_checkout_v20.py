@@ -58,6 +58,49 @@ class FractionalCheckoutTests(unittest.TestCase):
         with connect(self.db) as db:db.execute('UPDATE users SET allergens=? WHERE id=2',('["milk"]',))
         with self.assertRaises(groups.GroupConflict):checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,review['checkout_id'],'order')
         with connect(self.db) as db:self.assertEqual(db.execute('select count(*) from orders').fetchone()[0],0)
+    def test_retire_selection_after_preview_then_make_a_new_selection(self):
+        original=self.selection();preview=self.preview()
+        revision=groups.inspect(self.db,1,self.gid)['revision']
+        removed=shared.remove_fractional(self.db,1,self.gid,revision,original['selection_id'],bearer_digest=self.digests[1])
+        self.assertEqual(removed['status'],'REMOVED')
+        self.assertEqual(shared.inspect_fractional(self.db,1,self.gid,bearer_digest=self.digests[1])['status'],'NONE')
+        with self.assertRaises(groups.GroupConflict):
+            checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,preview['checkout_id'],'order')
+        self.assertEqual(checkout.resolve(self.db,1,self.gid,preview['checkout_id'],bearer_digest=self.digests[1])['status'],'NOT_COMMITTED')
+        replacement=self.selection();self.assertNotEqual(replacement['selection_id'],original['selection_id'])
+        fresh=self.preview()
+        result=checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,fresh['checkout_id'],'order')
+        self.assertEqual(result['status'],'COMMITTED')
+        with connect(self.db) as db:
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(),[])
+            self.assertEqual(db.execute('SELECT count(*) FROM group_fractional_selections_v1').fetchone()[0],2)
+            self.assertEqual(db.execute('SELECT count(*) FROM orders').fetchone()[0],1)
+    def test_retirement_migration_preserves_existing_checkout_evidence(self):
+        import sqlite3
+        from pathlib import Path
+        migration_dir=Path(__file__).resolve().parents[1]/'migrations'
+        db=sqlite3.connect(':memory:');db.execute('PRAGMA foreign_keys=ON')
+        try:
+            db.executescript('''CREATE TABLE collaborative_groups_v1(group_id TEXT PRIMARY KEY);
+                CREATE TABLE group_shared_reviews_v1(review_id TEXT PRIMARY KEY);
+                CREATE TABLE users(id INTEGER PRIMARY KEY);
+                CREATE TABLE confirmations(token_hash TEXT PRIMARY KEY);
+                CREATE TABLE orders(id TEXT PRIMARY KEY);''')
+            db.executescript((migration_dir/'042_fractional_group_selections.sql').read_text())
+            db.executescript((migration_dir/'044_fractional_checkout.sql').read_text())
+            db.executescript("INSERT INTO collaborative_groups_v1 VALUES('g'); INSERT INTO group_shared_reviews_v1 VALUES('r'); INSERT INTO users VALUES(1); INSERT INTO confirmations VALUES('c');")
+            db.execute('INSERT INTO group_fractional_selections_v1 VALUES(?,?,?,?,?,?)',('s','g','r',3,'{}',1))
+            db.execute('INSERT INTO group_fractional_checkouts_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',('x','g','s',1,3,'{}','{}','digest','null','session','bearer','c','FENCED',0,None,1))
+            db.commit();db.execute('BEGIN IMMEDIATE')
+            statement=''
+            for line in (migration_dir/'045_shared_selection_retirement.sql').read_text().splitlines(keepends=True):
+                statement+=line
+                if sqlite3.complete_statement(statement):db.execute(statement);statement=''
+            db.commit()
+            self.assertEqual(db.execute('SELECT selection_id,state,evidence_sha256 FROM group_fractional_checkouts_v1').fetchone(),('s','FENCED','digest'))
+            self.assertEqual(db.execute('SELECT active FROM group_fractional_selections_v1').fetchone(),(1,))
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(),[])
+        finally:db.close()
     def test_personal_item_same_as_shared_is_counted_once_per_purchase(self):
         state=groups.inspect(self.db,1,self.gid)
         groups.select(self.db,1,self.gid,state['revision'],state['selection_revision'],[{'dish_id':'d4','quantity':1,'locked':True}])

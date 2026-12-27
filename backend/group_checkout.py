@@ -49,7 +49,7 @@ def _bindings(db,uid,group_id,revision):
 
 def _current(db,uid,group_id,revision):
     group=groups._group(db,uid,group_id,revision,host=True)
-    if db.execute('SELECT 1 FROM group_fractional_selections_v1 WHERE group_id=?',(group_id,)).fetchone():
+    if db.execute('SELECT 1 FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone():
         raise groups.GroupConflict('A fractional shared selection needs its own checkout or explicit removal.')
     members=db.execute('SELECT user_id,member_id FROM collaborative_members_v1 WHERE group_id=? ORDER BY member_id',(group_id,)).fetchall()
     slots=[];assignment=[]

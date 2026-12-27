@@ -301,7 +301,7 @@ def apply_fractional(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
         groups._id(review_id)
-        prior=db.execute('SELECT selection_id,review_id,group_revision,quote_json FROM group_fractional_selections_v1 WHERE group_id=?',(group_id,)).fetchone()
+        prior=db.execute('SELECT selection_id,review_id,group_revision,quote_json FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone()
         if prior:
             group=groups._group(db,uid,group_id,host=True)
             if prior[1]!=review_id:raise groups.GroupConflict('Remove the active shared selection before applying another.')
@@ -325,7 +325,7 @@ def apply_fractional(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
         if refreshed.get('status')!='VERIFIED_QUOTE' or any(refreshed.get(k)!=payload.get(k) for k in fields):
             raise groups.GroupConflict('The shared selection changed. Review again.')
         selection=secrets.token_urlsafe(24)
-        db.execute('INSERT INTO group_fractional_selections_v1 VALUES(?,?,?,?,?,?)',
+        db.execute('INSERT INTO group_fractional_selections_v1(selection_id,group_id,review_id,group_revision,quote_json,created_at) VALUES(?,?,?,?,?,?)',
                    (selection,group_id,review_id,newrev,json.dumps(refreshed,sort_keys=True,separators=(',',':'),ensure_ascii=False),stamp))
         return {'status':'APPLIED','selection_id':selection,'group_revision':newrev,'replayed':False,
                 'checkout_supported':True,'checkout_authorization':'NOT_GRANTED'}
@@ -337,7 +337,7 @@ def inspect_fractional(path,uid,group_id,*,bearer_digest=None):
         db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
         group=groups._group(db,uid,group_id)
         member=db.execute('SELECT member_id FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',(group_id,uid)).fetchone()
-        row=db.execute('SELECT selection_id,group_revision,quote_json,review_id FROM group_fractional_selections_v1 WHERE group_id=?',(group_id,)).fetchone()
+        row=db.execute('SELECT selection_id,group_revision,quote_json,review_id FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone()
         if not row:return {'status':'NONE'}
         try:
             payload=json.loads(row[2])
@@ -358,7 +358,7 @@ def remove_fractional(path,uid,group_id,expected_revision,selection_id,*,bearer_
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
         groups._group(db,uid,group_id,expected_revision,host=True);groups._id(selection_id)
-        if db.execute('DELETE FROM group_fractional_selections_v1 WHERE group_id=? AND selection_id=?',(group_id,selection_id)).rowcount!=1:
+        if db.execute('UPDATE group_fractional_selections_v1 SET active=0 WHERE group_id=? AND selection_id=? AND active=1',(group_id,selection_id)).rowcount!=1:
             raise groups.GroupConflict('Shared selection is unavailable.')
         db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
         return {'status':'REMOVED','group_revision':expected_revision+1,'checkout_authorization':'NOT_GRANTED'}
