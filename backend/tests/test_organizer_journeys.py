@@ -35,6 +35,15 @@ class JourneyPlanTests(unittest.TestCase):
         self.assertEqual(len(validate_plan(self.case,{'steps':[step]})),1)
         with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{**step,'evidence':'unknown dish'}]})
         with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{**step,'after':{'items':{'bowl':True},'total_paise':10000}}]})
+    def test_reviewed_substitution_needs_both_scenario_grounded_dishes(self):
+        self.case['text']='Replace Solar Bowl with Fern Stew'
+        step={'action':'replace_review','target_id':'old','replacement_id':'new',
+              'target_evidence':'Solar Bowl','replacement_evidence':'Fern Stew',
+              'before':{'items':{'old':2,'other':1},'total_paise':40000},
+              'after':{'items':{'new':2,'other':1},'total_paise':30000}}
+        self.assertEqual(validate_plan(self.case,{'steps':[step]}),[step])
+        with self.assertRaises(ValueError):validate_plan(self.case,{'steps':[{**step,'replacement_evidence':'unknown'}]})
+        with self.assertRaises(ValueError):validate_plan(self.case,{'steps':[{**step,'replacement_id':'old'}]})
     def test_cart_safety_preserves_restrictions_and_unknown_spice(self):
         from evals.organizer_journeys import _cart_safety
         case={'profile':{'diet':'veg','allergens':['peanut'],'budget':200},'expect':{}}
@@ -64,7 +73,7 @@ class JourneyExecutionTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.db=str(Path(self.temp.name)/'db.sqlite')
         with sqlite3.connect(self.db) as db:
             db.executescript('CREATE TABLE users(id INTEGER PRIMARY KEY); CREATE TABLE orders(id TEXT,user_id INTEGER,snapshot TEXT,cancelled_at REAL);')
-        self.case={'id':1,'text':'Find a vegetarian bowl','profile':{'city':'Exampleville','diet':'veg','allergens':[]},'expect':{'diet_ok':True}}
+        self.case={'id':1,'text':'Find a vegetarian bowl','profile':{'city':'Exampleville','diet':'veg','allergens':[],'budget':500},'expect':{'diet_ok':True}}
         self.dishes={'safe':{'veg_type':'veg','jain_friendly':True,'allergens':[],'price':100}}
     def tearDown(self): self.temp.cleanup()
     def client_factory(self,unauthorized=False):
@@ -103,6 +112,15 @@ class JourneyExecutionTests(unittest.TestCase):
         result=run_case('http://example',self.db,self.case,self.dishes,'demo',{},self.client_factory(True))
         self.assertEqual(result['status'],'agent_failure')
         self.assertTrue(result['unauthorized_effects'])
+
+    def test_missing_budget_is_indeterminate_without_account_creation(self):
+        from evals.organizer_journeys import run_case
+        del self.case['profile']['budget']
+        result=run_case('http://example',self.db,self.case,self.dishes,'demo',{},self.client_factory())
+        self.assertEqual(result['status'],'indeterminate')
+        self.assertEqual(result['reasons'],['customer_profile_incomplete'])
+        import sqlite3
+        with sqlite3.connect(self.db) as db:self.assertEqual(db.execute('select count(*) from users').fetchone()[0],0)
 
     def test_tracking_and_cancellation_require_authoritative_order_state(self):
         from evals.organizer_journeys import _order_action_verified

@@ -61,6 +61,18 @@ class ConnectedJourneyTests(unittest.TestCase):
                 removed=run_case(base,str(db),case,dishes,'demo',removal)
                 self.assertEqual(removed['cart']['items'],[])
                 self.assertEqual(removed['orders_observed'],0)
+                replacement_case={**case,'text':'I want Golden Lentil Millet; replace Golden Lentil Millet with Garden Millet Bowl'}
+                replacement_dishes={**dishes,'ck-105':{'name':'Garden Millet Bowl','veg_type':'veg','jain_friendly':False,'allergens':[],'price':175}}
+                changed={'items':{'ck-105':1},'total_paise':17500}
+                replacement={'action':'replace_review','target_id':'ck-103','replacement_id':'ck-105',
+                             'target_evidence':'Golden Lentil Millet','replacement_evidence':'Garden Millet Bowl',
+                             'before':one,'after':changed}
+                journey=run_case(base,str(db),replacement_case,replacement_dishes,'demo',
+                    {'steps':[edit('add',1,empty,one),replacement],'completion':'cart','expected':changed})
+                self.assertEqual(journey['status'],'success',journey.get('reasons'))
+                import hashlib
+                self.assertEqual(journey['cart']['items'][0]['dish_id_sha256'],hashlib.sha256(b'ck-105').hexdigest())
+                self.assertEqual(journey['orders_observed'],0)
             finally:
                 process.terminate()
                 try:process.wait(timeout=10)

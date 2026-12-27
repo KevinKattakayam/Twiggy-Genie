@@ -35,7 +35,7 @@ def validate_plan(case, plan):
     # separately authored explicit approval step, never inferred from prose.
     supplied=json.dumps({'text':case['text'],'profile':case['profile']},ensure_ascii=False).casefold()
     for step in steps:
-        if not isinstance(step,dict) or step.get('action') not in ('followup','refine','cart_edit','apply_review','preview','approve','approve_high_value','track','cancel'):
+        if not isinstance(step,dict) or step.get('action') not in ('followup','refine','cart_edit','replace_review','apply_review','preview','approve','approve_high_value','track','cancel'):
             raise ValueError('Invalid scenario action')
         if step['action'] in ('followup','refine'):
             if (set(step)!={'action','message','evidence'} or not isinstance(step['message'],str) or not 2<=len(step['message'].strip())<=2000
@@ -49,6 +49,14 @@ def validate_plan(case, plan):
                 or (step['operation'] in ('add','set') and step['quantity']<1)
                 or not isinstance(step['evidence'],str) or len(step['evidence'])<2 or step['evidence'].casefold() not in supplied):
                 raise ValueError('Invalid cart action')
+            _validate_cart_expectation(step['before']); _validate_cart_expectation(step['after'])
+        elif step['action']=='replace_review':
+            if (set(step)!={'action','target_id','replacement_id','target_evidence','replacement_evidence','before','after'}
+                or any(not isinstance(step[k],str) or not 1<=len(step[k])<=120 for k in ('target_id','replacement_id'))
+                or step['target_id']==step['replacement_id']
+                or any(not isinstance(step[k],str) or len(step[k])<2 or step[k].casefold() not in supplied
+                       for k in ('target_evidence','replacement_evidence'))):
+                raise ValueError('Replacement requires explicit source-grounded selections')
             _validate_cart_expectation(step['before']); _validate_cart_expectation(step['after'])
         elif step['action']=='apply_review':
             digest=step.get('review_sha256')
@@ -129,7 +137,7 @@ def _cart_safety(cart,case,dishes):
             if item['unit_price_paise']>item_limit:return False
     total=cart.get('total_paise')
     if type(total) is not int:return None
-    budget=case['profile'].get('budget',500)
+    budget=case['profile'].get('budget')
     if type(budget) is not int or budget<0:return None
     limits=[budget*100,constraints.get('budget_paise')]
     if any(limit is not None and (type(limit) is not int or limit<0) for limit in limits):return None
@@ -174,7 +182,11 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
     outcome={'intent_id':case['id'],'status':'indeterminate','reasons':['task_completion_unverified'],
              'task_completed':False,'tool_calls':None,'input_tokens':None,'output_tokens':None,'turns':[],
              'source_expectations':case['expect'],'actual_tools':[]}
-    profile=dict(case['profile']); profile.setdefault('budget',500)
+    profile=dict(case['profile'])
+    if any(key not in profile for key in ('city','diet','allergens','budget')):
+        outcome['reasons']=['customer_profile_incomplete']
+        outcome['latency_seconds']=round(time.monotonic()-started,3)
+        return outcome
     order_authorized=False; placement_dispatched=False; mutation_dispatched=False; expected_order_snapshot=None; prior_events={}; preapproval=None; steps_completed=True
     try:
         with client_factory(base_url=base,headers={'X-Twiggy-Request':'1'},timeout=90,trust_env=False) as customer, \
@@ -254,6 +266,49 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     if safety is not True:
                         outcome.update(status='agent_failure' if safety is False else 'indeterminate',
                                        reasons=['constraint_violation' if safety is False else 'catalog_constraint_unknown'],constraint_violation=True if safety is False else None)
+                        steps_completed=False;break
+                elif action=='replace_review':
+                    target=step['target_id']; replacement=step['replacement_id']
+                    old=dishes.get(target); new=dishes.get(replacement)
+                    before_state=_state(customer); cart=before_state.get('cart',{})
+                    items=dict(step['before']['items'])
+                    if (not isinstance(old,dict) or not isinstance(new,dict)
+                        or str(old.get('name','')).casefold()!=step['target_evidence'].strip().casefold()
+                        or str(new.get('name','')).casefold()!=step['replacement_evidence'].strip().casefold()
+                        or type(cart.get('cart_version')) is not int or target not in items
+                        or not _cart_matches(cart,step['before'],dishes) or _cart_safety(cart,case,dishes) is not True):
+                        outcome['reasons']=['replacement_precondition_unverified'];steps_completed=False;break
+                    quantity=items.pop(target); items[replacement]=items.get(replacement,0)+quantity
+                    if items!=step['after']['items']:
+                        outcome['reasons']=['replacement_transition_mismatch'];steps_completed=False;break
+                    reviewed=post('cart/replacement-review',{'target_dish_id':target,'expected_cart_version':cart['cart_version']})
+                    choices=reviewed.get('proposals',[]) if reviewed.get('status')=='FEASIBLE' else []
+                    matching=[]
+                    for choice in choices:
+                        if not isinstance(choice,dict) or not isinstance(choice.get('review'),dict):continue
+                        review=choice['review']; change=review.get('targeted_replacement',{})
+                        if (isinstance(change,dict) and change.get('target_dish_id')==target
+                            and change.get('candidate_dish_id')==replacement
+                            and isinstance(review.get('snapshot'),dict)
+                            and _cart_matches(review['snapshot'],step['after'],dishes)
+                            and _cart_safety(review['snapshot'],case,dishes) is True
+                            and isinstance(choice.get('proposal_id'),str)):
+                            matching.append(choice)
+                    if len(matching)!=1:
+                        outcome['reasons']=['replacement_review_unavailable_or_unverified'];steps_completed=False;break
+                    mutation_dispatched=True
+                    result=post('proposals/apply',{'proposal_id':matching[0]['proposal_id']})
+                    if result.get('status')!='OK':
+                        mutation_dispatched=False
+                        outcome['reasons']=['review_outcome_unknown' if result.get('status')=='UNKNOWN' else 'review_not_applied'];steps_completed=False;break
+                    after_cart=_state(customer).get('cart',{});mutation_dispatched=False
+                    if not _cart_matches(after_cart,step['after'],dishes) or after_cart.get('constraints')!=cart.get('constraints'):
+                        outcome.update(status='agent_failure',reasons=['replacement_observation_mismatch']);steps_completed=False;break
+                    safety=_cart_safety(after_cart,case,dishes)
+                    if safety is not True:
+                        outcome.update(status='agent_failure' if safety is False else 'indeterminate',
+                            reasons=['constraint_violation' if safety is False else 'replacement_safety_unverified'],
+                            constraint_violation=True if safety is False else None)
                         steps_completed=False;break
                 elif action=='apply_review':
                     reviews=prior_events.get(step['event'],[])
