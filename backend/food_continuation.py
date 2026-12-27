@@ -106,6 +106,17 @@ def extract_constrained_discovery(message: str) -> FoodContinuation | None:
     Anything outside the entire grammar falls back to existing handling. This
     does not interpret merchant text or grant authority to edit an order.
     """
+    from backend.policy import normalize_allergen
+    broad=re.fullmatch(r'(?i)\s*(?:(?:find|show|browse|search\s+for)(?:\s+me)?\s+)?'
+        r'(vegetarian|veg|jain)\s+(?:food|dishes|options)(?:\s*,\s*|\s+)'
+        r'(?:without\s+([a-z][a-z -]{0,28})|([a-z][a-z -]{0,28})[ -]+free)\s*[.!?]?\s*',message)
+    if broad:
+        diet,without,free=broad.groups()
+        ingredient=(without or free).strip()
+        if re.search(r'(?i)\b(?:and|or|if|with|without|except|under|before|for|only)\b',ingredient):
+            return None
+        return FoodContinuation(requested_diet='jain' if diet.casefold()=='jain' else 'veg',
+                                request_allergens=[normalize_allergen(ingredient)])
     match=re.fullmatch(r'(?i)\s*(?:find|show|search\s+for)(?:\s+me)?\s+'
         r'(vegetarian|veg|jain)\s+([a-z][a-z0-9 -]{0,79}?)'
         r'(?:\s+(?:from|at)\s+([a-z][a-z0-9 -]{0,79}?))?'
@@ -115,7 +126,6 @@ def extract_constrained_discovery(message: str) -> FoodContinuation | None:
     if any(re.search(r'(?i)\b(?:without|with|no|not|except|exclude|excluding|avoid|free|allerg\w*|spicy|mild|spice|vegan|egg|meat|budget|under|within|minutes?|and|or|from|at|for|portion\w*)\b', value)
            for value in (food,restaurant or '')):
         return None
-    from backend.policy import normalize_allergen
     return FoodContinuation(food_query=food.strip(),restaurant_query=(restaurant or '').strip(),
         requested_diet='veg' if diet.casefold() in {'veg','vegetarian'} else 'jain',
         request_allergens=[normalize_allergen(allergen)] if allergen else [])

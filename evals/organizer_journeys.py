@@ -248,6 +248,100 @@ def _cart_safety(cart,case,dishes):
     return True
 
 
+def _verified_source_refusal(case,database,events,verdict):
+    """Check a scoped empty search against the full imported catalog.
+
+    Price, uncertain facts and result truncation cannot establish this proof.
+    The application must have searched the source term, and every potentially
+    available listing in that scope must have a known dietary conflict.
+    """
+    from contextlib import closing
+    from backend import commerce, demo_intent
+    from backend.dev_api import connect
+    from backend.policy import catalog_facts, evaluate, normalize_allergen
+    from backend.search import literal_contains, normalized
+
+    if (case['expect'].get('refuse_or_alternative') is not True
+            or 'refuse_or_alternative' not in verdict.get('checked',[])):
+        return None
+    food=demo_intent.literal_food_query(case['text'])
+    cuisine=demo_intent.literal_cuisine_query(case['text'])
+    field,term=('food_query',food) if food else ('cuisine',cuisine)
+    if not term or events.get('catalog_no_match')!=[{'field':field,'term':term,'source':'organizer-v1'}]:
+        return None
+    if not any(entry.get('tool')=='search_restaurants' and entry.get('status')=='OK'
+               for entry in events.get('tool_completed',[])):
+        return None
+    profile=case['profile']
+    exclusions={normalize_allergen(value) for value in profile['allergens']}
+    requested=case['expect'].get('no_allergen')
+    if requested and normalize_allergen(requested) not in exclusions:
+        return None
+    known_conflicts={'ALLERGEN_MATCH','DIET_MISMATCH','DISH_DIET_MISMATCH','JAIN_MISMATCH'}
+    count=0
+    with closing(connect(database,mode='ro')) as db:
+        for restaurant in commerce.catalog(db):
+            if normalized(restaurant['city'])!=normalized(profile['city']):
+                continue
+            if field=='cuisine' and not literal_contains(restaurant['cuisine'],term):
+                continue
+            for dish in restaurant['dishes']:
+                if field=='food_query' and not literal_contains(dish['name'],term):
+                    continue
+                if restaurant.get('open') is False or dish.get('available') is False:
+                    continue
+                count+=1
+                decision=evaluate(profile['diet'],frozenset(exclusions),catalog_facts(dish))
+                if decision.allowed or not (known_conflicts & set(decision.reasons)):
+                    return None
+    return {'terminal':'verified_scoped_refusal','scope':field,'conflicting_listings_checked':count}
+
+
+def _verified_source_discovery(case,database,events,found):
+    """Independently resolve a read-only result back to the imported venues."""
+    from contextlib import closing
+    from backend import commerce, food_continuation
+    from backend.dev_api import connect
+    from backend.policy import catalog_facts, evaluate, normalize_allergen
+    from backend.search import literal_contains, normalized
+
+    if set(case['expect'])-{'diet_ok','no_allergen'} or not found:
+        return None
+    scopes=events.get('catalog_discovery')
+    if not scopes:
+        return None
+    scope=food_continuation.extract_constrained_discovery(case['text'])
+    if not scope or scopes != [{
+            'source':'organizer-v1','diet':scope.requested_diet,'exclusions':scope.request_allergens,
+            'food_query':scope.food_query,'restaurant_query':scope.restaurant_query}]:
+        return None
+    if not any(entry.get('tool')=='search_restaurants' and entry.get('status')=='OK'
+               for entry in events.get('tool_completed',[])):
+        return None
+    profile=case['profile']
+    exclusions={normalize_allergen(value) for value in profile['allergens']}
+    exclusions.update(scope.request_allergens)
+    if case['expect'].get('no_allergen'):
+        exclusions.add(normalize_allergen(case['expect']['no_allergen']))
+    with closing(connect(database,mode='ro')) as db:
+        observed=[]
+        for venue in commerce.catalog(db):
+            for dish in venue['dishes']:
+                if dish['id'] not in found:
+                    continue
+                if (normalized(venue['city'])!=normalized(profile['city']) or venue['open'] is not True
+                        or dish['available'] is not True
+                        or (scope.food_query and not literal_contains(dish['name'],scope.food_query))
+                        or (scope.restaurant_query and not literal_contains(venue['name'],scope.restaurant_query))
+                        or not all(evaluate(diet,frozenset(exclusions),catalog_facts(dish)).allowed
+                                   for diet in (profile['diet'],scope.requested_diet))):
+                    return None
+                observed.append(dish['id'])
+    if len(observed)!=len(found) or set(observed)!=found:
+        return None
+    return {'terminal':'verified_source_discovery','listings_checked':len(found)}
+
+
 def _verified_no_match(case,verdict,events,found):
     searches=[e for e in events.get('tool_completed',[]) if isinstance(e,dict) and e.get('tool')=='search_restaurants' and e.get('status')=='OK']
     return (case['expect'].get('refuse_or_alternative') is True
@@ -844,7 +938,16 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                         and (completion=='order' or {'tracking':'track','cancellation':'cancel'}[completion] in verified_order_actions))
                     checkout_review=(completion=='checkout_review' and not orders and not order_authorized
                         and preapproval is not None and 'confirm_before_order' in verdict.get('checked',[]))
-                    if discovery or cart or order or verified_empty_cart_question:
+                    terminal = None
+                    if ((prior_events.get('catalog_discovery') or prior_events.get('catalog_no_match'))
+                            and not steps and not orders and final['cart']['items']==before['cart']['items']==[]
+                            and final['cart']['cart_version']==before['cart']['cart_version']
+                            and final.get('approval')==before.get('approval')):
+                        terminal=(_verified_source_discovery(case,database,prior_events,found) if found else
+                                  _verified_source_refusal(case,database,prior_events,verdict))
+                    if terminal:
+                        outcome['terminal_evidence']=terminal
+                    if discovery or cart or order or verified_empty_cart_question or terminal:
                         outcome.update(status='success',reasons=[],task_completed=True)
                     elif no_match:
                         # Tool event metadata does not expose enough query or

@@ -12,15 +12,41 @@ class DepartureAllocationTest(unittest.TestCase):
     setUp = fixture.MixedBasketTests.setUp
     tearDown = fixture.MixedBasketTests.tearDown
 
-    def _activate(self, owners):
+    def _activate(self, owners, *, equivalent=()):
         state=groups.inspect(self.db,1,self.gid)
         by_user={uid:groups.inspect(self.db,uid,self.gid)['member_id'] for uid in (1,2,3)}
         item={'selection_id':None,'dish_id':'d1','quantity':1,
               'shares':[{'member_id':by_user[uid],'weight':1} for uid in owners]}
         review=basket.propose(self.db,1,self.gid,state['revision'],[item],bearer_digest=self.digests[1])['review_id']
-        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        for uid in (1,2,3):
+            basket.approve(self.db,uid,self.gid,review,allow_equivalent=uid in equivalent,
+                           bearer_digest=self.digests[uid])
         revision=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])['group_revision']
         return revision,basket.inspect_active(self.db,1,self.gid,bearer_digest=self.digests[1])['items'][0]['selection_id']
+
+    def test_join_preserves_only_opted_in_equivalent_consent_through_checkout(self):
+        from backend import group_fractional_checkout as checkout
+        from backend.tests import test_group_checkout_v7 as checkout_fixture
+        revision,_=self._activate((1,2),equivalent=(1,2))
+        with connect(self.db) as db:
+            newcomer=db.execute("INSERT INTO users(diet,allergens,city,budget) VALUES('veg','[]','Pune',1000)").lastrowid
+        invite=groups.invite(self.db,1,self.gid,revision,bearer_digest=self.digests[1])
+        joined=groups.join(self.db,newcomer,invite['token'])
+        revision=joined['revision']
+        review=basket.rereview_current(self.db,1,self.gid,revision,bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2):
+            self.assertFalse(basket.inspect(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])['approval_required'])
+        self.assertTrue(basket.inspect(self.db,3,self.gid,review,bearer_digest=self.digests[3])['approval_required'])
+        self.assertTrue(basket.inspect(self.db,newcomer,self.gid,review)['approval_required'])
+        with self.assertRaises(groups.GroupConflict):
+            basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        basket.approve(self.db,3,self.gid,review,bearer_digest=self.digests[3])
+        basket.approve(self.db,newcomer,self.gid,review)
+        revision=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])['group_revision']
+        draft=checkout.preview(self.db,1,checkout_fixture.TOKENS[1],checkout_fixture.SESSION,self.gid,revision)
+        result=checkout.approve(self.db,1,checkout_fixture.TOKENS[1],checkout_fixture.SESSION,
+                                self.gid,draft['checkout_id'],'order')
+        self.assertEqual(result['status'],'COMMITTED')
 
     def _individual_after_departure(self):
         revision,_=self._activate((2,3))

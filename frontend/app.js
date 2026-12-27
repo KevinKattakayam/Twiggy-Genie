@@ -2763,7 +2763,16 @@ function providerLabel(provider) {
         for(const item of (value.personal_items||[]))basketReviews.append(node('p',`Individual selections: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}`,'fine'));
         for(const item of (value.previous_items||[]))basketReviews.append(node('p',`Before: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise)+' · your weight '+item.my_share.weight+' of '+item.total_weight:''}`,'fine'));
         for(const item of value.items)basketReviews.append(node('p',`Proposed: ${groupDishLabel(item.dish_id)} × ${item.quantity} · ${money(item.subtotal_paise)}${item.my_share?' · your cost '+money(item.my_share.cost_paise)+' · your weight '+item.my_share.weight+' of '+item.total_weight:''}${item.my_lock?' · locked by you':''}`,'fine'));
-        if(value.approval_required){const yes=node('button','Approve combined basket','secondary');yes.type='button';yes.onclick=async()=>{try{await post(basketBase+'/reviews/'+encodeURIComponent(id)+'/approve');announce('Basket approval recorded.');}catch(_){announce('Approval needs a fresh review.');}};basketReviews.append(yes);}
+        if(value.approval_required){
+          const consent=node('label'), equivalent=node('input');equivalent.type='checkbox';
+          consent.append(equivalent,document.createTextNode(' Keep this approval if group membership changes and my selections, allocations, costs and restrictions stay the same.'));
+          const yes=node('button','Approve combined basket','secondary');yes.type='button';
+          yes.onclick=async()=>{try{
+            await post(basketBase+'/reviews/'+encodeURIComponent(id)+'/approve'+(equivalent.checked?'?allow_equivalent=true':''));
+            announce('Basket approval recorded.');
+          }catch(_){announce('Approval needs a fresh review.');}};
+          basketReviews.append(consent,yes);
+        }
         if(state.role==='HOST'&&value.all_approved){const apply=node('button','Apply approved basket','secondary');apply.type='button';apply.onclick=async()=>{try{await post(basketBase+'/reviews/'+encodeURIComponent(id)+'/apply');await showGroup(state.group_id);announce('Basket applied. Review checkout separately.');}catch(_){announce('Basket changed; review again.');}};basketReviews.append(apply);}
       }catch(_){announce('Basket review unavailable.');}};basketReviews.append(open);}
     }catch(_){announce('Basket reviews unavailable.');}};root.append(listBasket,basketReviews);

@@ -161,10 +161,84 @@ def _verify_operation_words(operation, residue, quantity):
                for word in _words(residue) if word.isdecimal() or word in _QUANTITIES]
     if numbers != ([] if quantity is None else [quantity]):
         raise ValueError('Quantity not independently established')
-    consumed = set().union(*_OPERATION_WORDS.values(), _GLUE, _RELATIVE_INCREASE, _QUANTITIES)
+    consumed = set().union(*_OPERATION_WORDS.values(), _GLUE, _RELATIVE_INCREASE, _QUANTITIES,
+                           _CONNECTORS)
     if {word for word in words if not word.isdecimal()} - consumed or any(
             category(char) == 'Sc' for char in residue):
         raise ValueError('Operation contains unrepresented requirements')
+
+
+def verify_single_edit(message, item_name, operation, quantity, *, has_reference=False):
+    """Check a legacy tool against all customer words, not the tool's claims."""
+    from backend.search import normalized
+    text = normalized(message)
+    try:
+        span = _literal_span(text,normalized(item_name))
+    except ValueError:
+        ref = re.search(r'(?<!\w)(?:that item|this item|it|isko|ise|इसे|इसको)(?!\w)',text)
+        if not has_reference or not ref:
+            raise ValueError('Which current item should I change?') from None
+        span = ref.span()
+    residue = _hide_spans(text,[span])
+    words = list(_words(residue))
+    if operation == 'add' and quantity == 1 and not any(w.isdecimal() or w in _QUANTITIES for w in words):
+        quantity = None
+    _verify_operation_words(operation,residue,quantity)
+
+
+def verify_replacement(message, items, *, referenced_id=None, cuisine=''):
+    """Resolve an exact target or safe cart reference and consume each filter."""
+    from backend.search import normalized
+    text = normalized(message)
+    matches = []
+    for item in items:
+        try:
+            matches.append((item['dish_id'],_literal_span(text,normalized(item['name']))))
+        except ValueError:
+            continue
+    if not matches:
+        reference = re.search(r'(?<!\w)(?:that item|this item|it|isko|ise|इसे|इसको)(?!\w)',text)
+        if reference:
+            matches = [(item['dish_id'],reference.span()) for item in items if item['dish_id']==referenced_id]
+        elif len(items)==1:
+            matches = [(items[0]['dish_id'],(0,0))]
+    if len(matches)>1:
+        return None, None
+    dish_id,span = matches[0] if matches else (None,(0,0))
+    residue = _hide_spans(text,[span])
+    if cuisine:
+        selector = re.compile(r'(?<!\w)(?:in|from)\s+'+re.escape(normalized(cuisine))+r'(?:\s+cuisine)?(?!\w)')
+        residue, matched = selector.subn(' ',residue)
+        if matched != 1:
+            raise ValueError('Please clarify the cuisine for the replacement.')
+    variants = {
+        'lower_price':r'\b(?:cheaper|less costly|less expensive|lower[ -]priced|lower price|sasta|सस्ता|सस्ती)\b',
+        'lower_spice':r'\b(?:milder|less spicy|less hot|lower spice|kam teekha|कम तीखा|कम तीखी)\b',
+    }
+    filters = {}
+    for field,pattern in variants.items():
+        filters[field] = bool(re.search(pattern,residue))
+        residue = re.sub(pattern,' ',residue)
+    words = set(_words(residue))
+    verbs = set('find show suggest replace swap substitute replacement alternative बदलें बदलिए badlo'.split())
+    glue = _GLUE | _CONNECTORS | set('a an for instead option choice dish find show suggest replacement substitute alternative swap replace'.split())
+    if not words & verbs or words - (verbs | glue):
+        raise ValueError('Please clarify the remaining replacement requirements.')
+    return dish_id,{**filters,'cuisine':cuisine}
+
+
+def verify_requirements(message, interpreted_fields):
+    """Compare every submitted field with independently parsed requirements."""
+    text = re.sub(r'(?i)^\s*(?:for (?:this|the) order\s+)?(?:please\s+)?','',message)
+    text = re.sub(r'(?i)\b((?:require|use) (?:vegetarian|veg|jain|eggetarian))\s+dishes\b',r'\1',text)
+    checked = extract('add 1 placeholder and '+text)
+    if checked is None or checked.requirements is None or len(checked.operations)!=1:
+        raise ValueError('Please clarify the unverified restrictions.')
+    expected = checked.requirements
+    fields = type(expected)(**interpreted_fields)
+    if expected != fields:
+        raise ValueError('A proposed requirement is missing or differs from your request.')
+    return expected
 
 
 def recommendation_position(text, count):
@@ -263,7 +337,9 @@ def validate_model_draft(message, raw, current_items, *, referenced_dish_id=None
 
 def extract(message):
     """Interpret complete explicit clauses only; unknown text is never discarded."""
-    parts = re.split(r'(?i)\s+(?:and|then)\s+', message.strip().rstrip('.!'))
+    text=re.sub(r'(?i)(\b(?:spice(?:\s+level)?\s+)?between\s+[1-5])\s+and\s+([1-5]\b)',
+                r'\1 to \2',message.strip().rstrip('.!'))
+    parts = re.split(r'(?i)\s+(?:and|then)\s+',text)
     if not 2 <= len(parts) <= 8:
         return None
     numbers = {'one':1,'two':2,'three':3,'four':4,'five':5,'six':6,'seven':7,'eight':8,'nine':9,'ten':10,
@@ -280,10 +356,12 @@ def extract(message):
             continue
         if allergen:
             name=allergen.group(1).strip()
-            if re.search(r'(?i)\b(?:and|or|but|also|then|allerg\w*|budget|spic\w*)\b',name):return None
+            if (contains_condition(name) or re.search(
+                    r'(?i)\b(?:and|or|but|also|then|only|except|allerg\w*|budget|spic\w*)\b',name)):
+                return None
             from backend.policy import normalize_allergen
             allergens.append(normalize_allergen(name));continue
-        from backend.combined_request import ETA, explicit_spice_bounds
+        from backend.combined_request import ETA, SPICE_MAX, SPICE_MIN, SPICE_RANGE, explicit_spice_bounds
         eta = ETA.fullmatch(part)
         if eta:
             if 'max_eta_minutes' in requirements:
@@ -295,7 +373,9 @@ def extract(message):
             continue
         spice=explicit_spice_bounds(part)
         if spice is not None:
-            if 'min_spice_level' in requirements or 'max_spice_level' in requirements:return None
+            if (not any(pattern.fullmatch(part) for pattern in (SPICE_RANGE,SPICE_MIN,SPICE_MAX))
+                    or 'min_spice_level' in requirements or 'max_spice_level' in requirements):
+                return None
             requirements['min_spice_level'],requirements['max_spice_level']=spice;continue
         if re.search(r'(?i)\b(?:budget|under|below|within|per\s+(?:dish|item)|total)\b|₹',part):
             from backend.budget_intent import interpret_budget

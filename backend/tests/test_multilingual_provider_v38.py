@@ -44,6 +44,8 @@ async def synthetic_provider(http,key,model,messages,tools):
         assert any(tool['function']['name']=='find_matching_listings' for tool in tools)
         criteria={'food_query':'millet','requested_diet':'jain','request_allergens':['sesame'],
                   'budget_paise':20000,'budget_scope':'per_item','max_spice_level':2}
+        if '60 मिनट' in text:
+            criteria['max_eta_minutes']=60
         return ({'role':'assistant','tool_calls':[{'id':'fixture-discovery','type':'function','function':{
             'name':'find_matching_listings','arguments':json.dumps({'criteria':criteria,'unresolved':[]})}}]},
             {'prompt_tokens':29,'completion_tokens':14})
@@ -185,7 +187,8 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
                     profile = {'diet': 'veg', 'allergens': ['peanut'], 'city': 'Mysuru', 'budget': 1000}
                     credentials={'username':'reviewed_chat_customer','password':'test-only-password'}
                     self.assertEqual(owner.post('/api/genie/signup',json={
-                        **credentials,'profile':{**profile,'address':'Fixture'},
+                        **credentials,'profile':{**profile,'address':'Fixture',
+                                                'latitude':12.296,'longitude':76.640},
                     }).status_code,202)
                     self.assertEqual(owner.post('/api/genie/login',json=credentials).status_code,200)
 
@@ -236,7 +239,7 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
                     self.assertEqual(state['cart']['items'], [])
                     self.assertIsNone(state['order_id'])
                     evidence, dish_id = self.assert_typed_discovery(
-                        owner, 'दो सौ रुपये प्रति डिश में Jain millet दिखाइए, बिना तिल, तीखापन दो तक')
+                        owner, 'दो सौ रुपये प्रति डिश में Jain millet दिखाइए, बिना तिल, तीखापन दो तक, डिलीवरी 60 मिनट में')
                     refinement = owner.post('/api/genie/chat',json={'message':'थोड़ा कम तीखा दिखाइए'})
                     refinement.raise_for_status()
                     cards = next((json.loads(frame.split('\ndata: ',1)[1]) for frame in refinement.text.split('\n\n')
@@ -246,6 +249,7 @@ class MultilingualConfiguredProviderHTTPTest(unittest.TestCase):
                     retained = evidence['request_requirements']['values']
                     self.assertEqual((retained['requested_diet'],retained['request_allergens'],retained['budget_paise']),
                                      ('jain',['sesame'],20000))
+                    self.assertEqual(retained['max_eta_minutes'],60)
                     self.finish_reviewed_order(owner,evidence,dish_id,restart)
             finally:
                 process.terminate()

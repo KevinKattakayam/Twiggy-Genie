@@ -18,7 +18,15 @@ class CartEditReviewTest(unittest.TestCase):
 
     def tearDown(self):TargetedRepairTest.tearDown(self)
 
-    def turn(self,arguments,provider='groq',tool='review_cart_edit'):
+    def turn(self,arguments,provider='groq',tool='review_cart_edit',message=None):
+        if message is None:
+            if tool=='review_order_requirements':
+                message=('Require Jain and avoid sesame and whole order budget under ₹600.01 and spice level at most 3.'
+                         if 'requested_diet' in arguments else 'Spice level at most 4.')
+            elif arguments.get('operation')=='remove':
+                message='Remove Menu sun.'
+            else:
+                message='Set Menu sun to two.'
         raw=json.dumps(arguments)
         async def local_call(mcp,name,args):
             self.assertEqual(name,'view_cart')
@@ -28,10 +36,10 @@ class CartEditReviewTest(unittest.TestCase):
             if provider=='groq':
                 response=({'role':'assistant','content':None,'tool_calls':[{'id':'synthetic','type':'function','function':{'name':tool,'arguments':raw}}]}, {})
                 with patch.object(genie,'DB',self.db),patch.object(genie,'call',side_effect=local_call),patch.object(genie,'resilient_groq_complete',AsyncMock(return_value=response)),patch.dict(os.environ,{'GROQ_API_KEY':'fixture-only','GROQ_MODEL':'fixture-only'}):
-                    return [item async for item in genie.groq_turn('Please make the earlier selection larger.',self.session,mcp)]
+                    return [item async for item in genie.groq_turn(message,self.session,mcp)]
             response=Mock();response.json.return_value={'status':'completed','usage':{},'output':[{'type':'function_call','name':tool,'call_id':'synthetic','arguments':raw}]}
             with patch.object(genie,'DB',self.db),patch.object(genie,'call',side_effect=local_call),patch('httpx.AsyncClient.post',AsyncMock(return_value=response)),patch.dict(os.environ,{'OPENAI_API_KEY':'fixture-only','OPENAI_MODEL':'fixture-only'}):
-                return [item async for item in genie.openai_turn('Please remove that item.',self.session,mcp)]
+                return [item async for item in genie.openai_turn(message,self.session,mcp)]
         return asyncio.run(run())
 
     def test_reviewed_quantity_preserves_unrelated_selection_and_constraints(self):
@@ -39,7 +47,7 @@ class CartEditReviewTest(unittest.TestCase):
         events=self.turn({'target_dish_id':'sun','operation':'set','quantity':2})
         review=next(data for kind,data in events if kind=='cart_edit_review')
         self.assertEqual(commerce.view(self.db,1,self.catalog),before)
-        self.assertEqual(self.session['history'][-2]['content'],'Please make the earlier selection larger.')
+        self.assertEqual(self.session['history'][-2]['content'],'Set Menu sun to two.')
         self.assertNotIn('target_dish_id',json.dumps(self.session['history']))
         item=review['proposals'][0];self.assertEqual(item['review']['cart_change']['after_quantity'],2)
         self.assertEqual({x['dish_id']:x['quantity'] for x in item['review']['snapshot']['items']},{'sun':2,'fern':1})
@@ -123,6 +131,21 @@ class CartEditReviewTest(unittest.TestCase):
         proposal=next(data for kind,data in self.turn({'max_spice_level':4},'openai','review_order_requirements') if kind=='order_requirements_review')['proposals'][0]
         commerce.update_cart(self.db,1,self.catalog,'fern',2,'set',None,None,None,None,False)
         with self.assertRaises(commerce.Rejected):proposals.apply(self.db,1,proposal['proposal_id'])
+
+
+    def test_legacy_reviews_independently_check_conditions_and_scope(self):
+        cases = [
+            ('review_cart_edit', {'target_dish_id':'sun','operation':'set','quantity':2},
+             'Set Menu sun to two only if the total is under ₹300.'),
+            ('review_cart_edit', {'target_dish_id':'sun','operation':'remove'}, 'Do not remove Menu sun.'),
+            ('review_order_requirements', {'request_allergens':['sesame']},
+             'Avoid sesame and require Jain.'),
+            ('review_order_requirements', {'max_spice_level':3},
+             'Spice level at most 3 unless the delivery is fast.'),
+        ]
+        for tool,args,message in cases:
+            events=self.turn(args,tool=tool,message=message)
+            self.assertFalse(any(kind in ('cart_edit_review','order_requirements_review') for kind,_ in events))
 
 
 if __name__=='__main__':unittest.main()

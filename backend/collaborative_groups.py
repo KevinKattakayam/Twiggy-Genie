@@ -104,10 +104,15 @@ def join(path,uid,token,*,bearer_digest=None):
             if row[3] is None:db.execute('UPDATE collaborative_invites_v1 SET used_by=? WHERE token_hash=?',(uid,digest))
             return {'group_id':row[0],'member_id':member[0],'role':member[1],'revision':row[5]}
         if db.execute('SELECT count(*) FROM collaborative_members_v1 WHERE group_id=?',(row[0],)).fetchone()[0]>=_MAX_MEMBERS:raise GroupConflict('Group is full.')
+        from backend import group_shared_basket
+        host=db.execute('SELECT host_user_id FROM collaborative_groups_v1 WHERE group_id=?',(row[0],)).fetchone()[0]
+        stamp=time.time()
+        evidence=group_shared_basket.capture_membership_consent(db,host,row[0],row[5],stamp)
         member_id=secrets.token_urlsafe(24)
         db.execute("INSERT INTO collaborative_members_v1 VALUES(?,?,?,'PARTICIPANT',0,NULL)",(row[0],uid,member_id))
         db.execute('UPDATE collaborative_invites_v1 SET used_by=? WHERE token_hash=?',(uid,digest))
         db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(row[0],))
+        group_shared_basket.seed_membership_consent(db,host,row[0],row[5]+1,stamp,evidence)
         return {'group_id':row[0],'member_id':member_id,'role':'PARTICIPANT','revision':row[5]+1}
 
 
@@ -132,6 +137,7 @@ def remove_member(path,uid,group_id,member_id,expected_revision,*,bearer_digest=
         if db.execute('SELECT 1 FROM group_shared_selection_locks_v1 WHERE group_id=? AND member_id=? LIMIT 1',(group_id,member_id)).fetchone():
             raise GroupConflict('The participant must unlock their shared selection before leaving.')
         has_basket=db.execute('SELECT 1 FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone()
+        scoped=None
         if has_basket:
             if db.execute('SELECT 1 FROM collaborative_selections_v1 WHERE group_id=? AND user_id=? LIMIT 1',(group_id,member[0])).fetchone():
                 raise GroupConflict('Review and approve removing the participant’s personal selections before removal.')
@@ -143,14 +149,17 @@ def remove_member(path,uid,group_id,member_id,expected_revision,*,bearer_digest=
             selections=evidence.get('selections') if evidence.get('version')==2 else [evidence['selection']]
             if any(share['member_id']==member_id for selection in selections for share in selection['shares']):
                 raise GroupConflict('Review and approve removing the participant’s shared portions before removal.')
+            from backend.group_shared_basket import capture_membership_consent
+            scoped=capture_membership_consent(db,uid,group_id,expected_revision,stamp)
         # Explicitly remove selections even if database foreign keys are disabled.
         db.execute('DELETE FROM collaborative_selections_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))
         db.execute('DELETE FROM collaborative_requirements_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))
         db.execute('DELETE FROM collaborative_members_v1 WHERE group_id=? AND user_id=?',(group_id,member[0]))
         db.execute('UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=?',(group_id,))
         if has_basket:
-            from backend.group_shared_basket import carry_departure_consent
-            carry_departure_consent(db,uid,group_id,row[1]+1,member_id,host_removal=True,stamp=stamp)
+            from backend.group_shared_basket import carry_departure_consent,seed_membership_consent
+            if not carry_departure_consent(db,uid,group_id,row[1]+1,member_id,host_removal=True,stamp=stamp):
+                seed_membership_consent(db,uid,group_id,row[1]+1,stamp,scoped)
         return {'revision':row[1]+1}
 
 
@@ -170,19 +179,23 @@ def leave_reviewed(path,uid,group_id,expected_revision,*,bearer_digest=None,now=
         if db.execute('SELECT 1 FROM group_shared_selection_locks_v1 WHERE group_id=? AND member_id=? LIMIT 1',(group_id,group[5])).fetchone():
             raise GroupConflict('Unlock your shared selections before leaving.')
         has_basket=db.execute('SELECT 1 FROM group_fractional_selections_v1 WHERE group_id=? AND active=1',(group_id,)).fetchone()
+        scoped=None
         if has_basket:
             evidence=group_fractional_checkout._capture(db,group[0],group_id,expected_revision,now=stamp)
             selections=evidence.get('selections') if evidence.get('version')==2 else [evidence['selection']]
             if any(share['member_id']==group[5] for selection in selections for share in selection['shares']):
                 raise GroupConflict('The group must review and approve removing your shared portions before you leave.')
+            from backend.group_shared_basket import capture_membership_consent
+            scoped=capture_membership_consent(db,group[0],group_id,expected_revision,stamp)
         db.execute('DELETE FROM collaborative_requirements_v1 WHERE group_id=? AND user_id=?',(group_id,uid))
         if db.execute("DELETE FROM collaborative_members_v1 WHERE group_id=? AND user_id=? AND role='PARTICIPANT'",(group_id,uid)).rowcount!=1:
             raise GroupConflict('Participant changed.')
         if db.execute("UPDATE collaborative_groups_v1 SET revision=revision+1 WHERE group_id=? AND revision=? AND state='ACTIVE'",(group_id,expected_revision)).rowcount!=1:
             raise GroupConflict('Group changed.')
         if has_basket:
-            from backend.group_shared_basket import carry_departure_consent
-            carry_departure_consent(db,group[0],group_id,expected_revision+1,group[5],host_removal=False,stamp=stamp)
+            from backend.group_shared_basket import carry_departure_consent,seed_membership_consent
+            if not carry_departure_consent(db,group[0],group_id,expected_revision+1,group[5],host_removal=False,stamp=stamp):
+                seed_membership_consent(db,group[0],group_id,expected_revision+1,stamp,scoped)
         return {'status':'LEFT','group_revision':expected_revision+1,'checkout_authorization':'NOT_GRANTED'}
 
 

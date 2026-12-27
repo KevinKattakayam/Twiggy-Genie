@@ -58,12 +58,23 @@ class CompoundReview(BaseModel):
     deadline: float
 
 
+class ReplacementQuestion(BaseModel):
+    model_config = ConfigDict(extra='forbid',strict=True)
+    lower_price: bool
+    lower_spice: bool
+    cuisine: str
+    fingerprint: str
+    cart_version: int
+    deadline: float
+
+
 class PendingIntent(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     budget: BudgetQuestion | None = None
     recommendations: RecommendationReferences | None = None
     quantity: QuantityQuestion | None = None
     compound_review: CompoundReview | None = None
+    replacement: ReplacementQuestion | None = None
 
 
 def capture(session, fingerprint):
@@ -91,7 +102,11 @@ def capture(session, fingerprint):
     review = session.get('compound_review_draft')
     if review and (review.deadline <= wall or review.fingerprint != fingerprint):
         review = None
-    return PendingIntent(budget=budget,recommendations=recommendations,quantity=quantity,compound_review=review)
+    replacement = session.get('pending_replacement')
+    if replacement and (replacement.deadline<=wall or replacement.fingerprint!=fingerprint):
+        replacement=None
+    return PendingIntent(budget=budget,recommendations=recommendations,quantity=quantity,
+                         compound_review=review,replacement=replacement)
 
 
 def _setup(db):
@@ -137,7 +152,7 @@ def save(path, uid, expected_revision, history, *, intent=None, expected_fingerp
     stamp = time.time() if now is None else now
     history = _history(history)
     payload = history
-    if intent is not None and (intent.budget or intent.recommendations or intent.quantity or intent.compound_review):
+    if intent is not None and (intent.budget or intent.recommendations or intent.quantity or intent.compound_review or intent.replacement):
         payload = {'history': history, 'intent': intent.model_dump(mode='json')}
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError('Invalid revision')

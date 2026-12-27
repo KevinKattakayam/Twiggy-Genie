@@ -100,7 +100,7 @@ REQUIREMENTS_TOOL={'type':'function','function':{'name':'review_order_requiremen
     'parameters':ConversationalRequirements.model_json_schema()}}
 SYSTEM += ' For a request to add or tighten order restrictions, call review_order_requirements. Put every unsupported requirement or request to relax a restriction in unresolved_requirements. Ask when budget scope or numeric spice is ambiguous. The customer must review and approve the precise changes.'
 
-async def conversational_cart_edit(s,mcp,raw):
+async def conversational_cart_edit(s,mcp,raw,message):
     try:
         parsed=ConversationalCartEdit.model_validate_json(raw)
         if parsed.unresolved_requirements:
@@ -108,6 +108,18 @@ async def conversational_cart_edit(s,mcp,raw):
         current=await view(mcp);items=current.get('items',[]);target=parsed.target_dish_id
         if target is None or sum(item.get('dish_id')==target for item in items)!=1:
             return {'status':'CLARIFY','message':'Which current cart item should be changed? Nothing changed.'}
+        from backend.compound_cart import verify_single_edit
+        reference=current_cart_reference(s,current)
+        verified=[]
+        for item in items:
+            try:
+                verify_single_edit(message,item['name'],parsed.operation,parsed.quantity,
+                    has_reference=len(items)==1 or bool(reference and reference['dish_id']==item['dish_id']))
+            except ValueError:
+                continue
+            verified.append(item['dish_id'])
+        if verified!=[target]:
+            raise ValueError('Could not independently establish the requested edit target')
         scope=s.get('_chat_scope')
         if not isinstance(scope,str) or type(current.get('cart_version')) is not int:
             raise commerce.Rejected('Current review scope unavailable.')
@@ -127,7 +139,7 @@ def remember_cart_review(s,message,result,review_text):
     text=review_text if result['status']=='REVIEW' else result['message']
     remember_chat_turn(s,message,text)
 
-async def conversational_requirements(s,mcp,raw):
+async def conversational_requirements(s,mcp,raw,message):
     try:
         parsed=ConversationalRequirements.model_validate_json(raw)
         if parsed.unresolved_requirements:
@@ -135,6 +147,8 @@ async def conversational_requirements(s,mcp,raw):
         fields=parsed.model_dump(exclude={'unresolved_requirements'},exclude_none=True)
         if not any(value not in (None,[]) for value in fields.values()):
             return {'status':'CLARIFY','message':'Which order requirements would you like to add or tighten? Nothing changed.'}
+        from backend.compound_cart import verify_requirements
+        verify_requirements(message,fields)
         current=await view(mcp);scope=s.get('_chat_scope')
         if not isinstance(scope,str) or type(current.get('cart_version')) is not int:
             raise commerce.Rejected('Current review scope unavailable.')
@@ -145,30 +159,44 @@ async def conversational_requirements(s,mcp,raw):
     except (ValueError,TypeError,ValidationError,commerce.Rejected,KeyError):
         return {'status':'REJECTED','message':'The requirements could not be reviewed. Check the cart and try again; nothing changed.'}
 
-async def conversational_replacement(s,mcp,raw):
+async def conversational_replacement(s,mcp,raw,message):
     """Build only a revision-bound review; selection and application stay explicit."""
     try:
         parsed=ConversationalReplacement.model_validate_json(raw)
         if parsed.unresolved_requirements:
             return {'status':'CLARIFY','message':'Please review the additional requirements on your order before searching for a replacement. Nothing changed.'}
+        fingerprint=proposals.clarification_fingerprint(DB,s['uid'])
         current=await view(mcp)
         items=current.get('items',[])
-        target=parsed.target_dish_id
-        if target is None or sum(item.get('dish_id')==target for item in items)!=1:
-            return {'status':'CLARIFY','message':'Which current cart item should be replaced? Nothing changed.'}
-        scope=s.get('_chat_scope')
-        if not isinstance(scope,str) or type(current.get('cart_version')) is not int:
-            raise commerce.Rejected('Current review scope unavailable.')
-        review=proposals.create(DB,s['uid'],'targeted_repair',scope=scope,target=target,
-            expected_cart_version=current['cart_version'],targeted_filters={'lower_price':parsed.lower_price,
-            'lower_spice':parsed.lower_spice,'cuisine':parsed.cuisine.strip()})
-        s['proposal_ids']={proposal['proposal_id'] for proposal in review['proposals']}
-        public=public_data(review)
-        public['replacement_request']={'target_dish_id':target,'lower_price':parsed.lower_price,
-            'lower_spice':parsed.lower_spice,'cuisine':parsed.cuisine.strip()}
-        return {'status':'REVIEW','review':public}
+        from backend.compound_cart import verify_replacement
+        reference=current_cart_reference(s,current)
+        target,filters=verify_replacement(message,items,
+            referenced_id=reference['dish_id'] if reference else None,cuisine=parsed.cuisine.strip())
+        if not filters or filters['lower_price']!=parsed.lower_price or filters['lower_spice']!=parsed.lower_spice:
+            raise ValueError('Replacement filters differ from the request')
+        if target is None:
+            from backend.chat_continuation import ReplacementQuestion
+            s['pending_replacement']=ReplacementQuestion(**filters,fingerprint=fingerprint,
+                cart_version=current['cart_version'],deadline=time.time()+proposals.TTL)
+            return {'status':'CLARIFY','message':'Which current cart item should be replaced? Give the dish name.'}
+        if target!=parsed.target_dish_id:
+            raise ValueError('Replacement target differs from the request')
+        review=issue_replacement_review(s,target,filters,current['cart_version'],fingerprint)
+        return {'status':'REVIEW','review':review}
     except (ValueError,TypeError,ValidationError,commerce.Rejected,KeyError):
         return {'status':'REJECTED','message':'The replacement could not be reviewed. Check your cart and try again; nothing changed.'}
+
+def issue_replacement_review(s,target,filters,cart_version,fingerprint):
+    scope=s.get('_chat_scope')
+    if not isinstance(scope,str) or type(cart_version) is not int:
+        raise commerce.Rejected('Current review scope unavailable.')
+    review=proposals.create(DB,s['uid'],'targeted_repair',scope=scope,target=target,
+        expected_cart_version=cart_version,expected_state_hash=fingerprint,targeted_filters=filters)
+    s['proposal_ids']={proposal['proposal_id'] for proposal in review['proposals']}
+    public=public_data(review)
+    public['replacement_request']={'target_dish_id':target,**filters}
+    return public
+
 
 GROUNDED_TOOL = {'type':'function','function':{'name':'propose_grounded_recommendations',
     'description':'Select only candidate IDs and a context ID returned by the current search. The application independently verifies facts. Never supply prices or claims.',
@@ -1452,6 +1480,8 @@ def set_session(response, request, uid, token, profile, *, expiry=None):
                 wall, monotonic = time.time(), time.monotonic()
                 if saved.compound_review and saved.compound_review.deadline > wall:
                     session['compound_review_draft'] = saved.compound_review
+                if saved.replacement and saved.replacement.deadline > wall:
+                    session['pending_replacement'] = saved.replacement
                 if saved.budget and saved.budget.deadline > wall:
                     budget = saved.budget
                     session['pending_budget'] = {
@@ -1854,10 +1884,11 @@ async def inspect_shared_basket_review(group_id: str,review_id: str,twiggy_sessi
 
 
 @router.post('/groups/{group_id}/shared-basket/reviews/{review_id}/approve')
-async def approve_shared_basket_review(group_id: str,review_id: str,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+async def approve_shared_basket_review(group_id: str,review_id: str,request: Request,allow_equivalent: bool=False,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_shared_basket
     guard(request,x_twiggy_request)
-    return group_authorized_call(group_shared_basket.approve,twiggy_session,group_id,review_id)
+    return group_authorized_call(group_shared_basket.approve,twiggy_session,group_id,review_id,
+                                 allow_equivalent=allow_equivalent)
 
 
 @router.post('/groups/{group_id}/shared-basket/reviews/{review_id}/apply')
@@ -3257,7 +3288,6 @@ async def preview(request: Request, x_twiggy_request: str | None = Header(defaul
     async with s['lock']:
         ensure_active(s)
         require_resolved(s)
-        s.pop('pending_budget', None)
         clear_pending(s)
         try:
             async with client(s['token']) as mcp:
@@ -3268,6 +3298,8 @@ async def preview(request: Request, x_twiggy_request: str | None = Header(defaul
 
 async def prepare_checkout_review(s,mcp):
     clear_pending(s)
+    if any(s.get(key) for key in ('pending_budget','pending_quantity','pending_replacement','spice_pending')):
+        return {'status':'REJECTED','message':'Resolve the earlier order question before checkout, or type /new to start over.'}
     result = await call(mcp,'preview_order',{})
     if result['status'] != 'OK':
         return {'status':'REJECTED','message':result['message']}
@@ -3742,6 +3774,8 @@ async def demo_turn(message, mcp):
             yield ('recommendations', result['data'])
             yield ('text', {'text': 'These listed dishes match your food request and passed the active catalog filters. Allergen records do not rule out kitchen cross-contact. Select an item only if it works for you.'})
         else:
+            yield ('catalog_no_match', {'field':'food_query','term':food_query,
+                                        'source':result['data'].get('source')})
             yield ('text', {'text': f'I found no eligible catalog match for {food_query} under your active saved limits. Would you like another dish as an alternative? Allergen data cannot rule out kitchen cross-contact.'})
         return
 
@@ -3777,6 +3811,8 @@ async def demo_turn(message, mcp):
             yield ('recommendations', result['data'])
             yield ('text', {'text': f'These {cuisine_query} menu options were returned after applying your active profile and order restrictions. The listed allergen data cannot rule out kitchen cross-contact. Would you like one as an alternative?'})
         else:
+            yield ('catalog_no_match', {'field':'cuisine','term':cuisine_query,
+                                        'source':result['data'].get('source')})
             yield ('text', {'text': f'I found no eligible menu option in the requested {cuisine_query} cuisine under your active saved limits. Would you like another cuisine as an alternative?'})
         return
     restaurant_query = literal_restaurant_query(message)
@@ -4268,7 +4304,39 @@ def unreviewed_search(s):
             or (context.get('provider_interpreted') and context.get('read_only')))
 
 
-async def model_tool(mcp, name, raw_arguments, message, seen_mutations, *, restored_context=False):
+async def verify_legacy_add(s,mcp,args,message):
+    """Bind a direct model addition to a unique local dish, quantity and cart revision."""
+    from backend.compound_cart import verify_single_edit
+    from backend.search import normalized
+    if set(args)-{'dish_id','quantity','operation','expected_cart_version'}:
+        raise ValueError('Additional cart changes require review')
+    quantity=args.get('quantity',1)
+    if type(quantity) is not int or not 1<=quantity<=20:
+        raise ValueError('Please specify the number of portions')
+    before=proposals.clarification_fingerprint(DB,s['uid'])
+    with closing(connect(DB)) as db:
+        city=normalized(commerce.profile(db,s['uid'])['city'])
+        menus=commerce.catalog(db)
+    listings=[dish for restaurant in menus if normalized(restaurant['city'])==city
+              for dish in restaurant['dishes']]
+    matching=[]
+    for dish in listings:
+        try:
+            verify_single_edit(message,dish['name'],'add',quantity)
+        except ValueError:
+            continue
+        matching.append(dish['id'])
+    if matching!=[args.get('dish_id')]:
+        raise ValueError('Please name one dish and the requested quantity')
+    cart=await view(mcp)
+    revision=cart['cart_version']
+    if (args.get('expected_cart_version',revision)!=revision
+            or proposals.clarification_fingerprint(DB,s['uid'])!=before):
+        raise ValueError('Your cart or catalog changed')
+    args['expected_cart_version']=revision
+
+
+async def model_tool(mcp, name, raw_arguments, message, seen_mutations, *, restored_context=False, session=None):
     try:
         from backend.compound_cart import contains_condition
         if name == 'add_to_cart' and contains_condition(message):
@@ -4333,10 +4401,20 @@ async def model_tool(mcp, name, raw_arguments, message, seen_mutations, *, resto
         if name == 'add_to_cart' and not intent and not re.search(r'(?i)\b(add|order|put|make|swap|replace|remove|change|set|take)\b', message):
             result = {'status':'REJECTED','message':'Cart changes require a clear request from the user.'}
         elif name == 'add_to_cart':
+            if session is not None:
+                args={key:value for key,value in args.items() if value is not None
+                      and not (key=='reset_constraints' and value is False)}
+                if set(args)-{'dish_id','quantity','operation','expected_cart_version'}:
+                    return {'status':'CLARIFY','message':'Additional cart requirements must be reviewed together.'}
             if intent:
                 issue = await validate_quantity_edit(mcp, intent, args)
                 if issue:
                     return issue
+            elif session is not None:
+                try:
+                    await verify_legacy_add(session,mcp,args,message)
+                except (commerce.Rejected,ValueError,KeyError,TypeError):
+                    return {'status':'CLARIFY','message':'Specify the dish and quantity, or review the full request before changing the cart.'}
             # A refreshed version or an explicit default does not make a retry a new edit.
             effect = dict(args)
             effect.pop('expected_cart_version', None)
@@ -4478,8 +4556,14 @@ async def typed_discovery(s, mcp, message, arguments):
         else:
             fingerprint = proposals.clarification_fingerprint(DB, s['uid'])
             with closing(connect(DB)) as db:
-                if not food_continuation.unambiguous(intent, commerce.profile(db,s['uid']), commerce.catalog(db)):
+                profile=commerce.profile(db,s['uid'])
+                if not food_continuation.unambiguous(intent,profile,commerce.catalog(db)):
                     raise ValueError('Search target is ambiguous')
+            if intent.max_eta_minutes is not None and any(profile.get(key) is None for key in ('latitude','longitude')):
+                text='What delivery location should I use? A saved delivery point is needed to check the requested time limit.'
+                remember_chat_turn(s,message,text)
+                yield ('text',{'text':text})
+                return
             cart = await view(mcp)
             yield ('tool_started', {'label':label, 'tool':'search_restaurants', 'source':'application'})
             try:
@@ -4675,7 +4759,7 @@ async def openai_turn(message, s, mcp, *, typed_discovery_only=False):
                     return
                 if name=='review_order_requirements' and type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
                     yield ('tool_started',{'label':'Checking order requirements','tool':name,'source':'model'})
-                    result=await conversational_requirements(s,mcp,item.get('arguments','{}'))
+                    result=await conversational_requirements(s,mcp,item.get('arguments','{}'),message)
                     remember_cart_review(s,message,result,'Review the order requirements. Nothing has changed yet.')
                     yield ('tool_completed',{'label':'Checking order requirements','tool':name,'source':'model','status':result['status']})
                     if result['status']=='REVIEW':
@@ -4685,7 +4769,7 @@ async def openai_turn(message, s, mcp, *, typed_discovery_only=False):
                     return
                 if name=='review_cart_edit' and type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
                     yield ('tool_started',{'label':'Checking cart change','tool':name,'source':'model'})
-                    result=await conversational_cart_edit(s,mcp,item.get('arguments','{}'))
+                    result=await conversational_cart_edit(s,mcp,item.get('arguments','{}'),message)
                     remember_cart_review(s,message,result,'Review the exact cart change. Nothing has changed yet.')
                     yield ('tool_completed',{'label':'Checking cart change','tool':name,'source':'model','status':result['status']})
                     if result['status']=='REVIEW':
@@ -4695,7 +4779,7 @@ async def openai_turn(message, s, mcp, *, typed_discovery_only=False):
                     return
                 if name=='review_cart_replacement' and type(s.get('uid')) is int and isinstance(s.get('_chat_scope'),str):
                     yield ('tool_started',{'label':'Checking replacement choices','tool':name,'source':'model'})
-                    result=await conversational_replacement(s,mcp,item.get('arguments','{}'))
+                    result=await conversational_replacement(s,mcp,item.get('arguments','{}'),message)
                     remember_cart_review(s,message,result,'Review the verified choices. Nothing has changed yet.')
                     yield ('tool_completed',{'label':'Checking replacement choices','tool':name,'source':'model','status':result['status']})
                     if result['status']=='REVIEW':
@@ -4705,7 +4789,7 @@ async def openai_turn(message, s, mcp, *, typed_discovery_only=False):
                     return
                 yield ('tool_started', {'label':LABELS.get(name,'Checking your request')})
                 try:
-                    result = await model_tool(mcp, name, item.get('arguments', '{}'), message, seen_mutations, restored_context=unreviewed_search(s))
+                    result = await model_tool(mcp, name, item.get('arguments', '{}'), message, seen_mutations, restored_context=unreviewed_search(s), session=s if s.get('_chat_scope') else None)
                 except CartUpdateUnconfirmed:
                     for update in unconfirmed_cart_events():
                         yield update
@@ -5202,7 +5286,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                     return
                 if name=='review_order_requirements' and name in names and type(s.get('uid')) is int:
                     yield ('tool_started',{'label':'Checking order requirements','tool':name,'source':'model'})
-                    result=await conversational_requirements(s,mcp,function.get('arguments','{}'))
+                    result=await conversational_requirements(s,mcp,function.get('arguments','{}'),message)
                     remember_cart_review(s,message,result,'Review the order requirements. Nothing has changed yet.')
                     yield ('tool_completed',{'label':'Checking order requirements','tool':name,'source':'model','status':result['status']})
                     if result['status']=='REVIEW':
@@ -5212,7 +5296,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                     return
                 if name=='review_cart_edit' and name in names and type(s.get('uid')) is int:
                     yield ('tool_started',{'label':'Checking cart change','tool':name,'source':'model'})
-                    result=await conversational_cart_edit(s,mcp,function.get('arguments','{}'))
+                    result=await conversational_cart_edit(s,mcp,function.get('arguments','{}'),message)
                     remember_cart_review(s,message,result,'Review the exact cart change. Nothing has changed yet.')
                     yield ('tool_completed',{'label':'Checking cart change','tool':name,'source':'model','status':result['status']})
                     if result['status']=='REVIEW':
@@ -5222,7 +5306,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                     return
                 if name=='review_cart_replacement' and name in names and type(s.get('uid')) is int:
                     yield ('tool_started',{'label':'Checking replacement choices','tool':name,'source':'model'})
-                    result=await conversational_replacement(s,mcp,function.get('arguments','{}'))
+                    result=await conversational_replacement(s,mcp,function.get('arguments','{}'),message)
                     remember_cart_review(s,message,result,'Review the verified choices. Nothing has changed yet.')
                     yield ('tool_completed',{'label':'Checking replacement choices','tool':name,'source':'model','status':result['status']})
                     if result['status']=='REVIEW':
@@ -5404,7 +5488,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 mutation_marker = MUTATION_TRACE.set(mutation)
                 if name in names:
                     try:
-                        result = await model_tool(mcp, name, function['arguments'], message, seen_mutations, restored_context=unreviewed_search(s))
+                        result = await model_tool(mcp, name, function['arguments'], message, seen_mutations, restored_context=unreviewed_search(s), session=s if s.get('_chat_scope') else None)
                     except CartUpdateUnconfirmed:
                         for update in unconfirmed_cart_events():
                             yield update
@@ -5534,6 +5618,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 s.pop('multilingual_review', None)
                 s.pop('pending_budget', None)
                 s.pop('pending_quantity', None)
+                s.pop('pending_replacement',None)
                 s.pop('food_continuation', None)
                 s.pop('spice_pending', None)
                 s.pop('recommendation_context', None)
@@ -5546,7 +5631,9 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                 budget = s.get('pending_budget')
                 text = 'There is no current search or budget question to resume.'
                 pending_review = s.get('compound_review_draft')
-                if pending_review:
+                if s.get('pending_replacement'):
+                    text='Which current cart item should I replace? Give the dish name.'
+                elif pending_review:
                     try:
                         scope=proposals.advance_scope(DB,s['uid'],twiggy_session)
                         result=issue_compound_review(s,scope,pending_review)
@@ -5572,6 +5659,36 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                         pass
                 yield event('text', {'text':text})
                 yield event('done', {'provider':'application','mcp_calls':0})
+                return
+            question=s.get('pending_replacement')
+            if question:
+                message='Which current cart item should I replace? Give the dish name or type /new to start over.'
+                mcp_calls=0
+                try:
+                    from backend.search import normalized
+                    if (question.deadline<=time.time()
+                            or question.fingerprint!=proposals.clarification_fingerprint(DB,s['uid'])):
+                        raise commerce.Rejected('Replacement context changed.')
+                    async with client(s['token']) as mcp:
+                        mcp_calls=1
+                        cart=await view(mcp)
+                    choice=normalized(body.message.strip().rstrip('.!?'))
+                    matches=[item for item in cart['items'] if normalized(item['name'])==choice]
+                    if len(matches)==1:
+                        clear_pending(s)
+                        s['_chat_scope']=proposals.advance_scope(DB,s['uid'],twiggy_session)
+                        review=issue_replacement_review(s,matches[0]['dish_id'],
+                            question.model_dump(include={'lower_price','lower_spice','cuisine'}),
+                            question.cart_version,question.fingerprint)
+                        s.pop('pending_replacement',None)
+                        yield event('replacement_review',review)
+                        message='Review the verified alternatives before choosing a replacement.'
+                except (commerce.Rejected,ValueError,KeyError):
+                    s.pop('pending_replacement',None)
+                    message='The earlier replacement request is no longer current. Please repeat it.'
+                remember_chat_turn(s,body.message,message)
+                yield event('text',{'text':message})
+                yield event('done',{'provider':'application','mcp_calls':mcp_calls})
                 return
             s['_chat_turn']=s.get('_chat_turn',0)+1
             s.pop('compound_review_draft',None)
@@ -5807,6 +5924,13 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                 if evidence.get('status') != 'OK': raise ValueError('State changed')
                                 evidence=save_verified_recommendation(s,evidence)
                                 yield event('recommendations',grounded_recommendation_event(evidence,found['data'].get('source'),session=s))
+                                yield event('catalog_discovery', {
+                                    'source':found['data'].get('source'),
+                                    'diet':constrained_browse.requested_diet,
+                                    'exclusions':constrained_browse.request_allergens,
+                                    'food_query':constrained_browse.food_query,
+                                    'restaurant_query':constrained_browse.restaurant_query,
+                                })
                             else:
                                 yield event('recommendations',{'restaurants':[],'read_only':True,'allow_alternatives':False,
                                     'notice':'No verified candidates were established within the available search results.'})

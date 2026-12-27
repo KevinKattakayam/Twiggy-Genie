@@ -192,6 +192,66 @@ def carry_departure_consent(db,host,group_id,revision,member_id,*,host_removal,s
     return review['review_id']
 
 
+def capture_membership_consent(db,host,group_id,revision,stamp):
+    active=db.execute('''SELECT b.selection_id,b.quote_json,r.review_id,r.quote_id,r.quote_json,r.expires_at
+        FROM group_fractional_selections_v1 b JOIN group_shared_reviews_v1 r ON r.review_id=b.review_id
+        WHERE b.group_id=? AND b.active=1 AND r.state='PREPARED' AND r.expires_at>?''',
+        (group_id,stamp)).fetchone()
+    if not active:
+        return None
+    selection,stored,source,checksum,raw,expiry=active
+    group=groups._group(db,host,group_id,revision,host=True)
+    approvals=db.execute('''SELECT a.member_id,a.user_id,a.selection_revision
+        FROM group_shared_review_approvals_v1 a JOIN group_shared_consent_scope_v1 s
+          ON a.review_id=s.review_id AND a.member_id=s.member_id WHERE a.review_id=?
+          AND s.shared_budget_paise IS ? AND s.allow_multiple_restaurants=?''',
+        (source,group[2],groups.multiple_restaurants(db,group_id))).fetchall()
+    if not approvals:
+        return None
+    try:
+        saved=json.loads(stored)
+        payload=json.loads(raw)
+        if digest(payload)!=checksum or saved.get('schema')!=SCHEMA:
+            return None
+        if {k:v for k,v in saved.items() if k!='bindings'} != {
+                k:v for k,v in payload['basket'].items() if k!='bindings'}:
+            return None
+        computed=_compute(db,host,group_id,revision,_request_items(saved['items']),
+                          allow_empty=saved.get('individual_only') is True)
+        # An invitation increments the group revision. All other facts,
+        # including account fingerprint and catalog revision, must be equal.
+        saved['bindings']['group_revision']=revision
+        if saved!=computed:
+            return None
+    except (ValueError,TypeError,KeyError,groups.GroupConflict):
+        return None
+    return selection,stored,saved,source,checksum,expiry,approvals
+
+
+def seed_membership_consent(db,host,group_id,revision,stamp,evidence):
+    if not evidence:
+        return None
+    selection,stored,saved,source,checksum,expiry,approvals=evidence
+    try:
+        current=_compute(db,host,group_id,revision,_request_items(saved['items']),
+                         allow_empty=saved.get('individual_only') is True)
+        if {k:v for k,v in saved.items() if k!='bindings'} != {k:v for k,v in current.items() if k!='bindings'}:
+            return None
+        members=set(db.execute('''SELECT member_id,user_id,selection_revision
+            FROM collaborative_members_v1 WHERE group_id=?''',(group_id,)).fetchall())
+        eligible=members.intersection(approvals)
+        if not eligible:
+            return None
+        review=_create_review(db,host,group_id,revision,(selection,stored),current,stamp,expires_at=expiry,
+            departure={'source_review_id':source,'source_payload_sha256':checksum,
+                       'members':sorted(member for member,_,_ in eligible)})
+    except (ValueError,TypeError,KeyError,groups.GroupConflict):
+        return None
+    db.executemany('INSERT INTO group_shared_review_approvals_v1 VALUES(?,?,?,?,?)',
+                   [(review['review_id'],member,uid,rev,stamp) for member,uid,rev in eligible])
+    return review['review_id']
+
+
 def rereview_current(path,uid,group_id,revision,*,bearer_digest=None,now=None):
     """Recheck the saved complete basket after membership or fact changes.
 
@@ -374,12 +434,17 @@ def inspect(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
                 'total_paise':payload['basket']['total_paise'],
                 'previous_items':previous,'approval_required':member[1] not in approved,'all_approved':members==approved,'checkout_authorization':'NOT_GRANTED'}
 
-def approve(path,uid,group_id,review_id,*,bearer_digest=None,now=None):
+def approve(path,uid,group_id,review_id,*,allow_equivalent=False,bearer_digest=None,now=None):
     stamp=time.time() if now is None else now
     with closing(connect(path,mode='rw')) as db,db:
         db.execute('BEGIN IMMEDIATE');groups._authority(db,uid,bearer_digest)
         member,_,_=_review(db,uid,group_id,review_id,stamp)
         db.execute('INSERT OR IGNORE INTO group_shared_review_approvals_v1 VALUES(?,?,?,?,?)',(review_id,member[1],uid,member[2],stamp))
+        db.execute('DELETE FROM group_shared_consent_scope_v1 WHERE review_id=? AND member_id=?',(review_id,member[1]))
+        if allow_equivalent:
+            group=groups._group(db,uid,group_id)
+            db.execute('INSERT INTO group_shared_consent_scope_v1 VALUES(?,?,?,?)',
+                       (review_id,member[1],group[2],groups.multiple_restaurants(db,group_id)))
         return {'status':'APPROVED','checkout_authorization':'NOT_GRANTED'}
 
 def apply(path,uid,group_id,review_id,*,bearer_digest=None,now=None):

@@ -19,7 +19,8 @@ class ConversationalReplacementTest(unittest.TestCase):
     def tearDown(self):
         TargetedRepairTest.tearDown(self)
 
-    def turn(self,arguments):
+    def turn(self,arguments,message=None):
+        message = message or "Find a replacement for Menu sun."
         tool_call={'id':'independent-call','type':'function','function':{'name':'review_cart_replacement','arguments':json.dumps(arguments)}}
         response=({'role':'assistant','content':None,'tool_calls':[tool_call]}, {})
         async def local_call(mcp,name,args):
@@ -30,11 +31,11 @@ class ConversationalReplacementTest(unittest.TestCase):
             with patch.object(genie,'DB',self.db), patch.object(genie,'call',side_effect=local_call), \
                  patch.object(genie,'resilient_groq_complete',AsyncMock(return_value=response)), \
                  patch.dict(os.environ,{'GROQ_API_KEY':'fixture-only','GROQ_MODEL':'fixture-only'}):
-                return [item async for item in genie.groq_turn('Could you find a less hot option for the first item?',self.session,mcp)]
+                return [item async for item in genie.groq_turn(message,self.session,mcp)]
         return asyncio.run(run())
 
     def test_provider_tool_creates_review_only_and_preserves_other_item(self):
-        events=self.turn({'target_dish_id':'sun','lower_spice':True,'lower_price':True})
+        events=self.turn({'target_dish_id':'sun','lower_spice':True,'lower_price':True},'Find a cheaper and milder replacement for Menu sun.')
         review=next(data for kind,data in events if kind=='replacement_review')
         self.assertTrue(review['proposals'])
         self.assertEqual({i['dish_id'] for i in commerce.view(self.db,1,self.catalog)['items']},{'sun','fern'})
@@ -51,6 +52,14 @@ class ConversationalReplacementTest(unittest.TestCase):
             self.assertNotIn('replacement_review',[kind for kind,_ in events])
             self.assertFalse(self.session['proposal_ids'])
         self.assertEqual({i['dish_id'] for i in commerce.view(self.db,1,self.catalog)['items']},{'sun','fern'})
+
+    def test_provider_cannot_omit_requested_filter_or_change_target(self):
+        message='Find a cheaper and milder replacement for Menu sun.'
+        for args in (
+            {'target_dish_id':'sun','lower_price':True},
+            {'target_dish_id':'fern','lower_price':True,'lower_spice':True},
+        ):
+            self.assertNotIn('replacement_review',[kind for kind,_ in self.turn(args,message)])
 
     def test_cart_change_invalidates_review(self):
         review=next(data for kind,data in self.turn({'target_dish_id':'sun'}) if kind=='replacement_review')
@@ -69,7 +78,7 @@ class ConversationalReplacementTest(unittest.TestCase):
             with patch.object(genie,'DB',self.db), patch.object(genie,'call',side_effect=local_call), \
                  patch('httpx.AsyncClient.post',AsyncMock(return_value=response)), \
                  patch.dict(os.environ,{'OPENAI_API_KEY':'fixture-only','OPENAI_MODEL':'fixture-only'}):
-                return [item async for item in genie.openai_turn('Find a cheaper replacement.',self.session,mcp)]
+                return [item async for item in genie.openai_turn('Find a cheaper replacement for Menu sun.',self.session,mcp)]
         events=asyncio.run(run())
         self.assertIn('replacement_review',[kind for kind,_ in events])
         self.assertEqual({i['dish_id'] for i in commerce.view(self.db,1,self.catalog)['items']},{'sun','fern'})
