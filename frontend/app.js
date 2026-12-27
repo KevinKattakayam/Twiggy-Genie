@@ -858,6 +858,11 @@ function providerLabel(provider) {
       if (boundedChoices && (kind === 'meal_allocation' || kind === 'meal_repair'))
         root.append(node('p', 'Only a bounded subset of available dishes was considered; other options may exist.', 'fine'));
       if (kind === 'repair') root.append(node('p', 'Suggestions use available choices and current restrictions. Review every change before applying it; no order will be placed.' + (boundedChoices ? ' Only the first 19 available choices were considered.' : ''), 'fine'));
+      if (kind === 'repair' && result.replacement_request) {
+        const request=result.replacement_request, selected=(cart?.items||[]).find(item=>item.dish_id===request.target_dish_id);
+        const filters=[request.lower_price?'lower listed price':null,request.lower_spice?'lower listed spice':null,request.cuisine?`cuisine ${request.cuisine}`:null].filter(Boolean);
+        root.append(node('p',`Interpreted replacement: ${selected?.name || request.target_dish_id}; ${filters.length ? filters.join(', ') : 'no extra replacement filters'}. Check this interpretation before choosing. Only saved and current-order restrictions apply; add any new restriction before searching.`,'fine'));
+      }
       if (kind === 'repair' && result.search_complete === false && result.proposals.length)
         root.append(node('p','The search was bounded; other eligible choices may exist.','fine'));
       if (kind === 'repair' && result.missing_evidence && result.proposals.length)
@@ -1814,6 +1819,7 @@ function providerLabel(provider) {
         if(type==='meal_operation_review')showMealOperationReview(data);
         if(type==='meal_batch_review')showMealBatchReview(data);
         if(type==='meal_basket_review')await requestProposal(data.kind,null,null,Boolean(data.choices_truncated),{},data);
+        if(type==='replacement_review')await requestProposal('repair',null,null,false,{},data);
         if(type==='restriction_review')showRestrictionReview(data,data.kind,data.target);
         if(type==='cart')renderCart(data);
         if(type==='error')reply.textContent+=(reply.textContent?' ':'')+data.message;
