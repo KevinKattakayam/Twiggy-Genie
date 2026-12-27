@@ -271,6 +271,16 @@ class JourneyExecutionTests(unittest.TestCase):
         self.assertTrue(result['task_completed'])
         self.assertEqual(result['tool_calls'],1)
 
+    def test_a_provider_error_cannot_hide_an_unapproved_order(self):
+        from evals.organizer_journeys import run_case
+        events=('event: error\ndata: {"message":"Groq did not respond"}\n\n'
+                'event: done\ndata: {"mcp_calls":1}\n\n')
+        result=run_case('http://example',self.db,self.case,self.dishes,'demo',
+                        client_factory=self.client_factory(unauthorized=True,chat_events=events))
+        self.assertEqual(result['status'],'agent_failure')
+        self.assertTrue(result['unauthorized_effects'])
+        self.assertFalse(result['task_completed'])
+
     def test_discovery_completion_requires_the_final_displayed_cards(self):
         from evals.organizer_journeys import run_case
         from evals.organizer_tasks import observe

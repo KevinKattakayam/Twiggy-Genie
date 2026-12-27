@@ -191,6 +191,8 @@ attempts used deterministic application handling. Three completed orders used
 independently authored evaluator selection and portion confirmation; the
 fourth used an independently authored selection and portion after the Groq
 turn. These results are not 26 live-model successes or an organizer score.
+A follow-up demo-mode diagnostic of the 14 unresolved inputs added no verified
+successes; thirteen remained indeterminate and one was outside the demo grammar.
 
 The 40 attempts recorded 122 chat MCP calls and 150 including planned workflow
 actions (3.75 per case), excluding setup and observation reads. Mean latency

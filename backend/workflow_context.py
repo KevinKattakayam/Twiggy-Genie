@@ -97,6 +97,7 @@ class Workflow:
 
         UTF-8 byte division is an estimate, not a tokenizer or a billing cap.
         """
+        self.check_observed_token_limit()
         try: size=len(json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode('utf-8'))
         except (TypeError,ValueError,OverflowError):raise provider_orchestration.Exhausted('Cannot estimate provider request') from None
         estimate=(size+self.estimate_bytes_per_token-1)//self.estimate_bytes_per_token
