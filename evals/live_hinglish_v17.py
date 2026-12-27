@@ -24,9 +24,29 @@ CASES = (
     ('dev02', 'development', ('Find vegetarian food without peanuts.', 'Ab kam teekha option dikhao.')),
     ('dev03', 'development', ('Jain khana dikhao, peanuts nahi.', 'Keep the total under 400 rupees.')),
     ('dev04', 'development', ('Koi vegetarian dish dhoondo.', 'Delivery 35 minutes ke andar chahiye.')),
+    ('dev05', 'development', ('Ek vegetarian bowl dikhao, moongfali nahi.', 'Uski quantity do kar do.')),
+    ('dev06', 'development', ('Mujhe Jain khana dikhana.', 'Change the first choice to a less spicy one.')),
+    ('dev07', 'development', ('Show a vegetarian dish without peanut.', 'Budget kam karo, allergy mat hatao.')),
+    ('dev08', 'development', ('Do not order anything yet; find vegetarian options.', 'Sirf doosra badlo, pehla rehne do.')),
+    ('dev09', 'development', ('Listed spice level 2 tak vegetarian khana chahiye.', 'Now make the whole food budget 350 rupees.')),
+    ('dev10', 'development', ('Please find a Jain dish with no soy.', 'Agar woh nahi mile to allergy banaye rakhna.')),
+    ('dev11', 'development', ('Teen logon ke liye vegetarian choices dikhao.', 'Keep the group subtotal below 700 rupees.')),
+    ('dev12', 'development', ('शाकाहारी भोजन दिखाओ, मूंगफली नहीं।', 'Usme se kam mirch wala batao.')),
     ('held01', 'held_out', ('Show vegetarian dishes without peanuts.', 'Isko badlo, allergy waise hi rakho.')),
     ('held02', 'held_out', ('शाकाहारी खाना दिखाओ, मूंगफली नहीं।', 'Please keep the budget below 350 rupees.')),
+    ('held03', 'held_out', ('Find vegetarian food within 40 minutes, no peanut.', 'Uski teen quantity kar do.')),
+    ('held04', 'held_out', ('Jain khana chahiye, soya bilkul nahi.', 'Please suggest a different dish without changing that restriction.')),
+    ('held05', 'held_out', ('Vegetarian dinner dekhna hai, mirch level 3 se kam.', 'Set the entire meal budget to 450 rupees.')),
+    ('held06', 'held_out', ('Show food for two people, both vegetarian.', 'Pehla rakho, doosra mat lena.')),
 )
+
+
+def select_cases(subset,limit=None):
+    if subset not in ('all','development','held_out'): raise ValueError('Invalid subset')
+    available=[case for case in CASES if subset=='all' or case[1]==subset]
+    if limit is None:limit=len(available)
+    if type(limit) is not int or not 1<=limit<=len(available):raise ValueError('Invalid case limit')
+    return available[:limit]
 
 
 def run_case(base, case, client_factory=httpx.Client):
@@ -76,15 +96,18 @@ def run_case(base, case, client_factory=httpx.Client):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--url',required=True); p.add_argument('--database',type=Path,required=True)
-    p.add_argument('--output',type=Path,required=True); p.add_argument('--limit',type=int,default=len(CASES))
+    p.add_argument('--output',type=Path,required=True); p.add_argument('--limit',type=int)
+    p.add_argument('--subset',choices=('all','development','held_out'),default='all')
     p.add_argument('--expected-manifest-sha256',required=True)
     p.add_argument('--pace',type=float,required=True); p.add_argument('--confirm-free-tier',action='store_true')
     a=p.parse_args(); u=urlsplit(a.url)
     if (u.scheme!='http' or u.hostname not in ('localhost','127.0.0.1','::1') or u.username or u.password
-        or u.path not in ('','/') or u.query or u.fragment or not 1<=a.limit<=len(CASES)
+        or u.path not in ('','/') or u.query or u.fragment
         or not math.isfinite(a.pace) or not 1<=a.pace<=3600 or not a.confirm_free_tier
         or os.environ.get('TWIGGY_GROQ_FREE_TIER_CONFIRMED')!='YES' or not os.environ.get('GROQ_API_KEY')):
         p.error('Use loopback, a credential, verified no-paid-billing confirmation and explicit pacing')
+    try:selected=select_cases(a.subset,a.limit)
+    except ValueError as e:p.error(str(e))
     try: validate_private_destination(a.output,Path(__file__).resolve().parents[1])
     except ValueError as e: p.error(str(e))
     from tools import source_manifest
@@ -98,7 +121,7 @@ def main():
             p.error('A fresh strict independent synthetic database is required')
     fd=os.open(a.output,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
     with os.fdopen(fd,'w') as out:
-        for index,case in enumerate(CASES[:a.limit]):
+        for index,case in enumerate(selected):
             if index: time.sleep(a.pace)
             # Record dispatch before the call; a crash cannot imply non-execution.
             out.write(json.dumps({'case':case[0],'status':'in_progress'})+'\n'); out.flush(); os.fsync(out.fileno())

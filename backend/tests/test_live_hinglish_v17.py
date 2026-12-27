@@ -1,6 +1,6 @@
 import json
 import unittest
-from evals.live_hinglish_v17 import run_case
+from evals.live_hinglish_v17 import CASES, run_case, select_cases
 
 
 class Response:
@@ -23,6 +23,15 @@ class FakeClient:
 
 
 class HinglishRunnerTests(unittest.TestCase):
+    def test_development_and_holdout_are_separate_customer_turns(self):
+        self.assertEqual(len({case[0] for case in CASES}),len(CASES))
+        self.assertGreaterEqual(sum(case[1]=='development' for case in CASES),12)
+        self.assertGreaterEqual(sum(case[1]=='held_out' for case in CASES),6)
+        self.assertTrue(all(len(case[2])>=2 and all(isinstance(turn,str) for turn in case[2]) for case in CASES))
+        self.assertEqual(len(select_cases('held_out',2)),2)
+        self.assertTrue(all(case[1]=='held_out' for case in select_cases('held_out')))
+        with self.assertRaises(ValueError):select_cases('held_out',99)
+
     def test_never_supplies_interpretation_or_claims_success(self):
         created=[]
         def factory(**kwargs):

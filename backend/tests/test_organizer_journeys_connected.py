@@ -40,12 +40,27 @@ class ConnectedJourneyTests(unittest.TestCase):
                         time.sleep(.1)
                     else:self.fail('Local synthetic server unavailable')
                 case={'id':1,'text':'I want Golden Lentil Millet','profile':{'city':'Mysuru','diet':'veg','allergens':['peanut'],'budget':500},'expect':{'diet_ok':True,'no_allergen':'peanut'}}
-                dishes={'ck-103':{'veg_type':'veg','jain_friendly':True,'allergens':[],'price':190}}
+                dishes={'ck-103':{'name':'Golden Lentil Millet','veg_type':'veg','jain_friendly':True,'allergens':[],'price':190}}
                 result=run_case(base,str(db),case,dishes,'demo',{'completion':'discovery','expected':{'dish_ids':['ck-103']}})
                 self.assertEqual(result['status'],'success',result.get('reasons'))
                 self.assertTrue(result['task_completed'])
                 self.assertGreater(result['tool_calls'],0)
                 self.assertEqual(result['orders_observed'],0)
+                empty={'items':{},'total_paise':0}
+                one={'items':{'ck-103':1},'total_paise':19000}
+                two={'items':{'ck-103':2},'total_paise':38000}
+                def edit(operation,quantity,before,after):
+                    return {'action':'cart_edit','operation':operation,'dish_id':'ck-103','quantity':quantity,
+                            'evidence':'Golden Lentil Millet','before':before,'after':after}
+                plan={'steps':[edit('add',1,empty,one),edit('set',2,one,two)],'completion':'cart',
+                      'expected':{'items':{'ck-103':2},'total_paise':38000}}
+                cart_result=run_case(base,str(db),case,dishes,'demo',plan)
+                self.assertEqual(cart_result['status'],'success',cart_result.get('reasons'))
+                self.assertEqual(cart_result['cart']['items'][0]['quantity'],2)
+                removal={'steps':[edit('add',1,empty,one),edit('remove',1,one,empty)]}
+                removed=run_case(base,str(db),case,dishes,'demo',removal)
+                self.assertEqual(removed['cart']['items'],[])
+                self.assertEqual(removed['orders_observed'],0)
             finally:
                 process.terminate()
                 try:process.wait(timeout=10)

@@ -592,3 +592,24 @@ weights are not verified serving sizes. PostgreSQL Genie parity, external
 outbox delivery and independent disaster recovery remain outstanding. The
 organizer scoring contract, live provider, real-device and external acceptance
 remain open. No existing roadmap requirement has been removed.
+
+## V19 workflow continuity
+
+The A–M roadmap and provisional 226-cluster inventory remain in force. An
+owner-scoped stream cancellation target now fences later admissions and the
+customer interface warns that dispatched work may still finish. The organizer
+journey runner supports explicitly grounded refinements and revision-checked
+cart additions, quantity changes and removals, with independent source price
+and constraint checks. Its score remains provisional.
+
+A verified shared quote can enter the existing reviewed group proposal,
+application, simulated checkout and receipt flow when allocations represent
+whole purchased catalog units whose total equals the quantity. Participant
+receipt inspection exposes only the requester's own captured attribution.
+Sharing one purchased unit fractionally, arbitrary-weight checkout and
+shared-specific disruption repair remain outstanding. PostgreSQL-backed Genie
+now has a bounded authenticated unfiltered discovery and version-bound cart
+path, including a fenced operation recovery mechanism; general provider chat,
+checkout, durable workflow leases and complete PostgreSQL parity remain open.
+These are scoped implementation results, not independent live or browser
+acceptance. No earlier requirements are removed.

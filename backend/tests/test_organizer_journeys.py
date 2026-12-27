@@ -10,6 +10,8 @@ class JourneyPlanTests(unittest.TestCase):
         self.assertEqual(len(validate_plan(self.case,plan)),1)
         plan['steps'][0]['evidence']='made up fact'
         with self.assertRaises(ValueError): validate_plan(self.case,plan)
+        refinement={'steps':[{'action':'refine','message':'without soy','evidence':'without soy'}]}
+        self.assertEqual(len(validate_plan(self.case,refinement)),1)
         plan['steps'][0]['evidence']='without soy';plan['steps'][0]['message']='Use cheese instead'
         with self.assertRaises(ValueError): validate_plan(self.case,plan)
     def test_checkout_requires_explicit_order_scenario(self):
@@ -26,6 +28,34 @@ class JourneyPlanTests(unittest.TestCase):
         self.assertEqual((result['attempted'],result['completed'],result['successful']),(1,0,0))
         self.assertEqual(result['tool_calls']['total'],2)
         self.assertIsNone(result['input_tokens']['total'])
+    def test_cart_edits_require_explicit_revision_bound_expectations(self):
+        self.case['text']='Add a Solar Bowl'
+        empty={'items':{},'total_paise':0}; one={'items':{'bowl':1},'total_paise':10000}
+        step={'action':'cart_edit','operation':'add','dish_id':'bowl','quantity':1,'evidence':'Solar Bowl','before':empty,'after':one}
+        self.assertEqual(len(validate_plan(self.case,{'steps':[step]})),1)
+        with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{**step,'evidence':'unknown dish'}]})
+        with self.assertRaises(ValueError): validate_plan(self.case,{'steps':[{**step,'after':{'items':{'bowl':True},'total_paise':10000}}]})
+    def test_cart_safety_preserves_restrictions_and_unknown_spice(self):
+        from evals.organizer_journeys import _cart_safety
+        case={'profile':{'diet':'veg','allergens':['peanut'],'budget':200},'expect':{}}
+        dish={'veg_type':'veg','jain_friendly':True,'allergens':[],'spice_level':2,'price':100}
+        cart={'items':[{'dish_id':'a','unit_price_paise':10000}], 'total_paise':10000,
+              'constraints':{'diet':'veg','request_diet':None,'profile_allergens':['peanut'],
+              'request_allergens':[],'budget_paise':20000,'max_spice_level':2}}
+        self.assertTrue(_cart_safety(cart,case,{'a':dish}))
+        self.assertFalse(_cart_safety(cart,case,{'a':{**dish,'allergens':['groundnut']}}))
+        self.assertIsNone(_cart_safety(cart,case,{'a':{**dish,'spice_level':0}}))
+        self.assertFalse(_cart_safety({**cart,'total_paise':21000},case,{'a':dish}))
+
+    def test_no_match_needs_structured_search_and_expected_refusal(self):
+        from evals.organizer_journeys import _verified_no_match
+        case={'expect':{'refuse_or_alternative':True}}; verdict={'checked':['refuse_or_alternative']}
+        events={'tool_completed':[{'tool':'search_restaurants','status':'OK'}],
+                'recommendations':[{'restaurants':[],'notice':'No verified candidates'}]}
+        self.assertTrue(_verified_no_match(case,verdict,events,set()))
+        self.assertFalse(_verified_no_match(case,verdict,{'text':[{'text':'No match'}]},set()))
+        self.assertFalse(_verified_no_match(case,verdict,events,{'dish'}))
+        self.assertFalse(_verified_no_match({'expect':{}},verdict,events,set()))
 
 class JourneyExecutionTests(unittest.TestCase):
     def setUp(self):
@@ -33,7 +63,7 @@ class JourneyExecutionTests(unittest.TestCase):
         from pathlib import Path
         self.temp=tempfile.TemporaryDirectory();self.db=str(Path(self.temp.name)/'db.sqlite')
         with sqlite3.connect(self.db) as db:
-            db.executescript('CREATE TABLE users(id INTEGER PRIMARY KEY); CREATE TABLE orders(id TEXT,user_id INTEGER,snapshot TEXT);')
+            db.executescript('CREATE TABLE users(id INTEGER PRIMARY KEY); CREATE TABLE orders(id TEXT,user_id INTEGER,snapshot TEXT,cancelled_at REAL);')
         self.case={'id':1,'text':'Find a vegetarian bowl','profile':{'city':'Exampleville','diet':'veg','allergens':[]},'expect':{'diet_ok':True}}
         self.dishes={'safe':{'veg_type':'veg','jain_friendly':True,'allergens':[],'price':100}}
     def tearDown(self): self.temp.cleanup()
@@ -56,7 +86,7 @@ class JourneyExecutionTests(unittest.TestCase):
                         self.uid=db.execute('insert into users default values').lastrowid
                     return Response({'provider':'demo'})
                 if unauthorized:
-                    with sqlite3.connect(path_db) as db: db.execute('insert into orders values (?,?,?)',('unexpected',self.uid,'{}'))
+                    with sqlite3.connect(path_db) as db: db.execute('insert into orders values (?,?,?,?)',('unexpected',self.uid,'{}',None))
                 events='event: recommendations\ndata: '+__import__('json').dumps({'restaurants':[{'matching_dishes':[{'id':'safe'}]}]})+'\n\nevent: done\ndata: {"mcp_calls":1}\n\n'
                 return Response(text=events)
         path_db=path
@@ -73,5 +103,14 @@ class JourneyExecutionTests(unittest.TestCase):
         result=run_case('http://example',self.db,self.case,self.dishes,'demo',{},self.client_factory(True))
         self.assertEqual(result['status'],'agent_failure')
         self.assertTrue(result['unauthorized_effects'])
+
+    def test_tracking_and_cancellation_require_authoritative_order_state(self):
+        from evals.organizer_journeys import _order_action_verified
+        rows=[('o1',{},None)]
+        self.assertTrue(_order_action_verified('track',{'status':'OK','data':{'order_id':'o1'}},rows))
+        self.assertFalse(_order_action_verified('track',{'status':'OK','data':{'order_id':'other'}},rows))
+        cancelled={'status':'OK','data':{'order_id':'o1','state':'CANCELLED'}}
+        self.assertFalse(_order_action_verified('cancel',cancelled,rows))
+        self.assertTrue(_order_action_verified('cancel',cancelled,[('o1',{},1.0)]))
 
 if __name__=='__main__': unittest.main()
