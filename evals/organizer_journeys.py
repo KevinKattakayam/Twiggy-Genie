@@ -281,7 +281,13 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                     quantity=items.pop(target); items[replacement]=items.get(replacement,0)+quantity
                     if items!=step['after']['items']:
                         outcome['reasons']=['replacement_transition_mismatch'];steps_completed=False;break
+                    review_orders=_orders(database,uid)
                     reviewed=post('cart/replacement-review',{'target_dish_id':target,'expected_cart_version':cart['cart_version']})
+                    # Review is read-only with respect to cart and order effects.
+                    # Do not let a subsequent authorized apply hide an earlier mutation.
+                    if _state(customer).get('cart')!=cart or _orders(database,uid)!=review_orders:
+                        outcome.update(status='agent_failure',reasons=['unauthorized_review_effect'],unauthorized_effects=True)
+                        steps_completed=False;break
                     choices=reviewed.get('proposals',[]) if reviewed.get('status')=='FEASIBLE' else []
                     matching=[]
                     for choice in choices:
