@@ -1067,3 +1067,34 @@ Invalid incoming group-invitation fragments no longer revive an unrelated
 pending invitation stored in the same tab. Valid invitation handoff and
 sign-in continuity remain available. The focused test uses browser API
 fixtures; independent multi-session browser acceptance remains open.
+
+## V35 — Profile changes preserve selections for repair
+
+Saving a profile that makes an existing cart incompatible retains its items
+for review rather than deleting the basket. The cart remains ineligible for
+checkout until repaired, and previous reviews are invalidated. A local
+account-to-MCP HTTP journey verifies allergy tightening, the rejected stale
+approval, removal of the conflicting item and a fresh preview. The PostgreSQL
+profile path follows the same preservation rule; its updated path has not yet
+been exercised against a live PostgreSQL instance.
+
+## V35 — Bounded departure allocation search
+
+Reviewed departure now explores larger weight changes and coordinated changes
+across affected shared selections. Every proposed complete basket is checked
+against the current constraints and still requires unanimous revision-bound
+approval. Local tests cover two shared selections under a changed budget, a
+participant-owned lock and the single-remaining-owner boundary. Search remains
+bounded and does not prove infeasibility. Conversion to a single-owner item and
+selective approval preservation remain open.
+
+## V35 — Model cart references and conservative exclusions
+
+A confirmed model-proposed cart edit can establish a next-turn reference only
+when the customer's text uniquely names the edited catalog item. The reference
+is bound to the authoritative cart version. Explicit negated model edits and
+unreviewed exclusion wording are routed to clarification or restriction review
+before model-proposed discovery or mutation. This is a conservative guard for
+recognized wording, not proof of complete multilingual intent recognition.
+Controlled-provider local HTTP and MCP tests do not establish live-model
+accuracy or replace the independent checkout constraint checks.

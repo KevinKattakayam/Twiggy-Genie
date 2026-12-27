@@ -9,6 +9,7 @@ from contextlib import closing
 from collections import Counter
 from hashlib import sha256
 import heapq
+import itertools
 import json
 import secrets
 import time
@@ -19,6 +20,40 @@ from backend.dev_api import connect
 
 SCHEMA = 'MIXED_BASKET_V33'
 TTL = shared.SHARED_REVIEW_TTL
+
+
+def _departure_candidates(base, affected):
+    """Yield a bounded-search neighborhood, never an exhaustive allocation.
+
+    Besides individual changes, try the same owner's weight across multiple
+    affected selections and pairs of independent changes. Geometric steps can
+    reach materially different allocations without iterating 10,000 weights.
+    The caller limits complete-basket verification and discloses truncation.
+    """
+    yield base
+    positions=[(index,offset,share['member_id'],share['weight'])
+               for index in affected for offset,share in enumerate(base[index]['shares'])]
+    def adjusted(changes):
+        variant=[{**item,'shares':[dict(s) for s in item['shares']]} for item in base]
+        for index,offset,weight in changes:
+            if not 1<=weight<=10000:return None
+            variant[index]['shares'][offset]['weight']=weight
+        return variant
+    for delta in (1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192):
+        operations=[(index,offset,owner,weight+direction*delta)
+                    for index,offset,owner,weight in positions for direction in (1,-1)
+                    if 1<=weight+direction*delta<=10000]
+        for index,offset,_,weight in operations:
+            yield adjusted([(index,offset,weight)])
+        for owner in sorted({owner for _,_,owner,_ in positions}):
+            owned=[(index,offset,weight) for index,offset,member,weight in positions if member==owner]
+            if len(owned)<2:continue
+            for direction in (1,-1):
+                candidate=adjusted([(index,offset,weight+direction*delta) for index,offset,weight in owned])
+                if candidate is not None:yield candidate
+        for left,right in itertools.combinations(operations,2):
+            if left[0]==right[0]:continue
+            yield adjusted([(left[0],left[1],left[3]),(right[0],right[1],right[3])])
 
 
 def _members(db, group_id):
@@ -319,18 +354,8 @@ def departure_repair(path,uid,group_id,revision,*,bearer_digest=None,now=None):
         pending=db.execute("SELECT count(*) FROM group_mixed_reviews_v1 WHERE group_id=? AND state='PREPARED' AND expires_at>?",(group_id,stamp)).fetchone()[0]
         alternative_limit=min(alternative_limit,10-pending)
         if alternative_limit<1:raise groups.GroupConflict('Too many pending mixed reviews.')
-        def candidates():
-            yield base
-            for index in affected:
-                for share_index,share in enumerate(base[index]['shares']):
-                    for change in (1,-1):
-                        weight=share['weight']+change
-                        if not 1<=weight<=10000:continue
-                        variant=[{**item,'shares':[dict(s) for s in item['shares']]} for item in base]
-                        variant[index]['shares'][share_index]['weight']=weight
-                        yield variant
         alternatives=[];checked=0
-        for items in candidates():
+        for items in _departure_candidates(base,affected):
             if checked>=limit:break
             checked+=1
             try:

@@ -60,3 +60,7 @@ class BudgetIntentTest(unittest.TestCase):
         self.assertIsNone(interpret_budget('arrives in 30 minutes'))
         self.assertIsNone(interpret_budget('find paneer under 15 minutes'))
         self.assertIsNone(interpret_budget('add 2 portions'))
+        self.assertIsNone(interpret_budget("don't add the meal"))
+        self.assertIsNone(interpret_budget('find a dish without soy'))
+        self.assertEqual(interpret_budget("don't change my budget").reason,'unsupported_change')
+        self.assertEqual(interpret_budget('not under ₹300 total').reason,'unsupported_change')

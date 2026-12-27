@@ -1900,6 +1900,28 @@ class GenieTest(unittest.TestCase):
             self.assertEqual(c.post('/api/genie/login',json=credentials).status_code,200)
             self.assertEqual(c.get('/api/genie/orders').json()['orders'][0]['order_id'],placed['order']['order_id'])
 
+    def test_profile_restriction_preserves_cart_for_repair_and_blocks_checkout(self):
+        profile={'diet':'veg','allergens':[],'city':'Pune','address':'Test address','budget':1000}
+        credentials={'username':'profile_repair_test','password':'test-only-password'}
+        with httpx.Client(base_url=self.url,headers={'X-Twiggy-Request':'1'}) as c:
+            self.assertEqual(c.post('/api/genie/signup',json={**credentials,'profile':profile}).status_code,202)
+            self.assertEqual(c.post('/api/genie/login',json=credentials).status_code,200)
+            for dish in ('d1','d4'):
+                self.assertEqual(self.post(c,'cart',{'dish_id':dish})['result']['status'],'OK')
+            review=self.post(c,'preview')['preview']['review_id']
+            changed=self.post(c,'profile',{**profile,'allergens':['milk']})
+            self.assertFalse(changed['cart_cleared'])
+            self.assertTrue(changed['cart_needs_review'])
+            cart=c.get('/api/genie/state').json()['cart']
+            self.assertFalse(cart['checkout_ready'])
+            self.assertEqual({item['dish_id'] for item in cart['items']},{'d1','d4'})
+            self.assertEqual(self.post(c,'approve',{'stage':'order','review_id':review})['status'],'REJECTED')
+            self.assertNotEqual(self.post(c,'preview')['status'],'OK')
+            self.assertEqual(self.post(c,'cart',{'dish_id':'d1','operation':'remove'})['result']['status'],'OK')
+            repaired=c.get('/api/genie/state').json()['cart']
+            self.assertEqual([item['dish_id'] for item in repaired['items']],['d4'])
+            self.assertEqual(self.post(c,'preview')['status'],'OK')
+
     def test_usual_order_requires_history_and_revalidates_when_added(self):
         profile = {'diet':'veg', 'allergens':['peanut'], 'city':'Pune',
                    'address':'Test address', 'budget':500}

@@ -158,15 +158,15 @@ def update_profile(uid,digest,profile):
         user={'id':uid,'diet':profile.diet,'allergens':profile.allergens,'city':profile.city,
               'budget':profile.budget,'address':profile.address,'latitude':profile.latitude,'longitude':profile.longitude}
         items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
-        cleared=False
+        needs_review=False
         try:commerce.snapshot(user,conf,items,catalog,require_items=False)
         except commerce.Rejected:
-            db.params('DELETE FROM twiggy_app_v1.cart_items WHERE user_id=$1',(uid,));cleared=bool(items)
+            needs_review=bool(items)
         db.params('''UPDATE twiggy_app_v1.users SET diet=$2,allergens=$3::jsonb,city=$4,budget=$5,address=$6,
                      latitude=$7,longitude=$8,profile_revision=profile_revision+1 WHERE id=$1''',
                   (uid,profile.diet,_json(profile.allergens),profile.city,profile.budget,profile.address,profile.latitude,profile.longitude))
         db.params('UPDATE twiggy_app_v1.carts SET version=$2 WHERE user_id=$1',(uid,version+1))
-        return {'status':'OK','cart_cleared':cleared}
+        return {'status':'OK','cart_cleared':False,'cart_needs_review':needs_review}
 
 
 def customer_scope(uid,digest):

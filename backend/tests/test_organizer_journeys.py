@@ -83,6 +83,17 @@ class JourneyPlanTests(unittest.TestCase):
         self.assertEqual((result['attempted'],result['completed'],result['successful']),(1,0,0))
         self.assertEqual(result['tool_calls']['total'],2)
         self.assertIsNone(result['input_tokens']['total'])
+        self.assertEqual(result['success_rate_attempted'],0)
+
+    def test_even_sample_median_and_explicit_attempt_denominator(self):
+        results=[{'status':'success','task_completed':True,'latency_seconds':1,'tool_calls':1},
+                 {'status':'indeterminate','task_completed':False,'latency_seconds':3,'tool_calls':None,
+                  'reasons':['customer_profile_incomplete']}]
+        result=summarize(results,4)
+        self.assertEqual(result['p50_latency_seconds'],2)
+        self.assertEqual(result['success_rate_attempted'],0.5)
+        self.assertEqual(result['incomplete_customer_profiles'],1)
+        self.assertEqual(result['tool_calls']['reported_cases'],1)
     def test_cart_edits_require_explicit_revision_bound_expectations(self):
         self.case['text']='Add a Solar Bowl'
         empty={'items':{},'total_paise':0}; one={'items':{'bowl':1},'total_paise':10000}

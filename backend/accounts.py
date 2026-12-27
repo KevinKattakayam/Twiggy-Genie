@@ -127,6 +127,7 @@ def update_profile(path, uid, profile):
             commerce.snapshot(commerce.profile(db, uid), commerce.settings(db, uid),
                               commerce.rows(db, uid), commerce.catalog(db), require_items=False)
         except commerce.Rejected:
-            db.execute('DELETE FROM cart_items WHERE user_id=?', (uid,))
+            # Keep the customer's selections visible for repair. Checkout
+            # independently revalidates them against the new profile.
             return True
         return False

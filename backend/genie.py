@@ -2263,9 +2263,9 @@ async def edit_profile(body: accounts.Profile, request: Request, x_twiggy_reques
                 return result
             except commerce.Rejected:raise HTTPException(409,'Profile or session changed; review again.') from None
         require_resolved(session)
-        cleared = accounts.update_profile(DB, session['uid'], body)
+        needs_review = accounts.update_profile(DB, session['uid'], body)
         clear_pending(session)
-        return {'status':'OK', 'cart_cleared':cleared}
+        return {'status':'OK', 'cart_cleared':False, 'cart_needs_review':needs_review}
 
 
 @router.post('/session')
@@ -3818,6 +3818,27 @@ def remember_cart_reference(session, result):
         session.pop('_last_cart_reference',None)
 
 
+def remember_model_cart_reference(session, message, arguments, result):
+    """Bind only one explicitly named, confirmed model edit to the next turn."""
+    from backend.search import normalized
+    try:
+        args=json.loads(arguments)
+        cart=confirmed_cart_event(result)
+        if (not isinstance(args,dict) or not isinstance(message,str) or cart is None or
+                args.get('operation','add') not in ('add','set','replace')):
+            raise ValueError('Unconfirmed edit')
+        target=args.get('dish_id')
+        text=normalized(message)
+        matches=[item for item in cart['items'] if isinstance(item.get('name'),str) and item['name'].strip()
+                 and re.search(r'(?<!\w)'+re.escape(normalized(item['name'].strip()))+r'(?!\w)',text)]
+        if len(matches)!=1 or matches[0]['dish_id']!=target:
+            raise ValueError('Item reference not uniquely established')
+        remember_cart_reference(session,{'status':'OK','_reference_dish_id':target,
+                                         '_reference_cart_version':cart['cart_version']})
+    except (ValueError,TypeError,KeyError):
+        session.pop('_last_cart_reference',None)
+
+
 class CompoundQuantityEdit(ValueError):
     """A literal single-item grammar included another requested change."""
 
@@ -3875,10 +3896,8 @@ async def review_model_compound(message,s,mcp):
             output[key]=value
         return output
     reference=current_cart_reference(s,current)
-    prior=s.get('_last_cart_reference')
-    immediate=isinstance(prior,dict) and prior.get('turn')==s.get('_chat_turn',0)-1
     draft=compound_cart.validate_model_draft(message,json.loads(fn['arguments'],object_pairs_hook=unique),items,
-        referenced_dish_id=reference['dish_id'] if reference else '' if immediate else None)
+        referenced_dish_id=reference['dish_id'] if reference else '')
     scope=s.get('_chat_scope')
     if not isinstance(scope,str):raise ValueError('Review scope unavailable')
     review=proposals.create(DB,s['uid'],'compound_cart',scope=scope,expected_cart_version=current['cart_version'],
@@ -4054,6 +4073,21 @@ async def model_tool(mcp, name, raw_arguments, message, seen_mutations):
         args = json.loads(raw_arguments)
         if not isinstance(args, dict):
             return {'status': 'REJECTED', 'message': 'Invalid tool arguments.'}
+        # Negated mutations must never become model-authorized writes. Mixed
+        # instructions need a complete reviewed interpretation, not a partial
+        # action chosen from the sentence by the provider.
+        if name=='add_to_cart' and re.search(
+                r"(?i)(?<!\w)(?:do\s+not|don['’]?t|never|not|mat|nahin|nahi|मत|नहीं)\s+"
+                r"(?:add|put|order|remove|take|replace|swap|set|change|make|hatao|hata|badlo|badal)(?!\w)"
+                r"|(?<!\w)(?:add|put|order|remove|take|replace|swap|set|change|make|hatao|hata|badlo|badal)\s+"
+                r"(?:mat|nahin|nahi|मत|नहीं)(?!\w)",message):
+            return {'status':'CLARIFY','message':'Which cart changes do you want applied, and which should remain unchanged? Nothing was changed.'}
+        # A model-supplied dish or search filter cannot establish that an
+        # exclusion mentioned in this turn is enforced by the cart. Route it
+        # to the existing customer-controlled restriction review instead.
+        if name in {'search_restaurants','add_to_cart'} and re.search(
+                r'(?i)(?<!\w)(?:without|avoid|allerg(?:y|ic|en|ens)|free\s+of|free\s+from|bina|बिना)(?!\w)',message):
+            return {'status':'CLARIFY','message':'Please review the requested exclusion in your profile or current-order restrictions before searching or changing the cart.'}
         # A model's amount or scope is not an authorization to alter saved
         # budgets. Users can set both scopes explicitly in the budget controls.
         if name in {'search_restaurants', 'add_to_cart'} and re.search(r'(?i)(?:₹\s*\d|\b(?:rs\.?|inr)\s*\d|\b\d+\s*(?:rupees|rs)\b)', message):
@@ -4262,6 +4296,7 @@ async def openai_turn(message, s, mcp):
                 yield ('tool_completed', {'label':LABELS.get(name,'Checking your request'), 'status':result.get('status','REJECTED')})
                 if name=='add_to_cart':
                     updated=confirmed_cart_event(result)
+                    remember_model_cart_reference(s,message,item.get('arguments','{}'),result)
                     if updated is not None:yield ('cart',updated)
                 if name == 'search_restaurants' and result.get('status') == 'OK': yield ('recommendations', result['data'])
                 inputs.append({'type':'function_call_output','call_id':item['call_id'],'output':json.dumps(result, ensure_ascii=False)})
@@ -4876,6 +4911,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 yield ('tool_completed', completed)
                 if name=='add_to_cart':
                     updated=confirmed_cart_event(result)
+                    remember_model_cart_reference(s,message,function['arguments'],result)
                     if updated is not None:yield ('cart',updated)
                 if name == 'search_restaurants' and status == 'OK':
                     if type(s.get('uid')) is int and Path(DB).is_file():
@@ -5246,9 +5282,7 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                             items = current.get('data', {}).get('items', []) if current.get('status') == 'OK' else []
                             from backend.search import literal_contains
                             matches = [item for item in items if requested_edit.target is None or literal_contains(item['name'],requested_edit.target)]
-                            prior=s.get('_last_cart_reference')
-                            immediate=isinstance(prior,dict) and prior.get('turn')==s.get('_chat_turn',0)-1
-                            if requested_edit.reference and immediate and current.get('status')=='OK':
+                            if requested_edit.reference and current.get('status')=='OK':
                                 referenced=current_cart_reference(s,current['data'])
                                 matches=[referenced] if referenced else []
                             if current.get('status') != 'OK':

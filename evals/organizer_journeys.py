@@ -10,6 +10,7 @@ from collections import Counter
 import hashlib
 import json
 import math
+import statistics
 import os
 from pathlib import Path
 import re
@@ -755,6 +756,8 @@ def summarize(results,planned):
     return {'classification':'provisional organizer journey evaluation; not an official score',
             'planned':planned,'attempted':len(results),'completed':sum(r['task_completed'] for r in results),
             'successful':counts['success'],'failed':counts['agent_failure'],'indeterminate':counts['indeterminate'],
+            'success_rate_attempted':counts['success']/len(results) if results else None,
+            'incomplete_customer_profiles':sum('customer_profile_incomplete' in r.get('reasons',[]) for r in results),
             'clarification_candidates_requiring_review':sum(r.get('clarification_candidate') is True for r in results),
             'no_match_candidates_requiring_review':sum(r.get('no_match_candidate') is True for r in results),
             'checkout_review_candidates_requiring_review':sum(r.get('checkout_review_candidate') is True for r in results),
@@ -764,7 +767,7 @@ def summarize(results,planned):
             'duplicate_effects':sum(r.get('duplicate_effects') is True for r in results),
             'tool_calls':calls,'average_tool_calls':calls['total']/calls['reported_cases'] if calls['reported_cases'] else None,
             'mean_latency_seconds':sum(durations)/len(durations) if durations else None,
-            'p50_latency_seconds':durations[math.ceil(.5*len(durations))-1] if durations else None,
+            'p50_latency_seconds':statistics.median(durations) if durations else None,
             'p95_latency_seconds':durations[math.ceil(.95*len(durations))-1] if durations else None,
             'input_tokens':total('input_tokens'),'output_tokens':total('output_tokens'),'authoritative_cost':None}
 

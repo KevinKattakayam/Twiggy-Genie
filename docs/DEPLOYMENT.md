@@ -43,6 +43,18 @@ catalog note below. Use SQLite for the full customer workflow described here.
 SQLite rehearsal requires a single instance and a persistent volume. External
 HTTPS interoperability and actual deployment remain unverified.
 
+The V35 disposable local restart test exercises the actual official MCP client
+against a separate application process: an authenticated cart survives a
+restart, a simulated order survives an SQLite backup restored into an isolated
+database, a different account is denied access, and cancellation in the
+restored copy does not alter the original. It does not simulate loss of a
+production disk, restore unbacked transactions, test HTTPS, or establish
+independent disaster recovery. Run it in an environment that permits loopback:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 python -m unittest backend.tests.test_deployment_restart_v35
+```
+
 ## Repeatable local setup
 
 From the project directory, create a Python 3.12 virtual environment and

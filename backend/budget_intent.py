@@ -41,7 +41,9 @@ def interpret_budget(message: str) -> BudgetIntent | None:
         return BudgetIntent(status='clarify', reason='whole_removal_unsupported')
     unclear = BudgetIntent(status='clarify', reason='ambiguous')
     # Relative changes and negations cannot safely be turned into absolute limits.
-    if (re.search(r"(?i)\b(?:don't|not|never|without)\b", message)
+    budget_context = bool(CURRENCY.search(message) or AMOUNT.search(message) or
+        re.search(r'(?i)\b(?:budget|price|cost|spend|money)\b', message))
+    if budget_context and (re.search(r"(?i)\b(?:don't|not|never|without)\b", message)
             or re.search(r'(?i)\b(?:at\s+least|minimum|more\s+than|greater\s+than|above|over)\b', message)
             or re.search(r'(?i)\b(?:increase|raise|lower|decrease|reduce)\b.*\bby\b', message)
             or (re.search(r'(?i)\b(?:increase|raise|lower|decrease|reduce)\b', message)

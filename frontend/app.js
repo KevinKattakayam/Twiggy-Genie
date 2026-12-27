@@ -2199,7 +2199,7 @@ function providerLabel(provider) {
         $('preview').hidden = true;
         const state = await fetch('/api/genie/state');
         if (state.ok) showAccountState(await state.json());
-        announce(result.cart_cleared ? 'Profile saved. Items that no longer fit were cleared from the cart.' : 'Profile saved.');
+        announce(result.cart_needs_review ? 'Profile saved. Your cart is unchanged and needs review before checkout.' : result.cart_cleared ? 'Profile saved. The cart was cleared.' : 'Profile saved.');
       } else {
         if (!$('credentials').reportValidity()) return;
         const credentials = Object.fromEntries(new FormData($('credentials')));
