@@ -165,13 +165,17 @@ def reconstruct_fenced(database,reference,evidence_path,backup_path,key_director
                     entry=stream['entries'][str(i)]
                     if not prior or prior[1]!=entry['sha256']:raise ValueError()
                     previous=json.loads(prior[0]);_validate(previous)
-                    if _digest(previous)!=prior[1] or _id(previous['user_id'],previous['operation_id'])!=entry['evidence_id']:raise ValueError()
+                    if (_digest(previous)!=prior[1] or _id(previous['user_id'],previous['operation_id'])!=entry['evidence_id'] or
+                        previous['before']['binding']!=binding or previous['before']['backup_sha256']!=record['backup_sha256']):raise ValueError()
                     auth.verify_locked(record,policy,entry['evidence_id'],prior[1],i,previous,key_directory,required=True,purpose='twiggy.cancel-reconstruction')
-                    previous_order=db.execute('SELECT cancelled_at FROM orders WHERE id=? AND user_id=?',(previous['order_id'],previous['user_id'])).fetchone()
+                    previous_order=db.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE id=? AND user_id=?',(previous['order_id'],previous['user_id'])).fetchone()
+                    with closing(restore_lab._connect(backup_path)) as saved:
+                        previous_base=saved.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE id=? AND user_id=?',(previous['order_id'],previous['user_id'])).fetchone()
                     previous_op=db.execute('SELECT order_id,request_hash,state,cancelled_at FROM order_cancellation_operations_v1 WHERE user_id=? AND operation_id=?',(previous['user_id'],previous['operation_id'])).fetchone()
                     previous_event=db.execute('SELECT event_id,state FROM order_lifecycle_outbox_v1 WHERE order_id=? AND user_id=? AND sequence=2 AND kind=\'CANCELLED\'',(previous['order_id'],previous['user_id'])).fetchone()
-                    if previous_order!=(previous['cancelled_at'],) or previous_op!=(previous['order_id'],previous['request_hash'],'COMMITTED',previous['cancelled_at']) or previous_event!=(previous['event_id'],'DEAD'):raise ValueError()
+                    if not previous_base or previous_base[3] is not None or previous_base[2]!=previous['before']['placed_at'] or previous_order!=(*previous_base[:3],previous['cancelled_at']) or previous_op!=(previous['order_id'],previous['request_hash'],'COMMITTED',previous['cancelled_at']) or previous_event!=(previous['event_id'],'DEAD'):raise ValueError()
                 except (OSError,TypeError,KeyError,ValueError,dest.EvidenceError):raise restore_lab.RecoveryBlocked('Earlier cancellation evidence is missing or inconsistent.') from None
+            if restore_lab._hash(backup_path)!=record['backup_sha256']:raise restore_lab.RecoveryBlocked('Cancellation backup changed during verification.')
             current=db.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE id=? AND user_id=?',(body['order_id'],uid)).fetchone()
             prior=db.execute('SELECT payload_sha256 FROM cancel_reconstruction_evidence_v1 WHERE sequence=?',(sequence,)).fetchone()
             if prior:
