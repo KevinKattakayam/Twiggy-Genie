@@ -24,7 +24,7 @@ confirmation IDs and private evaluation outputs out of logs and screenshots.
 | Accounts, profiles, cart and simulated orders | Implemented. Authenticated external MCP checkout, tracking, cancellation and restart persistence have been verified. |
 | MCP and confirmation | All eight required tools were verified with an official client. Checkout is validated by backend code; totals above ₹2,000 require additional acknowledgement. |
 | Chat and constraints | A live Groq chat journey completed with Jain, peanut-excluding and whole-order budget requirements, explicit review and approval, tracking and cancellation. This does not establish correctness for every input. |
-| Tracking and streaming | Simulated tracking events were verified. The candidate streamed progressive text under production-equivalent token limits in a controlled provider test; live Groq streaming remains unverified. |
+| Tracking and streaming | Simulated tracking events were verified. The isolated staged candidate streamed a live Groq response under the production token limits and durably recorded usage; public integrated-release acceptance remains pending. |
 | Personalization, multilingual and collaboration | Implemented with focused evidence; full external collaborative checkout and broad multilingual acceptance remain open. |
 | Voice | Implemented and controlled checks passed. Physical microphone use and intelligible Hindi/Hinglish transcription remain unverified. |
 | Novel intent assurance, clarification, repair and evidence | Integrated in the release candidate; final deployed acceptance remains pending. |
@@ -84,7 +84,7 @@ the example file. See [.env.example](.env.example) for safe example values.
 | `TWIGGY_MCP_URL`, `TWIGGY_WEB_HOSTS`, `TWIGGY_MCP_HOSTS`, `TWIGGY_MCP_ORIGINS` | Internal MCP URL and explicit web/MCP host and origin allowlists. |
 | `TWIGGY_PROVIDER`, `GROQ_API_KEY`, `GROQ_MODEL` | Select the chat provider and, for Groq, its private key and enabled model. |
 | `OPENAI_API_KEY`, `OPENAI_MODEL`, `TWIGGY_GROQ_FALLBACK_PROVIDER` | Optional OpenAI provider or explicitly enabled fallback; no fallback is enabled by default. |
-| `TWIGGY_GROQ_STREAMING` | Opt in to supported provider streaming. Controlled tests cover production-equivalent token limits; live Groq streaming remains unverified. |
+| `TWIGGY_GROQ_STREAMING` | Opt in to supported provider streaming. Controlled tests and one live staged Groq turn cover production-equivalent token limits. |
 | `TWIGGY_SPEECH_PROVIDER`, `TWIGGY_GROQ_SPEECH_MODEL` | Optional Groq transcription provider and supported Whisper model; Groq speech also uses `GROQ_API_KEY`. |
 | `TWIGGY_WEATHER_OPEN_METEO_ENABLED` | Enable optional Open-Meteo weather context subject to user consent. |
 | `TWIGGY_WORKFLOW_OBSERVED_TOKEN_LIMIT`, `TWIGGY_WORKFLOW_ESTIMATED_TOKEN_LIMIT`, `TWIGGY_WORKFLOW_ESTIMATE_BYTES_PER_TOKEN`, `TWIGGY_WORKFLOW_RESERVED_OUTPUT_TOKENS` | Per-workflow observed and estimated provider-token limits and reservation parameters. Estimates are not billing caps. |

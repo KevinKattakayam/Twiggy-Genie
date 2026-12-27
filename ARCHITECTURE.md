@@ -39,7 +39,8 @@ The backend verifies identity, cart state, expiry, dietary requirements and
 budget rather than trusting model text. Unknown placement outcomes require
 reconciliation instead of a blind retry. The integrated candidate permits
 provisional provider text with token limits enabled; controlled tests verify
-durable reported and unknown usage, while live Groq streaming remains unverified.
+durable reported and unknown usage, and one isolated staged Groq turn recorded
+reported usage after progressive text.
 Tool activity and tracking have separate streaming paths. Full external
 integrated-release acceptance remains pending.
 
