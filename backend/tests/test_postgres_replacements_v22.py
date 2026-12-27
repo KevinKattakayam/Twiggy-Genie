@@ -65,6 +65,24 @@ class PostgresReplacementTests(unittest.TestCase):
         with connection(self.dsn) as db:db.params('UPDATE twiggy_app_v1.tokens SET revoked=TRUE WHERE token_hash=$1',(digest,))
         with self.assertRaises(store.Rejected):repair.acquire(uid,digest,session,proposal)
 
+    def test_reviewed_quantity_and_removal_preserve_other_items_and_fence_stale(self):
+        from backend import postgres_replacements as repair
+        from backend.postgres_workflow_pilot import connection
+        store,uid,digest=self.prepare();session='session-A'
+        review=repair.review_edit(uid,digest,session,'plate-53',2,'set',2)
+        proposal=review['proposals'][0]['proposal_id']
+        self.assertEqual({i['dish_id']:i['quantity'] for i in store.cart(uid,digest)['items']},{'plate-53':1,'plate-88':1})
+        first=repair.acquire(uid,digest,session,proposal)
+        with connection(self.dsn) as db:db.params('UPDATE twiggy_app_v1.replacement_workflow_v1 SET lease_expires_at=0 WHERE workflow_id=$1',(proposal,))
+        second=repair.acquire(uid,digest,session,proposal)
+        with self.assertRaises(store.Rejected):repair.apply(uid,digest,session,proposal,first)
+        self.assertEqual(repair.apply(uid,digest,session,proposal,second)['status'],'OK')
+        self.assertEqual({i['dish_id']:i['quantity'] for i in store.cart(uid,digest)['items']},{'plate-53':2,'plate-88':1})
+        removal=repair.review_edit(uid,digest,session,'plate-53',3,'remove',None)['proposals'][0]['proposal_id']
+        with self.assertRaises(store.Rejected):repair.acquire(uid,digest,'other-session',removal)
+        repair.apply(uid,digest,session,removal,repair.acquire(uid,digest,session,removal))
+        self.assertEqual({i['dish_id']:i['quantity'] for i in store.cart(uid,digest)['items']},{'plate-88':1})
+
     def test_competing_review_and_cart_edit_commit_at_most_one(self):
         import threading
         from backend import postgres_replacements as repair
@@ -111,6 +129,7 @@ class PostgresReplacementTests(unittest.TestCase):
         with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         url=f'http://127.0.0.1:{port}'
         provider=AsyncMock(side_effect=[(model({'food_query':'Lentil','unsupported':False}),{}),
+            (model({'target_dish_id':'plate-53','operation':'set','quantity':2},'review_cart_edit'),{}),
             (model({'target_dish_id':'plate-53','lower_price':True},'review_cart_replacement'),{})])
         env={'TWIGGY_STORAGE_BACKEND':'postgresql','TWIGGY_CATALOG_SOURCE':'unfamiliar-source',
              'TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture-only','GROQ_MODEL':'fixture-model',
@@ -138,8 +157,13 @@ class PostgresReplacementTests(unittest.TestCase):
                         response=client.post('/api/genie/cart',json={'dish_id':ident,'quantity':1,'operation':'add','operation_id':uuid4().hex,'expected_cart_version':state['cart']['cart_version'],'cart_scope':state['cart_scope']})
                         self.assertEqual(response.json()['result']['status'],'OK',response.text)
                     state=client.get('/api/genie/state').json()
-                    response=client.post('/api/genie/cart',json={'dish_id':'plate-53','quantity':2,'operation':'set','operation_id':uuid4().hex,'expected_cart_version':state['cart']['cart_version'],'cart_scope':state['cart_scope']})
-                    self.assertEqual(response.json()['result']['status'],'OK',response.text)
+                    response=client.post('/api/genie/chat',json={'message':'Make my earlier plate quantity two'}).text
+                    event=next(x for x in response.split('\n\n') if x.startswith('event: cart_edit_review\n'))
+                    proposal=json.loads(event.split('\ndata: ',1)[1])['proposals'][0]
+                    self.assertEqual(client.get('/api/genie/state').json()['cart'],state['cart'])
+                    edited=client.post('/api/genie/proposals/apply',json={'proposal_id':proposal['proposal_id']}).json()
+                    self.assertEqual(edited['status'],'OK',edited)
+                    self.assertEqual({i['dish_id']:i['quantity'] for i in edited['cart']['items']},{'plate-53':2,'plate-88':1})
                     response=client.post('/api/genie/chat',json={'message':'Please replace the previous plate with a cheaper option'}).text
                     chunks=response.split('\n\n');event=next(x for x in chunks if x.startswith('event: replacement_review\n'))
                     review=json.loads(event.split('\ndata: ',1)[1]);choice=next(p for p in review['proposals'] if p['review']['targeted_replacement']['candidate_dish_id']=='plate-77')

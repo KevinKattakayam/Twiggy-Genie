@@ -21,6 +21,45 @@ def _session(sid):
     return sha256(sid.encode()).hexdigest()
 
 
+def review_edit(uid,digest,sid,target,expected,operation,quantity):
+    """Prepare an explicit, version-bound quantity/removal review."""
+    if (not isinstance(target,str) or not 1<=len(target)<=120 or type(expected) is not int or expected<0
+        or operation not in ('set','remove') or (operation=='set' and (type(quantity) is not int or not 1<=quantity<=20))
+        or (operation=='remove' and quantity is not None)):
+        raise store.Rejected('Invalid cart change.')
+    session=_session(sid);dsn,epoch=store._settings()
+    with connection(dsn) as db,transaction(db):
+        store._guard(db,epoch);user=store._auth(db,uid,digest);generation,revision,_,catalog=store._catalog(db)
+        row=db.params('SELECT version,constraints::text FROM twiggy_app_v1.carts WHERE user_id=$1 FOR UPDATE',(uid,))
+        if not row or int(row[0][0])!=expected:raise store.Rejected('Cart version changed.')
+        from backend.postgres_genie_checkout import require_clear
+        require_clear(db,uid,epoch)
+        conf=store._conf(expected,row[0][1]);items={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
+        if target not in items:raise store.Rejected('Choose a current cart item.')
+        original=items[target];changed=dict(items)
+        if operation=='remove':del changed[target];new_quantity=0
+        else:
+            if quantity==original:raise store.Rejected('Choose a different quantity.')
+            changed[target]=quantity;new_quantity=quantity
+        try:before=commerce.snapshot(user,conf,items,catalog,require_items=False)
+        except commerce.Rejected as error:before=commerce.cart_for_review(user,conf,items,catalog,error)
+        try:after=commerce.snapshot(user,conf,changed,catalog,require_items=False)
+        except commerce.Rejected as error:
+            if new_quantity>original:raise
+            after=commerce.cart_for_review(user,conf,changed,catalog,error)
+        now=float(db.static('SELECT EXTRACT(EPOCH FROM clock_timestamp())')[0][0]);ident=secrets.token_urlsafe(24)
+        db.params('''INSERT INTO twiggy_app_v1.reviewed_replacements_v1
+         (proposal_id,user_id,session_hash,token_hash,recovery_epoch,catalog_generation,catalog_revision,cart_version,profile_hash,before_items,after_items,reviewed_snapshot,expires_at,state,proposal_kind)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,'PREPARED','cart_edit')''',
+         (ident,uid,session,digest,epoch,generation,revision,expected,_hash(user),store._json(items),store._json(changed),store._json(after),now+300))
+        db.params('''INSERT INTO twiggy_app_v1.replacement_workflow_v1
+         (workflow_id,user_id,session_hash,token_hash,recovery_epoch,deadline,state)
+         VALUES($1,$2,$3,$4,$5,$6,'ACTIVE')''',(ident,uid,session,digest,epoch,now+300))
+        return {'status':'RECONCILIATION_REQUIRED' if after.get('checkout_ready') is False else 'FEASIBLE','search_complete':True,
+                'proposals':[{'proposal_id':ident,'review':{'kind':'cart_edit','before':before,'snapshot':after,'approval_required':True,
+                    'cart_change':{'dish_id':target,'operation':operation,'before_quantity':original,'after_quantity':new_quantity}}}]}
+
+
 def review(uid,digest,sid,target,expected,filters):
     if (not isinstance(target,str) or not 1<=len(target)<=120 or type(expected) is not int or expected<0
         or not isinstance(filters,dict) or set(filters)-{'lower_price','lower_spice','cuisine'}
@@ -137,10 +176,11 @@ def apply(uid,digest,sid,ident,lease):
         from backend.postgres_genie_checkout import require_clear
         require_clear(db,uid,epoch)
         rows=db.params('''SELECT session_hash,token_hash,recovery_epoch,catalog_generation,catalog_revision,cart_version,profile_hash,
-             before_items::text,after_items::text,reviewed_snapshot::text,expires_at,state,result_version
+             before_items::text,after_items::text,reviewed_snapshot::text,expires_at,state,result_version,proposal_kind
              FROM twiggy_app_v1.reviewed_replacements_v1 WHERE proposal_id=$1 AND user_id=$2 FOR UPDATE''',(ident,uid))
         if not rows:raise store.Rejected('Review unavailable.')
-        sh,token,stored_epoch,gen,rev,version,profile,before_raw,after_raw,snapshot_raw,expires,state,result_version=rows[0]
+        sh,token,stored_epoch,gen,rev,version,profile,before_raw,after_raw,snapshot_raw,expires,state,result_version,kind=rows[0]
+        if kind not in ('replacement','cart_edit'):raise store.Rejected('Review type unavailable.')
         if sh!=session or token!=digest or int(stored_epoch)!=epoch:raise store.Rejected('Review authority changed.')
         workflows=db.params('''SELECT session_hash,token_hash,recovery_epoch,fence,lease_hash,lease_expires_at,deadline,state
           FROM twiggy_app_v1.replacement_workflow_v1 WHERE workflow_id=$1 AND user_id=$2 FOR UPDATE''',(ident,uid))
@@ -158,7 +198,12 @@ def apply(uid,digest,sid,ident,lease):
         before=json.loads(before_raw);after=json.loads(after_raw);snapshot=json.loads(snapshot_raw)
         current={r[0]:int(r[1]) for r in db.params('SELECT dish_id,quantity FROM twiggy_app_v1.cart_items WHERE user_id=$1 ORDER BY dish_id',(uid,))}
         if current!=before:raise store.Rejected('Cart changed. Request a new review.')
-        conf=store._conf(int(version),cart[0][1]);verified=commerce.snapshot(user,conf,after,catalog)
+        conf=store._conf(int(version),cart[0][1])
+        try:verified=commerce.snapshot(user,conf,after,catalog,require_items=False)
+        except commerce.Rejected as error:
+            changed=[key for key in set(before)|set(after) if before.get(key)!=after.get(key)]
+            if kind!='cart_edit' or len(changed)!=1 or after.get(changed[0],0)>=before.get(changed[0],0):raise
+            verified=commerce.cart_for_review(user,conf,after,catalog,error)
         if verified!=snapshot:raise store.Rejected('Reviewed facts changed.')
         db.params('DELETE FROM twiggy_app_v1.cart_items WHERE user_id=$1',(uid,))
         for dish,quantity in sorted(after.items()):db.params('INSERT INTO twiggy_app_v1.cart_items(user_id,dish_id,quantity) VALUES($1,$2,$3)',(uid,dish,quantity))
