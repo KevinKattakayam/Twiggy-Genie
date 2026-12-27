@@ -26,24 +26,29 @@ const chosenName=db('initial');
 const src=await (await fetch(base+'/api/catalog/source')).json();
 assert.equal(src.source,'independent-synthetic-v1'); assert.equal(src.availability_policy,'strict');
 const profile=await mkdtemp(join(tmpdir(),'twiggy-flagship-browser-'));
-const chrome=spawn(process.env.TWIGGY_CHROME || 'google-chrome',['--headless','--no-first-run','--disable-background-networking','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:'ignore'});
+const chrome=spawn(process.env.TWIGGY_CHROME || 'google-chrome',['--headless','--no-first-run','--disable-background-networking','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
+// Only classify known launch failures; raw browser stderr may contain paths or URLs.
+let launchStderr='';
+chrome.stderr.on('data',chunk=>{launchStderr=(launchStderr+chunk.toString()).slice(-16384)});
 const exited=observeExit(chrome);
 const results={classification:'real browser and HTTP/MCP; mocked Groq intent and deterministic workflow routing; independent synthetic catalog',viewports:[],page_errors:0,failed_requests:[],expected_auth_responses:[],functional_status:'INCOMPLETE',cleanup_status:'PENDING',status:'FAIL'};
-let ws, target, functionalError;
-async function until(fn) { for(let i=0;i<240;i++){ const v=await fn(); if(v)return v; await delay(100); } throw Error('Browser condition timed out'); }
+let ws, target, functionalError, sendDiagnostic, step='chrome_debug_port';
+async function until(fn) { for(let i=0;i<240;i++){ const v=await fn(); if(v)return v; if(step==='chrome_debug_port' && (chrome.exitCode!==null || chrome.signalCode!==null)) throw Error('Chrome exited before creating its debugging port'); await delay(100); } throw Error('Browser condition timed out: '+step); }
 try {
  const port=await until(async()=>{try{return (await readFile(join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0]}catch{return null}});
- const tabs=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+ step='debug_connection'; const tabs=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
  ws=new WebSocket(tabs.find(t=>t.type==='page').webSocketDebuggerUrl);
  await new Promise((ok,fail)=>{ws.onopen=ok;ws.onerror=fail});
  let id=0; const pending=new Map(), monitor=new BrowserRequestMonitor(origin.origin,results);
  ws.onmessage=({data})=>{const m=JSON.parse(data); if(m.method==='Runtime.exceptionThrown')results.page_errors++;
+   if(m.method==='Runtime.consoleAPICalled' && m.params.type==='error') results.console_errors=(results.console_errors||0)+1;
    if(m.method==='Network.requestWillBeSent')monitor.request(m.params.requestId,m.params.request);
    if(m.method==='Network.loadingFailed')monitor.failed(m.params.requestId,m.params.canceled);
    if(m.method==='Network.loadingFinished')monitor.finished(m.params.requestId);
    if(m.method==='Network.responseReceived')monitor.response(m.params.requestId,m.params.response);
    if(!pending.has(m.id))return; const p=pending.get(m.id);pending.delete(m.id);m.error?p.reject(Error(m.error.message)):p.resolve(m.result)};
  const send=(method,params={})=>new Promise((resolve,reject)=>{const n=++id;pending.set(n,{resolve,reject});ws.send(JSON.stringify({id:n,method,params}))});
+ sendDiagnostic=send;
  const js=async expression=>{const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error('Browser evaluation failed');return r.result.value};
  const check=e=>until(()=>js(e));
  const click=async s=>{
@@ -59,28 +64,28 @@ try {
  for(const [name,width,height] of [['desktop',1440,900],['mobile',390,844]]) {
   await send('Network.clearBrowserCookies');await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:name==='mobile'});
   const expectedProbes=results.expected_auth_responses.length+1;
-  monitor.beginNavigation();await send('Page.navigate',{url:base+'/'});await check("document.readyState==='complete' && !document.querySelector('#onboarding').hidden");
+  step=name+'_navigation';monitor.beginNavigation();await send('Page.navigate',{url:base+'/'});await check("document.readyState==='complete' && !document.querySelector('#onboarding').hidden");
   await until(()=>results.expected_auth_responses.length===expectedProbes);monitor.finishStartup();
   assert(await js('document.documentElement.scrollWidth <= innerWidth'));
   await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});
   assert(await js("document.activeElement.matches(':focus-visible')"));await screenshot(name+'-entry');
   await js("document.querySelector('#entry [name=city]').value='Mysuru';document.querySelector('#entry [name=diet]').value='nonveg';document.querySelector('#entry [name=allergens]').value='peanut';document.querySelector('#entry [name=budget]').value=999");
-  await click('#entry button[type=submit]');await check("!document.querySelector('#chat-panel').hidden");
+  step=name+'_authentication';await click('#entry button[type=submit]');await check("!document.querySelector('#chat-panel').hidden");
   assert.equal(await js("fetch('/api/genie/state',{cache:'no-store'}).then(r=>r.status)"),200);
-  await chat('Plan three meals: vegetarian, Jain and two portions of an egg dish, under 900 total without peanuts. Lock the Jain meal to '+chosenName+'.');
+  step=name+'_intent_review';await chat('Plan three meals: vegetarian, Jain and two portions of an egg dish, under 900 total without peanuts. Lock the Jain meal to '+chosenName+'.');
   await check("!document.querySelector('#proposal').hidden && document.querySelector('#proposal').textContent.includes('Proposed meals')");
   let state=db('state');assert.equal(state.intent,null);assert.deepEqual(state.cart,{});assert.equal(state.orders,0);
   assert(await js("document.querySelector('#proposal').textContent.includes('locked') && document.querySelector('#proposal').textContent.includes('selected item')"));await screenshot(name+'-intent-review');
   await click('#proposal button.primary');await check("document.querySelector('#proposal').hidden");state=db('state');assert.equal(state.intent.slots.length,3);assert.deepEqual(state.intent.slots.map(s=>s.quantity),[1,1,2]);assert(state.intent.slots[1].locked);assert.equal(state.intent.slots[2].requirements.required_kind,'egg');
-  await chat('Find a complete basket for these meals.');await check("!document.querySelector('#proposal').hidden && document.querySelector('#proposal').textContent.includes('Proposed cart:')");
+  step=name+'_allocation';await chat('Find a complete basket for these meals.');await check("!document.querySelector('#proposal').hidden && document.querySelector('#proposal').textContent.includes('Proposed cart:')");
   assert.deepEqual(db('state').cart,{});await screenshot(name+'-allocation-review');await click('#proposal button.primary');await check("document.querySelector('#proposal').hidden && document.querySelector('#count').textContent==='4'");
   assert.equal(db('oracle'),true);const before=db('state');assert.equal(Object.values(before.cart).reduce((a,b)=>a+b,0),4);assert.equal(before.orders,0);target=db('disable');
-  await chat('Please repair the meals after the unavailable item.');await check("!document.querySelector('#proposal').hidden && document.querySelector('#proposal').textContent.includes('Proposed cart:')");
+  step=name+'_repair';await chat('Please repair the meals after the unavailable item.');await check("!document.querySelector('#proposal').hidden && document.querySelector('#proposal').textContent.includes('Proposed cart:')");
   assert.deepEqual(db('state').cart,before.cart);assert(await js("document.querySelector('#proposal').textContent.includes('locked')"));await screenshot(name+'-repair-review');
   await click('#proposal button.primary');await check("document.querySelector('#proposal').hidden && document.querySelector('#count').textContent==='4'");
   assert.equal(db('oracle'),true);const after=db('state');assert.notEqual(after.allocation.first,before.allocation.first);assert.equal(after.allocation.second,before.allocation.second);assert.equal(after.allocation.third,before.allocation.third);assert.equal(after.orders,0);
   assert.equal(await js("fetch('/api/genie/meal-intent/allocation').then(r=>r.json()).then(x=>x.status)"),'CONSISTENT');
-  await click('#review');await check("!document.querySelector('#preview').hidden && !!document.querySelector('#preview button.primary')");
+  step=name+'_checkout';await click('#review');await check("!document.querySelector('#preview').hidden && !!document.querySelector('#preview button.primary')");
   assert(await js("document.querySelector('#preview').textContent.includes('allergens: peanut') && !document.querySelector('#preview').textContent.includes('allergens: peanut, peanut')"));await screenshot(name+'-checkout-review');
   await click('#preview button.primary');await check("!document.querySelector('#order').hidden && document.querySelector('#order').textContent.includes('SIMULATED ORDER')");
   assert.equal(db('state').orders,1);assert(await js('document.documentElement.scrollWidth <= innerWidth'));await js("document.querySelector('#order').scrollIntoView({block:'center'})");await screenshot(name+'-order');
@@ -89,6 +94,19 @@ try {
  assert.equal(results.page_errors,0);assert.deepEqual(results.failed_requests,[]);assert.equal(results.expected_auth_responses.length,2);results.functional_status='PASS';
 } catch (error) {
  functionalError=error; results.functional_status='FAIL'; results.functional_error_type=error.name || 'Error';
+ results.failed_step=step; results.application_readiness='passed before browser launch';
+ results.chrome_exit_code=chrome.exitCode; results.chrome_signal=chrome.signalCode;
+ results.chrome_launch_diagnostic=/failed to move to new namespace|operation not permitted|no usable sandbox|zygote_host_impl/i.test(launchStderr)?'sandbox_or_namespace_failure':/error while loading shared libraries/i.test(launchStderr)?'missing_shared_library':launchStderr?'other_chrome_stderr':'no_chrome_stderr';
+ if (/(?:suid|setuid) sandbox helper binary.*not configured correctly/is.test(launchStderr)) results.chrome_launch_diagnostic='setuid_sandbox_helper_misconfigured';
+ if (sendDiagnostic && ws?.readyState===WebSocket.OPEN) {
+   try {
+     const bounded=(promise)=>Promise.race([promise,delay(3000).then(()=>{throw Error('Diagnostic timed out')})]);
+     const page=await bounded(sendDiagnostic('Runtime.evaluate',{expression:"JSON.stringify({path:location.pathname==='/'?'/':'[redacted]',ready:document.readyState,onboarding:!!document.querySelector('#onboarding')&&!document.querySelector('#onboarding').hidden,chat:!!document.querySelector('#chat-panel')&&!document.querySelector('#chat-panel').hidden,proposal:!!document.querySelector('#proposal')&&!document.querySelector('#proposal').hidden})",returnByValue:true}));
+     results.safe_dom=JSON.parse(page.result.value);
+     const shot=await bounded(sendDiagnostic('Page.captureScreenshot'));
+     await writeFile(join(output,'failure.png'),Buffer.from(shot.data,'base64'),{flag:'wx',mode:0o600});
+   } catch { results.failure_capture='unavailable'; }
+ }
 } finally {
  await finishAcceptance({results,functionalError,cleanup:async()=>{
    let restoreError, socketError;
