@@ -62,6 +62,40 @@ or print the key. Speech and context features require their own supported
 provider configuration and authorization. See [deployment](docs/DEPLOYMENT.md)
 for production settings, migration, backups, HTTPS and admission limits.
 
+### Environment reference
+
+The application reads its process environment; it does not automatically load
+`.env.example`. That file contains commented examples and is not a production
+environment file. Production requires `TWIGGY_PRODUCTION=1`, an absolute
+persistent database path, an explicit catalog source and host allowlists, and
+both per-workflow token limits. Provider credentials are required only for the
+chosen provider and enabled features; supply them through a private environment
+file or secret manager. Never replace an existing production environment with
+the example file. See [.env.example](.env.example) for safe example values.
+
+| Variables | Purpose |
+| --- | --- |
+| `TWIGGY_DEV_DB`, `TWIGGY_STORAGE_BACKEND`, `TWIGGY_CATALOG_SOURCE`, `TWIGGY_PRODUCTION` | Database location and backend, catalog provenance and production admission. Full application deployment uses SQLite. |
+| `TWIGGY_MCP_URL`, `TWIGGY_WEB_HOSTS`, `TWIGGY_MCP_HOSTS`, `TWIGGY_MCP_ORIGINS` | Internal MCP URL and explicit web/MCP host and origin allowlists. |
+| `TWIGGY_PROVIDER`, `GROQ_API_KEY`, `GROQ_MODEL` | Select the chat provider and, for Groq, its private key and enabled model. |
+| `OPENAI_API_KEY`, `OPENAI_MODEL`, `TWIGGY_GROQ_FALLBACK_PROVIDER` | Optional OpenAI provider or explicitly enabled fallback; no fallback is enabled by default. |
+| `TWIGGY_GROQ_STREAMING` | Opt in to supported provider streaming. Progressive text under the current production token budget remains unverified. |
+| `TWIGGY_SPEECH_PROVIDER`, `TWIGGY_GROQ_SPEECH_MODEL` | Optional Groq transcription provider and supported Whisper model; Groq speech also uses `GROQ_API_KEY`. |
+| `TWIGGY_WEATHER_OPEN_METEO_ENABLED` | Enable optional Open-Meteo weather context subject to user consent. |
+| `TWIGGY_WORKFLOW_OBSERVED_TOKEN_LIMIT`, `TWIGGY_WORKFLOW_ESTIMATED_TOKEN_LIMIT`, `TWIGGY_WORKFLOW_ESTIMATE_BYTES_PER_TOKEN`, `TWIGGY_WORKFLOW_RESERVED_OUTPUT_TOKENS` | Per-workflow observed and estimated provider-token limits and reservation parameters. Estimates are not billing caps. |
+| `TWIGGY_WORKFLOW_SECONDS`, `TWIGGY_WORKFLOW_PROVIDER_ATTEMPTS`, `TWIGGY_WORKFLOW_PROVIDER_SECONDS`, `TWIGGY_WORKFLOW_MCP_CALLS` | Workflow time, provider attempt/time and MCP-call bounds. |
+| `TWIGGY_GROQ_SHARED_TOKEN_LIMIT`, `TWIGGY_OPENAI_SHARED_TOKEN_LIMIT` | Optional durable provider-wide token policies. Stored policies survive environment removal; incompatible settings and unknown usage fail closed. Review existing state before changing them. |
+| `TWIGGY_CITY_DISCOVERY_MAX_CANDIDATES`, `TWIGGY_TARGETED_REPAIR_CANDIDATES` | Candidate limits for city discovery and reviewed cart repair. |
+| `TWIGGY_GROUP_REPAIR_CANDIDATES`, `TWIGGY_GROUP_REPAIR_ALLOCATION_CANDIDATES`, `TWIGGY_GROUP_REPAIR_COMBINATIONS`, `TWIGGY_GROUP_REPAIR_ALTERNATIVES` | Bounded collaborative repair and allocation search. |
+| `TWIGGY_MIXED_REPAIR_CANDIDATES`, `TWIGGY_MIXED_REPAIR_COMBINATIONS`, `TWIGGY_MIXED_REPAIR_TRADEOFF_COMBINATIONS`, `TWIGGY_MIXED_REPAIR_CHOICES_PER_SELECTION`, `TWIGGY_MIXED_REPAIR_ALTERNATIVES`, `TWIGGY_MIXED_DEPARTURE_CANDIDATES` | Bounds for mixed-basket repair, trade-offs, selection and departure. |
+| `TWIGGY_OTEL_ENABLED`, `TWIGGY_OTEL_EXPORT_DIRECTORY`, `TWIGGY_OTEL_METRIC_INTERVAL_SECONDS`, `TWIGGY_HTTP_TELEMETRY_LOG`, `TWIGGY_RUNTIME_TELEMETRY_LOG` | Optional telemetry and local export. Enable only under a reviewed private logging policy. |
+| `TWIGGY_RECOVERY_REFERENCE`, `TWIGGY_EVIDENCE_KEY_DIRECTORY`, `TWIGGY_PLANNED_RECOVERY_PILOT` | Optional recovery references, private evidence-signing keys and synthetic-only recovery pilot. Not ordinary startup settings. |
+| `TWIGGY_POSTGRES_DSN`, `TWIGGY_POSTGRES_RECOVERY_EPOCH`, `TWIGGY_POSTGRES_REVIEW_CHECKPOINT_TTL_SECONDS`, `TWIGGY_POSTGRES_REVIEW_CHECKPOINT_LIMIT` | Settings for the bounded PostgreSQL foundations; full feature parity is not established. |
+
+CLI-only test and operator scripts have separate environment options documented
+alongside those tools. Recheck this reference against the final integrated source
+before activation.
+
 ## Dataset and attribution
 
 The supplied problem statement and dataset are provided by **India AI Open by
