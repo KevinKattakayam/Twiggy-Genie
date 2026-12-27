@@ -86,8 +86,16 @@ async def choose(adapters, required, state, budget, *, tool_dispatched=False, re
             last=error;classification='timeout'
         except Exception as error:
             outcome='failure'
-            if execution is not None and execution.journal_attempt is not None:
-                execution.attempt_transition('DISPATCH_POSSIBLE','USAGE_UNKNOWN')
+            if execution is not None:
+                usage=getattr(error,'reported_usage',None)
+                if (getattr(error,'classification',None)=='malformed_response'
+                        and isinstance(usage,dict)
+                        and all(type(usage.get(key)) is int and usage[key]>=0
+                                for key in ('prompt_tokens','completion_tokens'))):
+                    execution.attempt_transition('DISPATCH_POSSIBLE','RESPONSE_RECEIVED')
+                    execution.record_usage(usage,'prompt_tokens','completion_tokens')
+                elif execution.journal_attempt is not None:
+                    execution.attempt_transition('DISPATCH_POSSIBLE','USAGE_UNKNOWN')
             last=error;classification=getattr(error,'classification',None)
         except BaseException:
             if execution is not None:execution.attempt_transition('DISPATCH_POSSIBLE','USAGE_UNKNOWN')

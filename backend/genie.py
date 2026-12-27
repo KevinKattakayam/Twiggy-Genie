@@ -5154,6 +5154,7 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
     total_calls = 0
     unsafe_tool_dispatched=False
     fallback_after_commit=False
+    stream_recovery_used=False
     from backend import provider_orchestration
     from backend import workflow_context
     execution=workflow_context.CURRENT.get()
@@ -5222,7 +5223,32 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                                         get.cancel()
                                         try:await get
                                         except asyncio.CancelledError:pass
-                                selected,_,(assistant,usage)=await task
+                                try:
+                                    selected,_,(assistant,usage)=await task
+                                except groq.GroqError as error:
+                                    can_recover=(not stream_recovery_used and not exposed[0]
+                                        and not unsafe_tool_dispatched and not cart_updated
+                                        and error.classification=='malformed_response'
+                                        and isinstance(error.reported_usage,dict)
+                                        and (execution is None or (
+                                            execution.mutation_state in ('PRE_MUTATION','READ_ONLY')
+                                            and execution.journal_attempt is None)))
+                                    if not can_recover:
+                                        raise
+                                    stream_recovery_used=True
+                                    metrics=CHAT_METRICS.get()
+                                    if metrics is not None:
+                                        for dest,source in (('input_tokens','prompt_tokens'),('output_tokens','completion_tokens')):
+                                            metrics[dest]=metrics.get(dest,0)+error.reported_usage[source]
+                                    if execution is not None:
+                                        execution.check_observed_token_limit()
+                                        execution.admit_provider_request({'messages':messages,'tools':tools},groq.MAX_COMPLETION_TOKENS)
+                                    recovery=orchestration.Adapter('groq',model,frozenset({'structured_tools'}),
+                                        lambda:resilient_groq_complete(http,key,model,messages,tools))
+                                    selected,_,(assistant,usage)=await orchestration.choose(
+                                        [recovery],frozenset({'structured_tools'}),
+                                        orchestration.ExecutionState.READ_ONLY if total_calls else orchestration.ExecutionState.PRE_MUTATION,
+                                        provider_budget)
                             finally:
                                 if not task.done():
                                     task.cancel()
@@ -5880,9 +5906,11 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
             # Resolve compound cart requests before budget, spice, restriction,
             # or provider routing can apply just one part of the request.
             compound_intent = compound_cart.extract(body.message) if compound_requested else None
-            if not compound_requested and re.match(r'(?i)\s*(?:please\s+)?(?:replace|swap)\b',body.message):
+            if not compound_requested and not re.search(r'(?i)\b(?:aur|phir)\b|और|फिर',body.message):
                 single=compound_cart.extract(body.message,allow_single=True)
-                if single and len(single.operations)==1 and single.operations[0].operation=='replace':
+                if (single and len(single.operations)==1
+                        and single.operations[0].operation in ('add','replace')
+                        and not single.operations[0].negated):
                     compound_intent=single
             if compound_intent is not None and any(
                     (compound_cart.recommendation_position(phrase,1) is not None
@@ -6004,6 +6032,9 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                     if compound_intent is not None:
                         yield event('tool_started',{'label':'Checking combined cart changes','source':'application'})
                         try:
+                            if (unreviewed_search(s) and any(operation.operation!='remove' and not operation.negated
+                                                            for operation in compound_intent.operations)):
+                                raise commerce.Rejected('Review the earlier search requirements before changing the cart.')
                             from backend.chat_continuation import CompoundReview
                             fingerprint=proposals.clarification_fingerprint(DB,s['uid'])
                             current=await view(mcp)

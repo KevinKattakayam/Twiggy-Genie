@@ -16,9 +16,10 @@ authentication_failed = False
 
 class GroqError(Exception):
     """Carries a fixed, user-safe message, never an upstream response body."""
-    def __init__(self,message,*,classification='unknown_provider_failure',http_status=None,code=None,retry_after_seconds=None):
+    def __init__(self,message,*,classification='unknown_provider_failure',http_status=None,code=None,retry_after_seconds=None,reported_usage=None):
         super().__init__(message)
         self.classification=classification;self.http_status=http_status;self.code=code;self.retry_after_seconds=retry_after_seconds
+        self.reported_usage=reported_usage
 
 
 async def _bounded_stream_lines(response):
@@ -142,7 +143,13 @@ async def complete_stream(http, key, model, messages, tools, on_text):
             'frame_count':min(frame_count,262145),'frame_bytes':min(frame_bytes,1048580),
             'terminal_marker':done,'finish_reason':reason if reason in ('stop','tool_calls','length') else 'other' if reason is not None else None,
             'tool_count':len(calls)})
-        raise GroqError('The provider response was incomplete. Review the cart before continuing.',classification='malformed_response') from None
+        # Only a terminal stream with explicit numeric usage can settle the
+        # durable provider reservation. Partial streams remain usage-unknown.
+        reported=({key:usage[key] for key in ('prompt_tokens','completion_tokens')}
+                  if done and all(type(usage.get(key)) is int and usage[key]>=0
+                                  for key in ('prompt_tokens','completion_tokens')) else None)
+        raise GroqError('The provider response was incomplete. Review the cart before continuing.',
+                        classification='malformed_response',reported_usage=reported) from None
 
 
 def provider_error_details(response):

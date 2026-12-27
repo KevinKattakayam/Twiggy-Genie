@@ -49,6 +49,110 @@ class GroqTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[0]['frame_count'],1)
         self.assertNotIn('private',json.dumps(records))
 
+    async def test_durable_terminal_malformed_stream_recovers_once_before_mutation(self):
+        import sqlite3,tempfile
+        from pathlib import Path
+        from backend import workflow_context
+        from backend.tests.test_durable_provider_attempts import _lease_migration
+        from backend.tests.test_provider_stream_v36 import Pieces,frame
+        with tempfile.TemporaryDirectory() as tmp:
+            path=str(Path(tmp)/'db')
+            sqlite3.connect(path).close()
+            _lease_migration(path)
+            execution=workflow_context.Workflow.start(1,estimated_token_limit=100000,reserved_output_tokens=100)
+            execution.journal_path=path
+            execution.journal_session='fixture-session'
+            marker=workflow_context.CURRENT.set(execution)
+            requests=[]
+            def handler(request):
+                body=json.loads(request.content)
+                requests.append(body)
+                if body.get('stream'):
+                    usage=('data: '+json.dumps({'choices':[],'usage':{'prompt_tokens':12,'completion_tokens':3}})+'\n\n').encode()
+                    fragment={'tool_calls':[{'index':0,'id':'partial','type':'function',
+                        'function':{'name':'add_to_cart','arguments':'{\"dish_id\":'}}]}
+                    return httpx.Response(200,stream=Pieces([frame(fragment,'length'),usage,b'data: [DONE]\n\n']))
+                return reply(text='Please choose a dish.')
+            client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])),call_tool=AsyncMock())
+            try:
+                with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-recovery','TWIGGY_GROQ_STREAMING':'1'}), \
+                     patch.object(genie.httpx,'AsyncClient',return_value=client):
+                    events=[item async for item in genie.groq_turn('Hello',{'history':[],'token':'fixture'},mcp)]
+                execution.finish_journal()
+            finally:
+                workflow_context.CURRENT.reset(marker)
+            self.assertEqual(len(requests),2)
+            self.assertTrue(requests[0]['stream'])
+            self.assertNotIn('stream',requests[1])
+            mcp.call_tool.assert_not_awaited()
+            self.assertIn('Please choose a dish.',''.join(data.get('text','') for kind,data in events if kind=='text'))
+            with sqlite3.connect(path) as db:
+                states=db.execute('SELECT state,reported_input,reported_output FROM provider_attempts_v1 ORDER BY rowid').fetchall()
+            self.assertEqual(states,[('REPORTED',12,3),('REPORTED',20,5)])
+
+    async def test_stream_recovery_never_retries_429_partial_or_visible_output(self):
+        from backend.tests.test_provider_stream_v36 import Pieces,frame
+        for name,response in (
+            ('rate',httpx.Response(429,headers={'retry-after':'30'})),
+            ('partial',httpx.Response(200,stream=Pieces([frame({},'length')]))),
+            ('visible',httpx.Response(200,stream=Pieces([
+                frame({'content':'A provisional answer with detail. '*10}),
+                frame({},'length'),
+                ('data: '+json.dumps({'choices':[],'usage':{'prompt_tokens':12,'completion_tokens':3}})+'\n\n').encode(),
+                b'data: [DONE]\n\n']))),
+        ):
+            with self.subTest(name=name):
+                requests=[]
+                def handler(request):
+                    requests.append(request)
+                    return response
+                client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+                mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
+                with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-'+name,'TWIGGY_GROQ_STREAMING':'1'}), \
+                     patch.object(genie.httpx,'AsyncClient',return_value=client):
+                    events=[item async for item in genie.groq_turn('Hello',{'history':[],'token':'fixture'},mcp)]
+                self.assertEqual(len(requests),1)
+                self.assertTrue(any(kind=='error' for kind,_ in events))
+
+    async def test_durable_recovery_respects_attempts_unknown_usage_and_mutation_state(self):
+        import sqlite3,tempfile
+        from pathlib import Path
+        from backend import workflow_context
+        from backend.tests.test_durable_provider_attempts import _lease_migration
+        from backend.tests.test_provider_stream_v36 import Pieces,frame
+        for name in ('attempt_limit','unknown_usage','prior_mutation'):
+            with self.subTest(name=name),tempfile.TemporaryDirectory() as tmp:
+                path=str(Path(tmp)/'db')
+                sqlite3.connect(path).close()
+                _lease_migration(path)
+                execution=workflow_context.Workflow.start(1,attempts=1 if name=='attempt_limit' else 3)
+                execution.journal_path=path
+                execution.journal_session='fixture-session'
+                if name=='prior_mutation':
+                    execution.mutation_state='UNKNOWN_MUTATION_OUTCOME'
+                marker=workflow_context.CURRENT.set(execution)
+                requests=[]
+                usage=('data: '+json.dumps({'choices':[],'usage':{'prompt_tokens':12,'completion_tokens':3}})+'\n\n').encode()
+                pieces=[frame({},'length')]
+                if name!='unknown_usage':pieces.extend([usage,b'data: [DONE]\n\n'])
+                def handler(request):
+                    requests.append(request)
+                    return httpx.Response(200,stream=Pieces(pieces))
+                client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+                mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
+                try:
+                    with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-'+name,'TWIGGY_GROQ_STREAMING':'1'}), \
+                         patch.object(genie.httpx,'AsyncClient',return_value=client):
+                        events=[item async for item in genie.groq_turn('Hello',{'history':[],'token':'fixture'},mcp)]
+                finally:
+                    workflow_context.CURRENT.reset(marker)
+                self.assertEqual(len(requests),1)
+                self.assertTrue(any(kind=='error' for kind,_ in events))
+                with sqlite3.connect(path) as db:
+                    states=db.execute('SELECT state FROM provider_attempts_v1').fetchall()
+                self.assertEqual(states,[('USAGE_UNKNOWN' if name=='unknown_usage' else 'REPORTED',)])
+
     async def test_estimated_budget_stops_before_provider_dispatch(self):
         from backend import workflow_context
         ctx=workflow_context.Workflow.start(17,estimated_token_limit=1,reserved_output_tokens=1)
@@ -485,25 +589,20 @@ class GroqTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(groq.GroqError, 'timed out'):
                     await groq.complete(http, 'fixture-key', 'fixture-model', [], [])
 
-    async def test_rejected_then_successful_cart_update_reports_both(self):
-        constraints = {'budget_source': 'profile_default', 'request_allergens': [], 'max_eta_minutes': None}
-        current = {'status': 'OK', 'data': {'cart_version': 1, 'constraints': constraints}}
-        tool = AsyncMock(side_effect=[
-            current, {'status': 'REJECTED', 'message': 'Cart update rejected'},
-            current, {'status': 'OK', 'data': {'items': [{'dish_id': 'dal', 'quantity': 2}]}},
-        ])
-        events, _, _ = await self.run_turn([
-            reply(tool_call('add_to_cart', '{"dish_id":"bad","quantity":2}', 'first')),
-            reply(tool_call('add_to_cart', '{"dish_id":"dal","quantity":2,"operation":"set"}', 'second')),
-            reply(text='Done'),
-        ], message='Please change the cart', call=tool)
-        text = ''.join(data['text'] for kind, data in events if kind == 'text')
-        self.assertIn('step could not be completed', text)
-        self.assertIn('cart update succeeded', text)
-        self.assertEqual([data['status'] for kind, data in events if kind == 'tool_completed'], ['REJECTED', 'OK'])
-        diagnostics = [data['diagnostic'] for kind, data in events if kind == 'tool_completed']
-        self.assertEqual([d['mutation_sent'] for d in diagnostics], [True, True])
-        self.assertEqual([d['category'] for d in diagnostics], ['OTHER', 'OK'])
+    async def test_ambiguous_followup_cart_change_never_reaches_mcp(self):
+        current = {'status':'OK','data':{'cart_version':1,'constraints':{
+            'budget_source':'profile_default','request_allergens':[],'max_eta_minutes':None}}}
+        tool = AsyncMock(side_effect=[current,{'status':'REJECTED','message':'Cart update rejected'}])
+        events,_,_ = await self.run_turn([
+            reply(tool_call('add_to_cart','{"dish_id":"bad","quantity":2}','first')),
+            reply(tool_call('add_to_cart','{"dish_id":"dal","quantity":2,"operation":"set"}','second')),
+        ],message='Please change the cart',call=tool)
+        text=''.join(data['text'] for kind,data in events if kind=='text')
+        self.assertIn('review the requested cart change',text)
+        completed=[data for kind,data in events if kind=='tool_completed']
+        self.assertEqual([entry['status'] for entry in completed],['REJECTED','REJECTED'])
+        self.assertEqual([entry['diagnostic']['mutation_sent'] for entry in completed],[True,False])
+        self.assertEqual([entry.args[1] for entry in tool.await_args_list],['view_cart','add_to_cart'])
 
     async def test_quantity_mismatch_is_identified_before_mcp_mutation(self):
         current = {'status':'OK', 'data':{'cart_version':2, 'items':[

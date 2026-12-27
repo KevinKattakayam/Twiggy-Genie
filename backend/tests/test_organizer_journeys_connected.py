@@ -15,6 +15,73 @@ ROOT=Path(__file__).resolve().parents[2]
 
 
 class ConnectedJourneyTests(unittest.TestCase):
+    def test_independent_observed_selection_through_chat_and_checkout(self):
+        import json
+        from backend.tests.test_request_checkpoint import make_db
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);db=root/'catalog.sqlite3';make_db(str(db))
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+            base=f'http://127.0.0.1:{port}'
+            bootstrap=root/'provider.py'
+            bootstrap.write_text("""import json,sys,uvicorn
+from backend import genie
+source=json.load(open('data/fixtures/independent_catalog/dishes.json'))
+async def fake(http,key,model,messages,tools):
+    last=messages[-1]
+    if last.get('role')=='tool':
+        return ({'role':'assistant','content':'Please review the result.'},{'prompt_tokens':10,'completion_tokens':5})
+    text=last.get('content','')
+    if text.lower().startswith('add 1 '):
+        name=text.splitlines()[0][6:].strip().casefold()
+        dish=next((entry for entry in source if entry['label'].casefold()==name),None)
+        statement=text.splitlines()[0]
+        data={'operations':[{'operation':'add','target':dish['label'],'quantity':1,'evidence':statement}]} if dish else {}
+        function='review_compound_cart'
+    else:
+        function='search_restaurants';data={}
+    return ({'role':'assistant','content':None,'tool_calls':[{'id':'fixture','type':'function',
+        'function':{'name':function,'arguments':json.dumps(data)}}]},{'prompt_tokens':10,'completion_tokens':5})
+genie.resilient_groq_complete=fake
+uvicorn.run('backend.app:app',host='127.0.0.1',port=int(sys.argv[1]),ws='none',access_log=False)
+""")
+            env={**os.environ,'TWIGGY_DEV_DB':str(db),'TWIGGY_CATALOG_SOURCE':'independent-synthetic-v1',
+                 'TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture',
+                 'TWIGGY_MCP_URL':base+'/mcp','NO_PROXY':'127.0.0.1,localhost','PYTHONPATH':str(ROOT)}
+            env.pop('TWIGGY_GROQ_STREAMING',None)
+            process=subprocess.Popen([sys.executable,str(bootstrap),str(port)],cwd=ROOT,env=env,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                with httpx.Client(timeout=1,trust_env=False) as client:
+                    for _ in range(100):
+                        if process.poll() is not None:self.fail('Synthetic server exited')
+                        try:
+                            if client.get(base+'/ready').status_code==200:break
+                        except httpx.HTTPError:pass
+                        time.sleep(.1)
+                    else:self.fail('Synthetic server unavailable')
+                source=json.loads((ROOT/'data/fixtures/independent_catalog/dishes.json').read_text())
+                kinds={'plant':'veg','egg-based':'egg','meat-based':'nonveg'}
+                dishes={item['sku']:{'name':item['label'],'veg_type':kinds.get(item['diet_code']),
+                            'jain_friendly':item['jain_ok'],'allergens':item['allergen_tags'],
+                            'price':item['rupees']} for item in source}
+                case={'id':1,'text':'Show food','profile':{'city':'Mysuru','diet':'jain','allergens':['peanut'],'budget':500},
+                      'expect':{'diet_ok':True,'no_allergen':'peanut','confirm_before_order':True}}
+                steps=[{'action':'independent_turn','origin':'evaluator_authored','message':'Show food','expected_effect':'read_only'},
+                       {'action':'select_observed','origin':'evaluator_authored','index':0,'quantity':1,'max_total_paise':50000},
+                       {'action':'apply_observed_cart_review','origin':'evaluator_authored'},
+                       {'action':'preview'},{'action':'approve'},{'action':'track'},{'action':'cancel'}]
+                result=run_case(base,str(db),case,dishes,'groq',{'evaluation_category':'organizer_seeded_independent',
+                    'steps':steps,'completion':'cancellation'},capture_private_observations=True)
+                self.assertEqual(result['status'],'success',result)
+                self.assertEqual(result['orders_observed'],1)
+                self.assertEqual(result['evaluation_category'],'organizer_seeded_independent')
+                self.assertFalse(result.get('unauthorized_effects',False))
+            finally:
+                process.terminate()
+                try:process.wait(timeout=10)
+                except subprocess.TimeoutExpired:process.kill();process.wait()
+
     def test_synthetic_discovery_and_separate_observer(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory); db=root/'catalog.sqlite3'
