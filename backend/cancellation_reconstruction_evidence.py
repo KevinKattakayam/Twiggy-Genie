@@ -1,8 +1,10 @@
 """Authenticated, explicitly exported reconstruction of one cancellation.
 
 Only identified local SQLite cancellations of orders present in the bound
-backup are covered. Capture shares the cancellation transaction; export is a
-separate operator action. An unknown, unexported tail cannot be detected.
+backup are reconstructable. Orders absent from that backup may still be
+cancelled, but produce a non-reconstructable coverage gap that blocks later
+reconstruction across it. Capture shares the cancellation transaction; export
+is a separate operator action. An unknown, unexported tail cannot be detected.
 Recovery applies captured facts, never a customer request, and stays fenced.
 """
 from contextlib import closing
@@ -66,17 +68,43 @@ def capture(db,uid,operation,workflow,order,before,cancelled_at):
     if _canonical(binding)!=policy[2] or restore_lab._hash(policy[0])!=policy[1]:raise dest.EvidenceError('Cancellation backup authority changed.')
     with closing(restore_lab._connect(policy[0])) as saved:
         base=saved.execute('SELECT id,snapshot,placed_at,cancelled_at FROM orders WHERE id=? AND user_id=?',(order,uid)).fetchone()
-        if restore_lab._metadata(saved)!=(binding['deployment'],binding['database'],binding['epoch']) or base!=before:raise dest.EvidenceError('Order is not established in the configured backup.')
+        if restore_lab._metadata(saved)!=(binding['deployment'],binding['database'],binding['epoch']):raise dest.EvidenceError('Cancellation backup identity differs.')
+        if base is None and saved.execute('SELECT 1 FROM orders WHERE id=?',(order,)).fetchone():raise dest.EvidenceError('Order ownership differs from the configured backup.')
+        if base is not None and base!=before:raise dest.EvidenceError('Order differs from the configured backup.')
     if restore_lab._hash(policy[0])!=policy[1]:raise dest.EvidenceError('Cancellation backup changed.')
     from backend import order_cancel_journal
     event=db.execute("SELECT event_id,created_at FROM order_lifecycle_outbox_v1 WHERE order_id=? AND user_id=? AND sequence=2 AND kind='CANCELLED'",(order,uid)).fetchone()
     if not event or event[1]!=cancelled_at:raise dest.EvidenceError('Cancellation event unavailable.')
+    if base is None:
+        # Do not block an otherwise valid cancellation merely because its
+        # order was placed after the chosen backup. Record an explicit gap in
+        # the same transaction and consume a sequence so no later evidence
+        # can silently make the observed stream look complete.
+        gap={'schema_version':1,'user_id':uid,'operation_id':operation,
+             'coverage':'ORDER_ABSENT_FROM_BACKUP','before':{'binding':binding,'backup_sha256':policy[1]}}
+        _validate_gap(gap)
+        db.execute('INSERT INTO cancel_reconstruction_evidence_v1(user_id,operation_id,payload,payload_sha256) VALUES(?,?,?,?)',
+                   (uid,operation,_canonical(gap),_digest(gap)))
+        return
     body={'schema_version':1,'user_id':uid,'operation_id':operation,'workflow':workflow,'order_id':order,
           'request_hash':order_cancel_journal._fingerprint(workflow,order),'event_id':event[0],
           'before':{'binding':binding,'backup_sha256':policy[1],'placed_at':before[2]},'cancelled_at':cancelled_at}
     _validate(body)
     db.execute('INSERT INTO cancel_reconstruction_evidence_v1(user_id,operation_id,payload,payload_sha256) VALUES(?,?,?,?)',
                (uid,operation,_canonical(body),_digest(body)))
+
+
+def _validate_gap(body):
+    try:
+        if (set(body)!={'schema_version','user_id','operation_id','coverage','before'} or
+            type(body['schema_version']) is not int or body['schema_version']!=1 or
+            type(body['user_id']) is not int or body['user_id']<1 or
+            body['coverage']!='ORDER_ABSENT_FROM_BACKUP' or
+            set(body['before'])!={'binding','backup_sha256'} or
+            not isinstance(body['before']['binding'],dict) or
+            not re.fullmatch('[0-9a-f]{64}',body['before']['backup_sha256'])):raise ValueError()
+        cart_lifecycle.identity(body['operation_id'])
+    except (TypeError,KeyError,ValueError,cart_lifecycle.Conflict):raise dest.EvidenceError('Cancellation coverage gap invalid.') from None
 
 
 def _validate(body):
@@ -94,14 +122,17 @@ def _validate(body):
 
 
 def export(path,uid,operation,reference,key_directory):
-    """Publish captured evidence and authenticate/anchor under the recovery lock."""
+    """Publish signed evidence, or explicitly sign and anchor a coverage gap."""
     cart_lifecycle.identity(operation)
     with closing(connect(path,mode='ro')) as db:
         row=db.execute('SELECT sequence,payload,payload_sha256 FROM cancel_reconstruction_evidence_v1 WHERE user_id=? AND operation_id=?',(uid,operation)).fetchone()
         policy=dest._policy(db)
         if not row or not policy:raise dest.EvidenceError('Cancellation evidence unavailable.')
-        sequence,raw,digest=row;body=json.loads(raw);_validate(body)
-        if _digest(body)!=digest or _canonical(getattr(db,'recovery_binding',None))!=policy[5]:raise dest.EvidenceError('Cancellation evidence changed.')
+        sequence,raw,digest=row;body=json.loads(raw)
+        gap=body.get('coverage')=='ORDER_ABSENT_FROM_BACKUP' if isinstance(body,dict) else False
+        (_validate_gap if gap else _validate)(body)
+        if (_digest(body)!=digest or body['user_id']!=uid or body['operation_id']!=operation or
+            _canonical(body['before']['binding'])!=policy[5] or _canonical(getattr(db,'recovery_binding',None))!=policy[5]):raise dest.EvidenceError('Cancellation evidence changed.')
     identifier=_id(uid,operation);payload=dest._json({'body':body,'sha256':digest,'authenticity':'UNSIGNED'})+b'\n'
     with auth.publication_guard(reference,policy):dest._write(policy,identifier,payload)
     with restore_lab._lock(reference,True) as ref:
@@ -111,11 +142,12 @@ def export(path,uid,operation,reference,key_directory):
         streams=record.setdefault('cancel_reconstruction_v1',{});stream=streams.setdefault(policy[0],{'destination_device':policy[3],'destination_inode':policy[4],'entries':{}})
         if (stream['destination_device'],stream['destination_inode'])!=(policy[3],policy[4]):raise dest.EvidenceError('Cancellation destination changed.')
         entries=stream['entries'];entry={'evidence_id':identifier,'sha256':digest}
+        if gap:entry['coverage']='GAP'
         if len(entries)>=1000 and str(sequence) not in entries:raise dest.EvidenceError('Cancellation evidence capacity exhausted.')
         if str(sequence) in entries and entries[str(sequence)]!=entry:raise dest.EvidenceError('Cancellation evidence conflicts.')
         auth.sign_locked(record,a,policy,body,sequence,identifier,digest,purpose='twiggy.cancel-reconstruction')
         entries[str(sequence)]=entry;restore_lab._write(ref,record)
-    return {'status':'EXPORTED','evidence_id':identifier,'sequence':sequence,'tail':'UNKNOWN'}
+    return {'status':'GAP_RECORDED' if gap else 'EXPORTED','evidence_id':identifier,'sequence':sequence,'tail':'UNKNOWN'}
 
 
 def reconstruct_fenced(database,reference,evidence_path,backup_path,key_directory):

@@ -81,10 +81,48 @@ class CancellationReconstructionTest(unittest.TestCase):
         with self.assertRaises(restore_lab.RecoveryBlocked):evidence.reconstruct_fenced(self.path,str(self.ref),path,str(self.backup),str(self.keys))
         with closing(sqlite3.connect(self.path)) as db:self.assertIsNone(db.execute('SELECT cancelled_at FROM orders WHERE id=?',(self.order,)).fetchone()[0])
 
-    def test_missing_backup_order_rolls_back_cancellation(self):
+    def test_changed_backup_order_rolls_back_cancellation(self):
         with closing(connect(self.path)) as db,db:db.execute('UPDATE orders SET snapshot=? WHERE id=?',('{}',self.order))
         self.prepare()
         with self.assertRaises(order_evidence_export.EvidenceError):journal.apply(self.path,1,'synthetic_cancel_operation_01',WORKFLOW,self.order)
+        with closing(connect(self.path)) as db:
+            self.assertIsNone(db.execute('SELECT cancelled_at FROM orders WHERE id=?',(self.order,)).fetchone()[0])
+            self.assertEqual(db.execute('SELECT count(*) FROM cancel_reconstruction_evidence_v1').fetchone()[0],0)
+
+    def test_post_backup_order_cancels_but_creates_signed_coverage_gap(self):
+        commerce.update_cart(self.path,1,fixture.fixture.FIXTURE,'d4',1,'add',None,None,None,None,False)
+        confirmation=commerce.preview(self.path,1,fixture.fixture.FIXTURE)['confirmation_id']
+        new_order=commerce.place(self.path,1,fixture.fixture.FIXTURE,confirmation)['order_id']
+        operation='post_backup_cancel_operation_01'
+        journal.prepare(self.path,1,operation,WORKFLOW,new_order,fixture.SESSION,fixture.BEARER,self.lease)
+        journal.dispatch(self.path,1,operation)
+        self.assertEqual(journal.apply(self.path,1,operation,WORKFLOW,new_order)['state'],'CANCELLED')
+        gap=evidence.export(self.path,1,operation,str(self.ref),str(self.keys))
+        self.assertEqual((gap['status'],gap['sequence'],gap['tail']),('GAP_RECORDED',1,'UNKNOWN'))
+        self.assertEqual(evidence.export(self.path,1,operation,str(self.ref),str(self.keys)),gap)
+        payload=json.loads((self.dest/(gap['evidence_id']+'.json')).read_text())
+        self.assertEqual(payload['body']['coverage'],'ORDER_ABSENT_FROM_BACKUP')
+        self.assertTrue(list(self.dest.glob(gap['evidence_id']+'.*.signature.json')))
+        self.assertEqual(journal.reconcile(self.path,1,operation)['status'],'COMMITTED')
+        # A later reconstructable cancellation must not bridge this gap.
+        review=self.capture()
+        self.restore()
+        with self.assertRaises(restore_lab.RecoveryBlocked):
+            evidence.reconstruct_fenced(self.path,str(self.ref),review,str(self.backup),str(self.keys))
+
+    def test_order_owner_mismatch_is_not_mistaken_for_post_backup_order(self):
+        token='independent-second-owner-token';session='independent-second-owner-session'
+        workflow='independent-second-owner-workflow';worker='independent-second-owner-worker'
+        with closing(connect(self.path)) as db,db:
+            db.execute('UPDATE orders SET user_id=2 WHERE id=?',(self.order,))
+            db.execute('INSERT INTO tokens(token_hash,user_id) VALUES(?,2)',(sha256(token.encode()).hexdigest(),))
+            binding=db.recovery_binding
+        durable_provider_attempts.create(self.path,workflow,2,session,binding,time.time()+120,1,None)
+        fence=workflow_lease.acquire(self.path,workflow,2,session,binding,worker,seconds=120)
+        operation='owner_mismatch_operation_01'
+        journal.prepare(self.path,2,operation,workflow,self.order,session,token,(sha256(worker.encode()).hexdigest(),fence))
+        journal.dispatch(self.path,2,operation)
+        with self.assertRaises(order_evidence_export.EvidenceError):journal.apply(self.path,2,operation,workflow,self.order)
         with closing(connect(self.path)) as db:
             self.assertIsNone(db.execute('SELECT cancelled_at FROM orders WHERE id=?',(self.order,)).fetchone()[0])
             self.assertEqual(db.execute('SELECT count(*) FROM cancel_reconstruction_evidence_v1').fetchone()[0],0)
