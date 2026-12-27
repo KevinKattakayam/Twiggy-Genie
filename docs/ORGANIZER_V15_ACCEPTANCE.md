@@ -29,9 +29,10 @@ The existing wrappers verify the source, locked dependencies and runtime invento
 
 ```bash
 cd /path/to/reviewed/Twiggy-Genie
-export TWIGGY_OPERATOR_PYTHON=/home/kevin/twiggy-private-evidence/phase-a2-python.20261224.01/bin/python
-export TWIGGY_OPERATOR_RUNTIME_DIR=/home/kevin/twiggy-private-evidence/phase-a2-runtime.20261224.05
-export TWIGGY_OPERATOR_SITE_PACKAGES=/tmp/twiggy-v15-verified-site
+export TWIGGY_OPERATOR_PYTHON="${TWIGGY_OPERATOR_PYTHON:?Set the verified Python interpreter path}"
+export TWIGGY_OPERATOR_RUNTIME_DIR="${TWIGGY_OPERATOR_RUNTIME_DIR:?Set the verified private runtime directory}"
+export TWIGGY_OPERATOR_SITE_PACKAGES="${TWIGGY_OPERATOR_SITE_PACKAGES:?Set the verified site-packages directory}"
+export ORGANIZER_ARCHIVE="${ORGANIZER_ARCHIVE:?Set the private organizer archive path}"
 umask 077
 export TWIGGY_PRIVATE_EVIDENCE_DIR="$(mktemp -d /tmp/twiggy-v15-live.XXXXXXXX)"
 read -r -s -p 'Groq API key (hidden): ' GROQ_API_KEY; printf '\n'; export GROQ_API_KEY
@@ -40,7 +41,7 @@ export TWIGGY_GROQ_FREE_TIER_CONFIRMED=YES
 manifest="$(sha256sum source-manifest.sha256 | cut -d ' ' -f 1)"
 sh tools/operator_groq_pilot.sh "$manifest" full
 sh tools/operator_multiturn_live.sh "$manifest" 5 30
-sh tools/operator_organizer_live.sh "$manifest" /media/kevin/shared/Twiggy-Genie/Twiggy_Genie_Project_Starter/private_inputs/organizer/1797832421911-twiggy_genie_v1.zip 25 30
+sh tools/operator_organizer_live.sh "$manifest" "$ORGANIZER_ARCHIVE" 25 30
 unset GROQ_API_KEY
 ```
 
