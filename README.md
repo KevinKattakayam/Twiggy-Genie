@@ -596,6 +596,48 @@ blocked cases or evaluator errors and 0/22 measured policy violations. This is n
 [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) for the historical denominator
 and limitations.
 
+The V66 provisional evaluation attempted all **40 original intents** through
+local Genie with its real MCP server and Groq configured. Across two immutable
+V66 source snapshots, **26 outcomes were verified**: four simulated orders
+placed after approval, tracked and cancelled, eleven catalog-grounded refusals
+or alternatives, six relevant clarification questions, and five discovery
+results. Fourteen outcomes remained indeterminate. Unfinished ordering
+journeys received no credit. Three completed orders used evaluator-authored
+portion confirmation and selection. In the fourth, the evaluator selected a
+named dish and explicitly specified one portion after the original Groq turn.
+The scenario plans, conversations and catalog remain private.
+
+Two of those 40 selected attempts made a live Groq request, and **one**
+reached a verified terminal outcome. The remaining attempts used deterministic
+application handling, with real MCP calls where applicable. The target of 25
+verified live-model journeys remains open. Separate diagnostic attempts stopped
+at a Groq quota signal or an upstream model/tool error. The snapshot with
+manifest digest starting `d85280dcb537` supplied 39 cases. The later
+snapshot starting `978772ed0aa49` supplied the successful meal journey.
+The historical V55 evidence is outside the V66 denominator.
+
+The 40 attempts recorded 122 MCP calls during chat and 150 across chat and
+planned workflow actions (3.75 per case), excluding evaluator setup and
+observation reads. Mean latency was 1.169 s, p50 0.892 s and p95 2.759 s,
+excluding inter-case pacing. Groq reported 5,313 input and 921 output tokens
+across two of 49 observed chat turns. Authoritative cost was unavailable.
+The evaluator observed zero constraint violations, unauthorized mutations
+and duplicate orders. Constraint compliance remains unknown for 14 unresolved
+cases. Availability was simulated. The ₹1,000 evaluation default applied
+only to profiles that omitted a budget.
+
+In the V64 replay, an ordinary meal request stalled on questions about
+portions and optional preferences. V66 routes it to read-only discovery.
+Groq returned conditional listings, then an independently authored dish and
+portion choice produced a selectable result. Genie required separate cart
+and checkout approvals, and the harness verified one stored order, tracking
+and cancellation. Two other named orders lacked the requested dish in the
+local catalog. The high-value organizer request had no matching local dish
+and its saved budget was below the threshold. A separate synthetic checkout
+regression verified the second approval. Cases depending on missing meal
+categories, a delivery point for ETA, or merchant-instruction judgment remain
+unresolved.
+
 [`docs/CATALOG_ADAPTERS.md`](docs/CATALOG_ADAPTERS.md) documents the catalog
 adapter and assumptions. [`evals/README.md`](evals/README.md) gives the
 real-provider task-evaluation command. Missing budget profiles use a labeled

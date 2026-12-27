@@ -34,7 +34,7 @@ class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
         session={'history':[],'token':'fixture'}
         with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}), \
              patch.object(genie.httpx,'AsyncClient',return_value=client):
-            turn=genie.groq_turn('Suggest something',session,mcp)
+            turn=genie.groq_turn('Compare two styles of savory snacks',session,mcp)
             first=await asyncio.wait_for(anext(turn),3)
             self.assertEqual(first[0],'provider_draft');self.assertFalse(release.is_set())
             release.set();events=[item async for item in turn]
@@ -84,7 +84,7 @@ class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
         client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=stream)))
         mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
         with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}),patch.object(genie.httpx,'AsyncClient',return_value=client):
-            turn=genie.groq_turn('Suggest something',{'history':[],'token':'fixture'},mcp)
+            turn=genie.groq_turn('Compare two styles of savory snacks',{'history':[],'token':'fixture'},mcp)
             self.assertEqual((await asyncio.wait_for(anext(turn),3))[0],'provider_draft')
             await turn.aclose()
         self.assertTrue(stream.closed)
@@ -96,7 +96,7 @@ class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
         mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[SimpleNamespace(name='add_to_cart',description='',inputSchema={'type':'object'})])))
         calls=AsyncMock()
         with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}),patch.object(genie.httpx,'AsyncClient',return_value=client),patch.object(genie,'call',calls):
-            events=[event async for event in genie.groq_turn('Suggest something',{'history':[],'token':'fixture'},mcp)]
+            events=[event async for event in genie.groq_turn('Compare two styles of savory snacks',{'history':[],'token':'fixture'},mcp)]
         self.assertIn('provider_draft',[kind for kind,_ in events]);self.assertIn('error',[kind for kind,_ in events])
         calls.assert_not_awaited()
 
@@ -105,7 +105,7 @@ class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
         client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=stream)))
         mcp=SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])))
         with patch.dict('os.environ',{'GROQ_API_KEY':'fixture','GROQ_MODEL':'fixture-model','TWIGGY_GROQ_STREAMING':'1'}),patch.object(genie.httpx,'AsyncClient',return_value=client):
-            events=[event async for event in genie.groq_turn('Suggest something',{'history':[],'token':'fixture'},mcp)]
+            events=[event async for event in genie.groq_turn('Compare two styles of savory snacks',{'history':[],'token':'fixture'},mcp)]
         kinds=[kind for kind,_ in events]
         self.assertLess(kinds.index('provider_draft'),kinds.index('provider_draft_clear'))
         self.assertIn('error',kinds)

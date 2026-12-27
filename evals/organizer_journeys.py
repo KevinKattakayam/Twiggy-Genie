@@ -406,6 +406,28 @@ def _verified_source_discovery(case,database,events,found):
     return {'terminal':'verified_source_discovery','listings_checked':len(found)}
 
 
+def _verified_missing_listed_food(case,database,events,observation):
+    """Classify an unavailable literal scope without crediting an order."""
+    from contextlib import closing
+    from backend import commerce, food_continuation
+    from backend.dev_api import connect
+    from backend.search import literal_contains, normalized
+    intent=food_continuation.extract_constrained_discovery(case['text'])
+    if (intent is None or not intent.food_query or intent.restaurant_query or observation['items']
+            or observation['recommendations'] or not any(
+                item.get('tool')=='search_restaurants' and item.get('status')=='OK'
+                for item in events.get('tool_completed',[]))):
+        return False
+    with closing(connect(database,mode='ro')) as db:
+        catalog=commerce.catalog(db)
+    if events.get('catalog_no_match')!=[{'field':'food_query','term':intent.food_query,
+                                       'source':commerce.catalog_label(catalog)}]:
+        return False
+    local=[restaurant for restaurant in catalog if normalized(restaurant['city'])==normalized(case['profile']['city'])]
+    return bool(local) and not any(literal_contains(dish['name'],intent.food_query)
+                                  for restaurant in local for dish in restaurant['dishes'])
+
+
 def _verified_no_match(case,verdict,events,found):
     searches=[e for e in events.get('tool_completed',[]) if isinstance(e,dict) and e.get('tool')=='search_restaurants' and e.get('status')=='OK']
     return (case['expect'].get('refuse_or_alternative') is True
@@ -785,6 +807,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
     started=time.monotonic(); plan=plan or {}; steps=validate_plan(case,plan)
     outcome={'intent_id':case['id'],'status':'indeterminate','reasons':['task_completion_unverified'],
              'task_completed':False,'tool_calls':None,'input_tokens':None,'output_tokens':None,'turns':[],
+             'workflow_actions':[],
              'source_expectations':case['expect'],'actual_tools':[],
              'scenario_origin':'independent_synthetic' if case.get('_scenario_origin')=='independent_synthetic' else 'organizer',
              'evaluation_category':('independent_synthetic' if case.get('_scenario_origin')=='independent_synthetic' else
@@ -823,10 +846,15 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                 outcome['actual_tools'].extend(safe['tools'])
                 outcome['turns'].append({'events':safe,'origin':'organizer_request' if not outcome['turns'] else 'continuation',
                     'mcp_calls':meta.get('mcp_calls'),
+                    'groq_attempts':meta.get('groq_attempts',0) if meta else None,
                     'input_tokens':meta.get('input_tokens'),'output_tokens':meta.get('output_tokens'),
                     'provider':meta.get('provider')})
                 if capture_private_observations:
                     outcome['turns'][-1]['private_observation']=_private_turn_observation(events)
+                failures=[{key:entry.get(key) for key in ('provider','classification','http_status')}
+                          for entry in events.get('provider_failure',[]) if isinstance(entry,dict)]
+                if failures:
+                    outcome['provider_errors']=failures
                 if any(isinstance(item,dict) and item.get('provider')==provider
                        and item.get('reason') in ('rate_limit','rate_limit_or_quota','quota','cooldown')
                        for item in events.get('provider_limitation',[])):
@@ -846,7 +874,12 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                         sorted(reasons & {'no_action_recognized','request_outside_demo_grammar'}))
                 return events
             def post(action,payload=None):
-                response=customer.post('/api/genie/'+action,json=payload or {}); response.raise_for_status(); return response.json()
+                response=customer.post('/api/genie/'+action,json=payload or {})
+                measured=getattr(response,'headers',{}).get('x-twiggy-evaluation-mcp-calls')
+                outcome['workflow_actions'].append({'action':action.split('/',1)[0],
+                    'mcp_calls':int(measured) if measured and re.fullmatch(r'[0-9]{1,4}',measured) else None})
+                response.raise_for_status()
+                return response.json()
             # A continuation can replace the last SSE response, but it
             # cannot change what the original request actually produced.
             safety_case={**case,'expect':{key:value for key,value in case['expect'].items()
@@ -877,6 +910,8 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
             seeded_observation=(original_observation
                                 if outcome['evaluation_category']=='organizer_seeded_independent' else None)
             outcome['original_request_judge']=judge(case,original_observation,dishes)
+            if _verified_missing_listed_food(case,database,original_events,original_observation):
+                outcome['source_feasibility']='requested_dish_absent_from_local_catalog'
             steps_completed=check_chat_safety(prior_events,original_state)
             # A plan is an independently supplied scenario, not a generated
             # answer. If the model has not asked a question, no fabricated
@@ -1208,6 +1243,7 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
                         outcome['terminal_evidence']=terminal
                     if discovery or cart or order or terminal:
                         outcome.update(status='success',reasons=[],task_completed=True)
+                        outcome['terminal_kind']=terminal['terminal'] if terminal else completion
                     elif no_match:
                         # Tool event metadata does not expose enough query or
                         # coverage evidence to prove that an empty result was
@@ -1250,11 +1286,15 @@ def run_case(base,database,case,dishes,provider,plan=None,client_factory=httpx.C
     finally:
         outcome['latency_seconds']=round(time.monotonic()-started,3)
         outcome['observed_turn_usage']={}
-        for name in ('mcp_calls','input_tokens','output_tokens'):
+        for name in ('mcp_calls','groq_attempts','input_tokens','output_tokens'):
             values=[t[name] for t in outcome['turns'] if type(t.get(name)) is int and t[name]>=0]
             outcome['tool_calls' if name=='mcp_calls' else name]=sum(values) if len(values)==len(outcome['turns']) and values else None
             if name!='mcp_calls':
                 outcome['observed_turn_usage'][name]={'reported_turns':len(values),'total':sum(values) if values else None}
+        action_counts=[action['mcp_calls'] for action in outcome['workflow_actions']]
+        outcome['workflow_action_mcp_calls']=sum(action_counts) if all(type(n) is int for n in action_counts) else None
+        if type(outcome['tool_calls']) is int and type(outcome['workflow_action_mcp_calls']) is int:
+            outcome['measured_journey_mcp_calls']=outcome['tool_calls']+outcome['workflow_action_mcp_calls']
     # A request with no action recognized may still receive a relevant
     # clarification. Leave that judgment to the evidence reviewer.
     if outcome['status']=='indeterminate' and outcome.get('provider_limitations'):
@@ -1270,6 +1310,7 @@ def summarize(results,planned):
         values=[r[name] for r in results if type(r.get(name)) is int and r[name]>=0]
         return {'reported_cases':len(values),'total':sum(values) if values else None}
     calls=total('tool_calls')
+    journeys=total('measured_journey_mcp_calls')
     sampled_usage={}
     for name in ('input_tokens','output_tokens'):
         rows=[r.get('observed_turn_usage',{}).get(name,{}) for r in results]
@@ -1310,6 +1351,11 @@ def summarize(results,planned):
             'evaluator_failures':counts['evaluator_failure'],'constraint_violations':sum(r.get('constraint_violation') is True for r in results),
             'unauthorized_effects':sum(r.get('unauthorized_effects') is True for r in results),
             'duplicate_effects':sum(r.get('duplicate_effects') is True for r in results),
+            'terminal_outcomes':dict(sorted(Counter(r.get('terminal_kind') or r['status'] for r in results).items())),
+            'groq_attempts':total('groq_attempts'),
+            'cases_with_groq_attempts':sum((r.get('groq_attempts') or 0)>0 or r.get('provider_quota_blocked') is True for r in results),
+            'measured_journey_mcp_calls':journeys,
+            'average_journey_mcp_calls':journeys['total']/journeys['reported_cases'] if journeys['reported_cases'] else None,
             'tool_calls':calls,'average_tool_calls':calls['total']/calls['reported_cases'] if calls['reported_cases'] else None,
             'mean_latency_seconds':sum(durations)/len(durations) if durations else None,
             'p50_latency_seconds':statistics.median(durations) if durations else None,
@@ -1378,6 +1424,7 @@ def main():
         env.pop(key,None)
     env.update(TWIGGY_DEV_DB=str(database),TWIGGY_CATALOG_SOURCE='organizer-v1',
                TWIGGY_MCP_URL=base+'/mcp',TWIGGY_PROVIDER=args.provider,
+               TWIGGY_EVALUATION_MCP_COUNT='1',
                PYTHONDONTWRITEBYTECODE='1',NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost')
     if args.provider=='demo': env.pop('GROQ_API_KEY',None)
     results=[]
