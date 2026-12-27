@@ -1422,6 +1422,27 @@ class GroupAllocationVerification(GroupRevision):
     expected_bindings: dict
 
 
+class SharedDishShare(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    member_id: str = Field(min_length=20,max_length=80)
+    weight: int = Field(ge=1,le=10000)
+
+
+class SharedDishQuote(GroupRevision):
+    dish_id: str = Field(min_length=1,max_length=120)
+    quantity: int = Field(ge=1,le=20)
+    shares: list[SharedDishShare] = Field(min_length=2,max_length=20)
+    expected_bindings: dict | None = None
+
+
+@router.post('/groups/{group_id}/shared-dish/quote')
+async def group_shared_dish_quote(group_id: str,body: SharedDishQuote,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
+    from backend import group_shared_dishes
+    guard(request,x_twiggy_request)
+    return group_authorized_call(group_shared_dishes.quote,twiggy_session,group_id,body.expected_revision,
+        body.dish_id,body.quantity,[share.model_dump() for share in body.shares],expected_bindings=body.expected_bindings)
+
+
 @router.post('/groups/{group_id}/allocation')
 async def group_allocation_plan(group_id: str,body: GroupAllocationRequest,request: Request,x_twiggy_request: str | None=Header(default=None),twiggy_session: str | None=Cookie(default=None)):
     from backend import group_allocation
