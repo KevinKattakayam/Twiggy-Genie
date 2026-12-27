@@ -41,4 +41,26 @@ class BasketTests(unittest.TestCase):
         with connect(self.db) as db:db.execute('UPDATE users SET allergens=? WHERE id=2',('["milk"]',))
         with self.assertRaises(groups.GroupConflict):basket.approve(self.db,2,self.gid,review,bearer_digest=self.digests[2])
         with self.assertRaises(groups.GroupConflict):basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+
+    def test_combined_high_value_requires_exact_separate_approval(self):
+        from backend.dev_api import connect
+        import json
+        with connect(self.db) as db:
+            db.execute('UPDATE users SET budget=10000')
+            catalog=json.loads(db.execute('SELECT restaurants FROM development_catalog WHERE id=1').fetchone()[0])
+            next(d for r in catalog for d in r['dishes'] if d['id']=='d4')['price_paise']=110001
+            db.execute('UPDATE development_catalog SET restaurants=? WHERE id=1',(json.dumps(catalog),))
+        state=groups.inspect(self.db,1,self.gid);groups.set_budget(self.db,1,self.gid,state['revision'],1000000,shared=True)
+        state=groups.inspect(self.db,1,self.gid);members=[x['member_id'] for x in state['members']]
+        shares=[{'member_id':members[0],'weight':1},{'member_id':members[1],'weight':2}]
+        items=[{'selection_id':None,'dish_id':'d4','quantity':1,'shares':shares} for _ in range(2)]
+        review=basket.propose(self.db,1,self.gid,state['revision'],items,bearer_digest=self.digests[1])['review_id']
+        for uid in (1,2,3):basket.approve(self.db,uid,self.gid,review,bearer_digest=self.digests[uid])
+        applied=basket.apply(self.db,1,self.gid,review,bearer_digest=self.digests[1])
+        draft=checkout.preview(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,applied['group_revision'])
+        step=checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'order')
+        self.assertEqual(step['status'],'HIGH_VALUE_APPROVAL_REQUIRED')
+        with self.assertRaises(groups.GroupConflict):checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'high_value',step['total_paise']-1)
+        placed=checkout.approve(self.db,1,fixture.TOKENS[1],fixture.SESSION,self.gid,draft['checkout_id'],'high_value',step['total_paise'])
+        self.assertEqual(placed['status'],'COMMITTED')
 if __name__=='__main__':unittest.main()
