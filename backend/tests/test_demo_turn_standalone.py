@@ -82,8 +82,7 @@ class DemoTurnTest(unittest.TestCase):
         ])
         self.assertEqual(calls, [('search_restaurants', {'restaurant_query':'amber lantern 42'})])
         text = ' '.join(payload['text'] for kind,payload in events if kind == 'text')
-        self.assertIn('could not find a listed restaurant', text)
-        self.assertIn('No item was added', text)
+        self.assertIn('no eligible menu options', text)
         self.assertFalse({'add_to_cart','place_order'} & {name for name,_ in calls})
 
 

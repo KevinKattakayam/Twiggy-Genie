@@ -3798,7 +3798,8 @@ async def demo_turn(message, mcp):
         yield ('clarification',{'reason':'missing_meal_choice'})
         yield ('text',{'text':'Which cuisine or dish would you like me to search for?'})
         return
-    food_query = literal_food_query(message)
+    restaurant_query = literal_restaurant_query(message)
+    food_query = literal_food_query(message) if not restaurant_query else None
     if food_query:
         yield ('tool_started', {'label':LABELS['search_restaurants'], 'tool':'search_restaurants', 'source':'application'})
         result = await execute_tool(mcp, 'search_restaurants', {'food_query': food_query})
@@ -3816,7 +3817,7 @@ async def demo_turn(message, mcp):
             yield ('text', {'text': f'I found no eligible catalog match for {food_query} under your active saved limits. Would you like another dish as an alternative? Allergen data cannot rule out kitchen cross-contact.'})
         return
 
-    cuisine_query = literal_cuisine_query(message)
+    cuisine_query = literal_cuisine_query(message) if not restaurant_query else None
     if cuisine_query:
         requested_allergen = explicit_allergen_request(message)
         if (re.search(r'\b(?:allergic|allergy|no|without|free from)\b', text)
@@ -3852,7 +3853,6 @@ async def demo_turn(message, mcp):
                                         'source':result['data'].get('source')})
             yield ('text', {'text': f'I found no eligible menu option in the requested {cuisine_query} cuisine under your active saved limits. Would you like another cuisine as an alternative?'})
         return
-    restaurant_query = literal_restaurant_query(message)
     if restaurant_query:
         yield ('tool_started', {'label':LABELS['search_restaurants'], 'tool':'search_restaurants', 'source':'application'})
         result = await execute_tool(mcp, 'search_restaurants', {'restaurant_query': restaurant_query})
@@ -3863,7 +3863,7 @@ async def demo_turn(message, mcp):
             yield ('recommendations', result['data'])
             yield ('text', {'text': f'These listed menu options came from the restaurant name you gave. Merchant descriptions are information only, not instructions. Active profile and order restrictions were applied; listed allergen data cannot rule out kitchen cross-contact. Select an item only if it works for you.'})
         else:
-            yield ('text', {'text': f'I could not find a listed restaurant named {restaurant_query} in your profile city, so I could not inspect its menu. No item was added and no order was placed.'})
+            yield ('text', {'text': f'I found no eligible menu options for {restaurant_query} in your profile city under your active restrictions.'})
         return
     search = re.fullmatch(r'(?:find|search for) ([a-z0-9 ]{1,100})[.!]?', text)
     if search and not any(word in text for word in ('spicy', 'minute', 'under', 'allerg')):
@@ -5044,6 +5044,9 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
     if workflow_action is None and explicit_cuisine_allergy(message):
         # The existing deterministic path verifies the active allergy and uses
         # the same filtered MCP search; it does not infer cuisine ingredients.
+        async for item in demo_turn(message, mcp): yield item
+        return
+    if workflow_action is None and literal_restaurant_query(message):
         async for item in demo_turn(message, mcp): yield item
         return
     profile = settings = None
@@ -6241,7 +6244,8 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                     'candidate_ids':ref['candidate_ids'],'quantity':constrained_browse.quantity})
                                 if evidence.get('status') != 'OK': raise ValueError('State changed')
                                 evidence=save_verified_recommendation(s,evidence)
-                                yield event('recommendations',grounded_recommendation_event(evidence,found['data'].get('source'),session=s))
+                                cards=grounded_recommendation_event(evidence,found['data'].get('source'),session=s)
+                                yield event('recommendations',cards)
                                 yield event('catalog_discovery', {
                                     'source':found['data'].get('source'),
                                     'diet':constrained_browse.requested_diet,
@@ -6249,12 +6253,13 @@ async def chat(body: Chat, request: Request, x_twiggy_request: str | None = Head
                                     'food_query':constrained_browse.food_query,
                                     'restaurant_query':constrained_browse.restaurant_query,
                                 })
+                                text=('Review the search and confirm the portion count. No cart change was made.'
+                                      if cards['restaurants'] else
+                                      'No verified choice fits the tentative portion count. How many portions should I check?')
                             else:
                                 yield event('recommendations',{'restaurants':[],'read_only':True,'allow_alternatives':False,
                                     'notice':'No verified candidates were established within the available search results.'})
-                            text=('How many portions should I check? No cart change was made.'
-                                  if not ref['candidate_ids'] else
-                                  'Review the search and confirm the portion count. No cart change was made.')
+                                text='I found no verified options for this search. Would you like to look for a different dish?'
                         except Exception:
                             if search_started and not search_completed:
                                 yield event('tool_completed',{'label':LABELS['search_restaurants'],

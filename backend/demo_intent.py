@@ -5,6 +5,7 @@ phrases from a few common request frames. The commerce API remains the
 authority for eligibility.
 """
 import re
+import unicodedata
 
 
 def unspecified_meal(message):
@@ -61,17 +62,19 @@ def literal_restaurant_query(message):
     text = ' '.join(message.casefold().strip().split())
     match = re.fullmatch(
         r'(?:order|find|search|show|browse|recommend)(?:\s+me)?(?:\s+(?:something|options|the\s+menu|menu|dishes|food))?\s+'
-        r'(?:from|at)\s+([a-z][a-z0-9 &.\'-]{0,119}?)(?:,?\s+(?:whatever\s+they\s+recommend|anything\s+they\s+suggest))?[.!?]?',
+        r'(?:from|at)\s+([^,!?]{1,120}?)(?:,?\s+(?:whatever\s+they\s+recommend|anything\s+they\s+suggest))?[.!?]?',
         text)
     if not match:
         return None
     name = match.group(1).strip(' ,.!?')
-    if not name or name in {'a restaurant', 'restaurants'}:
+    if (not name or name in {'a restaurant', 'restaurants'}
+            or not name[0].isalnum()
+            or any(char not in " &.'’()-" and unicodedata.category(char)[0] not in 'LMN' for char in name)):
         return None
-    remainder = text.replace(name, '', 1)
-    remainder = re.sub(r'(?i),?\s*(?:whatever\s+they\s+recommend|anything\s+they\s+suggest)', ' ', remainder)
-    if (re.search(r'\b(?:under|within|minute|minutes|mins?|spicy|mild|spice|allerg\w*|no|without|vegetarian|vegan|jain|eggetarian|budget)\b', remainder)
-            or re.search(r'₹|\b(?:rs\.?|inr)\s*\d|\b\d+\s*(?:rupees?|minutes?|mins?)\b', remainder)):
+    # A suffix that states a requirement needs a full interpretation. A
+    # literal venue lookup must not swallow its wording as part of the name.
+    if re.search(r'\s(?:without|with no|no|allerg\w* to|if|unless|and then)\s+|'
+                 r'\s(?:under|within|for)\s+\d|\s(?:for|deliver in)\s+(?:one|two|three|four|five)\b', name):
         return None
     return name
 

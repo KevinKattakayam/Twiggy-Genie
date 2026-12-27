@@ -1198,8 +1198,8 @@ class GenieTest(unittest.TestCase):
             initial = c.get('/api/genie/state').json()['cart']
             stream = c.post('/api/genie/chat', json={
                 'message':'Show the menu at Amber Lantern 42'}).text
-            self.assertIn('could not find a listed restaurant named amber lantern 42', stream.casefold())
-            self.assertIn('no item was added and no order was placed', stream.casefold())
+            self.assertIn('no eligible menu options for amber lantern 42', stream.casefold())
+            self.assertIn('event: mcp_completed', stream)
             self.assertEqual(c.get('/api/genie/state').json()['cart'], initial)
             self.assertIsNone(c.get('/api/genie/state').json()['order_id'])
 
@@ -1745,7 +1745,8 @@ class GenieTest(unittest.TestCase):
         from evals.organizer_tasks import parse_events
 
         with closing(self.make_client(150)) as c:
-            c.post('/api/genie/chat', json={'message':'find paneer for two'})
+            response = c.post('/api/genie/chat', json={'message':'find paneer for two'})
+            self.assertIn('I found no verified options', response.text)
             result = self.post(c, 'proposals', {'kind':'alternatives'})
             self.assertEqual(result['status'], 'CLARIFY')
             self.assertIn('How many portions', result['message'])
@@ -1753,6 +1754,7 @@ class GenieTest(unittest.TestCase):
         with closing(self.make_client(300)) as c:
             pending=parse_events(c.post('/api/genie/chat',json={'message':'find paneer for two'}).text)
             self.assertEqual(pending['recommendations'][0]['restaurants'],[])
+            self.assertIn('tentative portion count', pending['text'][0]['text'])
             result=self.post(c,'proposals',{'kind':'alternatives'})
             self.assertEqual(result['status'],'CLARIFY')
             self.assertEqual(result['proposals'],[])

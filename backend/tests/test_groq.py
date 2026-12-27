@@ -386,6 +386,15 @@ class GroqTest(unittest.IsolatedAsyncioTestCase):
             genie.CHAT_METRICS.reset(marker)
         return events, requests, metrics
 
+    async def test_venue_only_request_searches_exact_name_without_mutation(self):
+        search = AsyncMock(return_value={'status':'OK', 'data':{'restaurants':[]}})
+        with patch.object(genie, 'execute_tool', search):
+            events, requests, _ = await self.run_turn([], message='Order food from Mélange & Sons')
+        self.assertEqual(requests, [])
+        self.assertEqual(len(search.await_args_list), 1)
+        self.assertEqual(search.await_args.args[1:], ('search_restaurants', {'restaurant_query':'mélange & sons'}))
+        self.assertIn('no eligible menu options', str(events))
+
     async def test_tool_schema_results_history_and_usage(self):
         session = {'history': [], 'token': 'private-mcp-credential'}
         view = AsyncMock(return_value={'status': 'OK', 'data': {
