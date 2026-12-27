@@ -28,6 +28,27 @@ def reply(*calls, text=None):
 
 
 class GroqTest(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_rejection_records_only_bounded_protocol_metadata(self):
+        payload={'choices':[{'index':0,'delta':{'content':'private fragment'},'finish_reason':'length'}]}
+        body=('data: '+json.dumps(payload)+'\n\ndata: [DONE]\n\n').encode()
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield body
+        records=[]
+        marker=diagnostics.COLLECTOR.set(records)
+        try:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,stream=Stream()))) as client:
+                with self.assertRaises(groq.GroqError):
+                    await groq.complete_stream(client,'private-key','model',[],[],AsyncMock())
+        finally:
+            diagnostics.COLLECTOR.reset(marker)
+        self.assertEqual(len(records),1)
+        self.assertEqual(records[0]['stage'],'terminal')
+        self.assertEqual(records[0]['finish_reason'],'length')
+        self.assertTrue(records[0]['terminal_marker'])
+        self.assertEqual(records[0]['frame_count'],1)
+        self.assertNotIn('private',json.dumps(records))
+
     async def test_estimated_budget_stops_before_provider_dispatch(self):
         from backend import workflow_context
         ctx=workflow_context.Workflow.start(17,estimated_token_limit=1,reserved_output_tokens=1)

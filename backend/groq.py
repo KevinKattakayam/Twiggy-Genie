@@ -49,7 +49,8 @@ async def complete_stream(http, key, model, messages, tools, on_text):
     from backend import workflow_context
     execution=workflow_context.CURRENT.get()
     output_limit=execution.provider_output_limit(MAX_COMPLETION_TOKENS) if execution is not None else MAX_COMPLETION_TOKENS
-    text_parts=[]; calls={}; usage={}; reason=None; done=False; size=0
+    text_parts=[]; calls={}; usage={}; reason=None; done=False; size=0; frame_bytes=0; frame_count=0
+    stage='transport'
     try:
         async with asyncio.timeout(REQUEST_DEADLINE_SECONDS):
             async with http.stream('POST',COMPLETIONS_URL,headers={'Authorization':'Bearer '+key,'Accept-Encoding':'identity'},json={
@@ -64,20 +65,26 @@ async def complete_stream(http, key, model, messages, tools, on_text):
                     if response.status_code==401:authentication_failed=True
                     raise GroqError('Groq could not complete the request. Check the cart before retrying.',
                                     classification=category,http_status=response.status_code,code=code,retry_after_seconds=retry)
+                stage='framing'
                 async for line in _bounded_stream_lines(response):
                     if not line or line.startswith(':'):continue
                     if not line.startswith('data:'):raise ValueError('Invalid stream frame')
                     raw=line[5:].strip()
                     if raw=='[DONE]':done=True;break
-                    size+=len(raw)
+                    size+=len(raw);frame_bytes+=len(raw.encode('utf-8'));frame_count+=1
+                    stage='frame_size'
                     if size>262144:raise ValueError('Stream too large')
+                    stage='frame_json'
                     payload=json.loads(raw)
                     if not isinstance(payload,dict):raise ValueError('Invalid payload')
                     if isinstance(payload.get('usage'),dict):usage=payload['usage']
                     if isinstance(payload.get('x_groq'),dict) and isinstance(payload['x_groq'].get('usage'),dict):usage=payload['x_groq']['usage']
+                    stage='choice'
                     choices=payload.get('choices',[])
                     if not isinstance(choices,list) or len(choices)>1:raise ValueError('Invalid choices')
-                    if not choices:continue
+                    if not choices:
+                        stage='framing'
+                        continue
                     choice=choices[0]
                     if not isinstance(choice,dict) or choice.get('index',0)!=0:raise ValueError('Invalid choice')
                     delta=choice.get('delta') or {}
@@ -87,6 +94,7 @@ async def complete_stream(http, key, model, messages, tools, on_text):
                         if not isinstance(fragment,str):raise ValueError('Invalid text')
                         text_parts.append(fragment)
                         await on_text(fragment)
+                    stage='tool_fragments'
                     fragments=delta.get('tool_calls') or []
                     if not isinstance(fragments,list):raise ValueError('Invalid tool calls')
                     for part in fragments:
@@ -104,12 +112,17 @@ async def complete_stream(http, key, model, messages, tools, on_text):
                             if fn.get(field) is not None:
                                 if not isinstance(fn[field],str):raise ValueError('Invalid function fragment')
                                 item[field]+=fn[field]
+                    stage='finish'
                     if choice.get('finish_reason') is not None:
                         if reason is not None:raise ValueError('Duplicate finish')
                         reason=choice['finish_reason']
+                    stage='framing'
+        stage='terminal'
         if not done or reason not in ('stop','tool_calls'):raise ValueError('Incomplete stream')
+        stage='tool_sequence'
         if bool(calls)!=(reason=='tool_calls') or sorted(calls)!=list(range(len(calls))):raise ValueError('Invalid finish')
         normalized=[];seen=set()
+        stage='tool_arguments'
         for item in calls.values():
             args=json.loads(item['arguments'])
             if (not item['id'] or item['id'] in seen or item['type']!='function' or not item['name'] or not isinstance(args,dict)):
@@ -125,6 +138,10 @@ async def complete_stream(http, key, model, messages, tools, on_text):
     except httpx.RequestError:
         raise GroqError('Genie could not reach Groq. Check the connection and try again.',classification='connection_failure') from None
     except (ValueError,TypeError,KeyError,AttributeError):
+        diagnostics.emit({'event':'provider_stream_parse_failure','stage':stage,
+            'frame_count':min(frame_count,262145),'frame_bytes':min(frame_bytes,1048580),
+            'terminal_marker':done,'finish_reason':reason if reason in ('stop','tool_calls','length') else 'other' if reason is not None else None,
+            'tool_count':len(calls)})
         raise GroqError('The provider response was incomplete. Review the cart before continuing.',classification='malformed_response') from None
 
 
