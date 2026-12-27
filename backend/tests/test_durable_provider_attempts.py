@@ -199,11 +199,22 @@ class IntegratedProviderAttemptTest(unittest.IsolatedAsyncioTestCase):
         from starlette.requests import Request
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp:
-            path=str(Path(tmp)/'db');sqlite3.connect(path).close()
+            from hashlib import sha256
+            from backend import commerce
+            from backend.dev_api import initialize
+            path=str(Path(tmp)/'db')
+            initialize(path)
+            commerce.setup(path,[])
+            with sqlite3.connect(path) as db:
+                for uid in (1,2):
+                    db.execute("INSERT INTO users(id,diet,allergens,city,budget) VALUES(?,'veg','[]','Test City',500)",(uid,))
+                    db.execute('INSERT INTO tokens(token_hash,user_id) VALUES(?,?)',
+                               (sha256(f'test-token-{uid}'.encode()).hexdigest(),uid))
             workflow='workflow_1234567890'
             journal.create(path,workflow,1,'session',None,time.time()+60,2,100)
             lock=asyncio.Lock();await lock.acquire()
-            owner={'uid':1,'lock':lock};other={'uid':2,'lock':asyncio.Lock()}
+            owner={'uid':1,'lock':lock,'token':'test-token-1'}
+            other={'uid':2,'lock':asyncio.Lock(),'token':'test-token-2'}
             request=Request({'type':'http','method':'POST','scheme':'http','path':'/',
                              'query_string':b'','headers':[]})
             try:

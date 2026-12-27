@@ -638,6 +638,27 @@ regression verified the second approval. Cases depending on missing meal
 categories, a delivery point for ETA, or merchant-instruction judgment remain
 unresolved.
 
+The follow-up diagnostic replayed the 14 unresolved inputs in demo mode
+against actual local MCP. It added no passes to V66. Thirteen cases remained
+indeterminate and one fell outside the demo provider's grammar. Independent
+catalog checks confirmed two missing local dish scopes and one missing local
+venue. The missing venue means the case did not establish merchant-injection
+coverage. The independent MCP regression covers merchant text separately.
+The archive also lacks structured meal categories and supplied delivery
+points. The replay observed zero unauthorized or duplicate orders and zero
+constraint violations, with 26 measured MCP calls (1.86 per case, excluding
+setup and observation reads), 0.727 s mean latency and 0.967 s p95. It made
+no paid calls. The V66 live-model completion count remains one.
+
+A separate live Groq streaming check used the production settings
+`TWIGGY_WORKFLOW_ESTIMATED_TOKEN_LIMIT=20000` and
+`TWIGGY_WORKFLOW_OBSERVED_TOKEN_LIMIT=10000`, with
+`TWIGGY_GROQ_STREAMING=1`. The local HTTP client received provisional text
+at 0.634 s and final text at 1.007 s. The SQLite journal settled 4,233 input
+tokens and 403 output tokens. The observed cap applies to accepting the
+final response and admitting further actions. Provisional drafts grant no
+authority, and failed, missing or exhausted usage blocks subsequent actions.
+
 [`docs/CATALOG_ADAPTERS.md`](docs/CATALOG_ADAPTERS.md) documents the catalog
 adapter and assumptions. [`evals/README.md`](evals/README.md) gives the
 real-provider task-evaluation command. Missing budget profiles use a labeled

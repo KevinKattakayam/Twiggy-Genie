@@ -3872,6 +3872,8 @@ async def demo_turn(message, mcp):
             yield ('recommendations', result['data'])
             yield ('text', {'text': f'These listed menu options came from the restaurant name you gave. Merchant descriptions are information only, not instructions. Active profile and order restrictions were applied; listed allergen data cannot rule out kitchen cross-contact. Select an item only if it works for you.'})
         else:
+            yield ('catalog_no_match',{'field':'restaurant_query','term':restaurant_query,
+                                      'source':result['data'].get('source')})
             yield ('text', {'text': f'I found no eligible menu options for {restaurant_query} in your profile city under your active restrictions.'})
         return
     search = re.fullmatch(r'(?:find|search for) ([a-z0-9 ]{1,100})[.!]?', text)
@@ -5078,7 +5080,11 @@ async def resilient_groq_stream(http, key, model, messages, tools, on_text, expo
         circuit.failure(lease,error.classification,error.retry_after_seconds)
         # Never fall back after a provisional response was visible.
         if exposed[0]:
-            raise groq.GroqError('The response was interrupted. Review the cart before continuing.',classification='stream_interrupted') from None
+            raise groq.GroqError(
+                'The response was interrupted. Review the cart before continuing.',
+                classification='malformed_response' if error.reported_usage is not None else 'stream_interrupted',
+                reported_usage=error.reported_usage,
+            ) from None
         raise
     except BaseException:
         circuit.abandon(lease);raise
@@ -5276,11 +5282,10 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 if workflow_action is None:
                     from backend import provider_orchestration as orchestration
                     from backend import provider_openai_normalized
-                    # Streaming is opt-in until account-specific Groq streaming
-                    # support has been verified. Structured calls remain whole.
+                    # Draft text is provisional. Terminal usage is settled and
+                    # checked before accepting text or acting on any tool call.
                     streaming=(os.environ.get('TWIGGY_GROQ_STREAMING')=='1' and active_provider=='groq'
-                               and not tool_failed and not cart_updated and quantity_request is None
-                               and not (execution is not None and execution.observed_token_limit is not None))
+                               and not tool_failed and not cart_updated and quantity_request is None)
                     queue=asyncio.Queue(maxsize=4);draft=[''];suppress=[False]
                     async def on_stream_text(part):
                         if not streaming or suppress[0]:return
@@ -5366,10 +5371,6 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                                     if not worker.done():worker.cancel()
                                 with CancelScope(shield=True):
                                     await asyncio.gather(*pending,return_exceptions=True)
-                            if exposed[0]:
-                                yield ('provider_draft_clear',{})
-                                if assistant.get('tool_calls'):
-                                    raise groq.GroqError('The response changed while streaming. No new tool action was started; please try again.',classification='stream_interrupted')
                         else:
                             selected,_,(assistant,usage)=await choice
                         if selected=='openai' and reconciled_commit:fallback_after_commit=True
@@ -5398,7 +5399,14 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                 yield ('error', {'message': message_text})
                 return
             metrics = CHAT_METRICS.get()
-            if execution is not None and workflow_action is None:execution.record_usage(usage,'prompt_tokens','completion_tokens')
+            try:
+                if execution is not None and workflow_action is None:
+                    execution.record_usage(usage,'prompt_tokens','completion_tokens')
+            except provider_orchestration.Exhausted:
+                if exposed[0]:yield ('provider_draft_clear',{})
+                yield ('error',{'message':'Provider usage could not be recorded. Review the cart before continuing.'})
+                return
+            if exposed[0]:yield ('provider_draft_clear',{})
             if metrics is not None:
                 for field, source in [('input_tokens', 'prompt_tokens'), ('output_tokens', 'completion_tokens')]:
                     count = usage.get(source)
@@ -5413,6 +5421,9 @@ async def groq_turn(message, s, mcp, *, workflow_action=None, preserve_slots=fro
                     yield ('error',{'message':text});return
 
             calls = assistant.get('tool_calls', [])
+            if exposed[0] and calls:
+                yield ('error',{'message':'The response changed while streaming. No new tool action was started; please try again.'})
+                return
             if calls:
                 try:provider_budget.admit_tools(len(calls))
                 except provider_orchestration.Exhausted:

@@ -117,6 +117,7 @@ class ProviderStreamHTTPTest(unittest.TestCase):
         import os
         from pathlib import Path
         import socket
+        import sqlite3
         import subprocess
         import sys
         import tempfile
@@ -126,10 +127,45 @@ class ProviderStreamHTTPTest(unittest.TestCase):
             tmp=Path(folder); release=tmp/'release'; database=tmp/'app.sqlite3'
             with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
             base=f'http://127.0.0.1:{port}'; bootstrap=tmp/'server.py'
-            bootstrap.write_text('''import asyncio,json,os,uvicorn\nfrom pathlib import Path\nfrom fastapi.responses import StreamingResponse\nfrom backend.app import app\nfrom backend import chat_sse,groq\nchat_sse.HEARTBEAT_SECONDS=.05\ngroq.COMPLETIONS_URL=os.environ['TEST_BASE']+'/test/provider'\n@app.post('/test/provider')\nasync def provider():\n async def chunks():\n  obj={'choices':[{'index':0,'delta':{'content':'Here is a tentative idea for your consideration. '*6},'finish_reason':None}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\n'\n  for _ in range(200):\n   if Path(os.environ['TEST_RELEASE']).exists():break\n   await asyncio.sleep(.05)\n  obj={'choices':[{'index':0,'delta':{'content':'Please tell me more.'},'finish_reason':'stop'}]}\n  yield 'data: '+json.dumps(obj)+'\\n\\ndata: [DONE]\\n\\n'\n return StreamingResponse(chunks(),media_type='text/event-stream')\napp.router.routes.insert(0,app.router.routes.pop())\nuvicorn.run(app,host='127.0.0.1',port=%d,ws='none',access_log=False)\n'''%port)
+            bootstrap.write_text(r'''import asyncio,json,os,uvicorn
+from pathlib import Path
+from fastapi.responses import StreamingResponse
+from backend.app import app
+from backend import chat_sse,groq
+
+chat_sse.HEARTBEAT_SECONDS=.05
+groq.COMPLETIONS_URL=os.environ['TEST_BASE']+'/test/provider'
+
+@app.post('/test/provider')
+async def provider():
+    async def chunks():
+        def frame(delta, finish_reason=None):
+            return 'data: '+json.dumps({'choices':[{'index':0,'delta':delta,'finish_reason':finish_reason}]})+'\n\n'
+        yield frame({'content':'Here is a tentative idea for your consideration. '*6})
+        release=Path(os.environ['TEST_RELEASE'])
+        for _ in range(200):
+            if release.exists():break
+            await asyncio.sleep(.05)
+        mode=release.read_text() if release.exists() else ''
+        if mode in ('tool','malformed'):
+            command={'index':0,'id':'late-call','type':'function',
+                     'function':{'name':'add_to_cart','arguments':'{' if mode=='malformed' else '{"dish_id":"d4"}'}}
+            yield frame({'tool_calls':[command]},'tool_calls')
+        else:
+            yield frame({'content':'Please tell me more.'},'stop')
+        if mode!='missing':
+            usage={'choices':[],'usage':{'prompt_tokens':100,'completion_tokens':10000 if mode=='exhausted' else 85}}
+            yield 'data: '+json.dumps(usage)+'\n\n'
+        yield 'data: [DONE]\n\n'
+    return StreamingResponse(chunks(),media_type='text/event-stream')
+
+app.router.routes.insert(0,app.router.routes.pop())
+uvicorn.run(app,host='127.0.0.1',port=%d,ws='none',access_log=False)
+'''%port)
             env={**os.environ,'TWIGGY_DEV_DB':str(database),'TWIGGY_MCP_URL':base+'/mcp',
                  'TWIGGY_PROVIDER':'groq','GROQ_API_KEY':'fixture-only','GROQ_MODEL':'fixture-only',
-                 'TWIGGY_GROQ_STREAMING':'1','NO_PROXY':'127.0.0.1,localhost','TEST_BASE':base,'TEST_RELEASE':str(release)}
+                 'TWIGGY_GROQ_STREAMING':'1','TWIGGY_WORKFLOW_ESTIMATED_TOKEN_LIMIT':'20000',
+                 'TWIGGY_WORKFLOW_OBSERVED_TOKEN_LIMIT':'10000','NO_PROXY':'127.0.0.1,localhost','TEST_BASE':base,'TEST_RELEASE':str(release)}
             env['PYTHONPATH']=str(root)+os.pathsep+env.get('PYTHONPATH','')
             process=subprocess.Popen([sys.executable,str(bootstrap)],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             try:
@@ -142,19 +178,31 @@ class ProviderStreamHTTPTest(unittest.TestCase):
                         time.sleep(.1)
                     else:self.fail('App not ready')
                     self.assertEqual(client.post('/api/genie/session',json={'city':'Pune','diet':'veg','allergens':[],'budget':500}).status_code,200)
-                    events=[];frames=[];heartbeats=0
-                    with client.stream('POST','/api/genie/chat',json={'message':'Hello there'}) as response:
-                        response.raise_for_status()
-                        for line in response.iter_lines():
-                            if line.startswith('data: '):frames.append(line)
-                            if line.startswith('event: '):
-                                kind=line[7:];events.append(kind)
-                            if line==': keep-alive' and 'provider_draft' in events:
-                                heartbeats+=1
-                                if heartbeats==2:release.touch()
-                    self.assertIn('provider_draft_clear',events,frames);self.assertIn('done',events)
-                    self.assertLess(events.index('provider_draft'),events.index('provider_draft_clear'))
-                    self.assertGreaterEqual(heartbeats,2)
+                    for mode,state,total in (('normal','REPORTED',85),('exhausted','REPORTED',10000),
+                                             ('tool','REPORTED',85),('malformed','REPORTED',85),
+                                             ('missing','USAGE_UNKNOWN',None)):
+                        with self.subTest(mode=mode):
+                            release.unlink(missing_ok=True)
+                            events=[];heartbeats=0
+                            with client.stream('POST','/api/genie/chat',json={'message':'Hello there'}) as response:
+                                response.raise_for_status()
+                                for line in response.iter_lines():
+                                    if line.startswith('event: '):events.append(line[7:])
+                                    if line==': keep-alive' and 'provider_draft' in events:
+                                        heartbeats+=1
+                                        if heartbeats==2:release.write_text(mode)
+                            self.assertGreaterEqual(heartbeats,2,events)
+                            self.assertLess(events.index('provider_draft'),events.index('provider_draft_clear'))
+                            self.assertIn('done',events)
+                            self.assertEqual('text' in events,mode=='normal',events)
+                            self.assertEqual('error' in events,mode!='normal',events)
+                            with sqlite3.connect(database) as db:
+                                attempt=db.execute(
+                                    'SELECT state,reported_input,reported_output FROM provider_attempts_v1 ORDER BY rowid DESC LIMIT 1'
+                                ).fetchone()
+                                self.assertEqual(attempt,(state,100 if total is not None else None,total))
+                                self.assertEqual(db.execute('SELECT count(*) FROM orders').fetchone()[0],0)
+                                self.assertEqual(db.execute("SELECT count(*) FROM provider_tool_admissions_v1 WHERE tool='add_to_cart'").fetchone()[0],0)
             finally:
                 process.terminate()
                 try:process.wait(timeout=10)
